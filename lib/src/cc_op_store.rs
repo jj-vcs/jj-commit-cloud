@@ -60,7 +60,7 @@ impl OpStore for CommitCloudOpStore {
         let repo_id = self.config.repo_id.clone();
         let view_id_bytes = id.as_bytes().to_vec();
 
-        run_async(move || async move {
+        let proto_view = run_async(move || async move {
             let mut client = connect_op_store_client(&config).await?;
             let response = client
                 .read_view(ReadViewRequest {
@@ -72,15 +72,16 @@ impl OpStore for CommitCloudOpStore {
                 .into_inner()
                 .view
                 .ok_or_else(|| "server response should have contained a view".to_string())?;
-            Ok(view_from_proto(proto_view))
+            Ok(proto_view)
         })
-        .map_err(|e| jj_lib::op_store::OpStoreError::Other(e.into()))
+        .map_err(|e| jj_lib::op_store::OpStoreError::Other(e.into()))?;
+        view_from_proto(proto_view)
     }
 
     async fn write_view(&self, contents: &View) -> OpStoreResult<ViewId> {
         let config = self.config.clone();
         let repo_id = self.config.repo_id.clone();
-        let proto_view = view_to_proto(contents);
+        let proto_view = view_to_proto(contents)?;
 
         run_async(move || async move {
             let mut client = connect_op_store_client(&config).await?;

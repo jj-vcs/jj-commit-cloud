@@ -1864,6 +1864,7 @@ mod tests {
                     project_id: "proj-1".to_string(),
                     repo_id: Some(repo_id.to_string()),
                     name: None,
+                    hash_algorithm: 0,
                 }))
                 .await;
             match reg {
