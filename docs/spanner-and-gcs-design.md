@@ -24,7 +24,7 @@ Scaling [jj](https://github.com/jj-vcs/jj)'s [backend](https://github.com/jj-vcs
 
 Version control graph nodes and raw file contents have opposite access patterns. Commits, directory trees, views, and operation heads are compact structured records that need serializable multi-row transactions and low-latency key lookups. File payloads span kilobytes to gigabytes, never mutate once hashed, and stream directly through object storage and HTTP edge caches.
 
-On `main` today, [server/src/store/mod.rs](../server/src/store/mod.rs) defines a single `Store` trait backed by [MemoryStore](../server/src/store/memorystore.rs). Milestone 1 splits server persistence into `MetadataStore` and `BlobStore`, coordinated by `CompositeStore` behind [backend.proto](../common/proto/backend.proto) and [op_store.proto](../common/proto/op_store.proto) (see [System Design](design.md) and [Data Model](data-model.md) for the overall multi-repository model).
+On `main` today, [server/src/store/mod.rs](../server/src/store/mod.rs) defines a single `Store` trait backed by [MemoryStore](../server/src/store/memorystore/mod.rs). Milestone 1 splits server persistence into `MetadataStore` and `BlobStore`, coordinated by `CompositeStore` behind [backend.proto](../common/proto/backend.proto) and [op_store.proto](../common/proto/op_store.proto) (see [System Design](design.md) and [Data Model](data-model.md) for the overall multi-repository model).
 
 <!--
 Diagram styling and update instructions:

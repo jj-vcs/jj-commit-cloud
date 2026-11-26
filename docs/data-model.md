@@ -84,7 +84,7 @@ File and symlink entries form the leaves of a directory tree. Standard open-sour
 
 ## Object Identity and Planned Hash Evolution
 
-Canonical identifiers are computed and verified on the server in [server/src/hash_utils.rs](../server/src/hash_utils.rs) using the constants in [common/src/lib.rs](../common/src/lib.rs):
+Canonical identifiers are computed and verified on the server in [server/src/hash_utils/mod.rs](../server/src/hash_utils/mod.rs) using the constants in [common/src/lib.rs](../common/src/lib.rs):
 
 | Identifier | Milestone 1 Canonical Identity | Virtual Root Constant |
 | :--- | :--- | :--- |
@@ -163,7 +163,7 @@ flowchart LR
 
 ### SQLite and In-Memory Metadata Stores
 
-In Milestone 1, `SqliteMetadataStore` mirrors the same relational tables (`server/sql/sqlite_schema.sql`) in single-file `WAL` mode, pairing one serialized writer connection (`IMMEDIATE` transactions) with a pool of concurrent read-only `WAL` connections, while `MemoryMetadataStore` (evolving [MemoryStore](../server/src/store/memorystore.rs) on `main`) holds equivalent in-memory maps for fast unit tests.
+In Milestone 1, `SqliteMetadataStore` mirrors the same relational tables (`server/sql/sqlite_schema.sql`) in single-file `WAL` mode, pairing one serialized writer connection (`IMMEDIATE` transactions) with a pool of concurrent read-only `WAL` connections, while `MemoryMetadataStore` (evolving [MemoryStore](../server/src/store/memorystore/mod.rs) on `main`) holds equivalent in-memory maps for fast unit tests.
 
 ### Cloud Storage and Local Content-Addressed Blobs
 
