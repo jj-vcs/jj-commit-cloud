@@ -50,8 +50,8 @@ package commit_cloud.backend;
 // - `RESOURCE_EXHAUSTED`: `WriteFileStream` upload exceeds the server's maximum
 //   blob size (512 MiB).
 // - `DATA_LOSS`: Stored symlink bytes are not valid UTF-8 or contain NUL bytes.
-// - `UNIMPLEMENTED`: Requested RPC, option, field (`Commit.external_ids`), or
-//   repository `HashAlgorithm` is not yet enabled on this server.
+// - `UNIMPLEMENTED`: Requested option or repository `HashAlgorithm` is not yet
+//   enabled on this server.
 service BackendService {
   // Registers or ensures a shared `project_id` namespace that owns immutable
   // commits, directory trees, symlinks, and blob reachability across sibling
@@ -63,8 +63,8 @@ service BackendService {
   rpc RegisterRepository(RegisterRepositoryRequest)
       returns (RegisterRepositoryResponse);
 
-  // Reads a commit header by `commit_id` (the virtual all-zero `ROOT_COMMIT_ID`
-  // is synthesized client-side unless server root synthesis is enabled).
+  // Reads a commit header by `commit_id`, synthesizing the virtual all-zero
+  // `ROOT_COMMIT_ID` when no physical root commit row is stored.
   rpc ReadCommit(ReadCommitRequest) returns (ReadCommitResponse);
 
   // Persists a commit and returns its canonical `commit_id` (verifying digest
@@ -91,12 +91,14 @@ service BackendService {
       returns (ResolveCommitPrefixResponse);
 
   // Resolves a `change_id` prefix (accepting either `z-k` reverse-hex or
-  // `0-9a-f` hex). When `repo_id` or `visible_head_ids` is set, resolution and
-  // ambiguity checks are intended to scope to commits reachable from those
-  // visible heads (matching `jj_lib::index::Index` semantics); servers return
-  // `UNIMPLEMENTED` when `repo_id` or `visible_head_ids` is set until
-  // reachability scoping is implemented. Returned `commit_ids` are bounded by
-  // `max_results` (clamped to a server maximum).
+  // `0-9a-f` hex) scoped to commits reachable from `visible_head_ids` or
+  // `repo_id`'s current views (matching `jj_lib::index::Index` semantics).
+  // Callers must set `repo_id` or `visible_head_ids`; unscoped project-wide
+  // calls are rejected with `INVALID_ARGUMENT` (and mismatched `repo_id` /
+  // `project_id` bindings return `FAILED_PRECONDITION`). Returned `commit_ids`
+  // are bounded by `max_results` (clamped to a server maximum), and traversal
+  // is bounded by the server ancestry walk cap (`MAX_ANCESTRY_WALK_COMMITS`),
+  // setting `truncated = true` when either cap is reached.
   rpc ResolveChangePrefix(ResolveChangePrefixRequest)
       returns (ResolveChangePrefixResponse);
 
@@ -227,9 +229,8 @@ message Commit {
   // Optional external VCS commit identifiers (for example `git-sha1`,
   // `git-sha256`, or `perforce-cl`) attached at import time or derived after
   // the fact when canonical Commit Cloud IDs diverge from flat Git Merkle
-  // hashes. Excluded from `commit_id` hashing. Currently returns
-  // `UNIMPLEMENTED` when non-empty; once wired, servers validate key and digest
-  // formats, while secondary-index cross-commit uniqueness enforcement across
+  // hashes. Excluded from `commit_id` hashing. Servers enforce key and digest
+  // format validation, while secondary-index cross-commit uniqueness across
   // `(project_id, key, external_id)` is planned for post-M1.
   map<string, bytes> external_ids = 12;
 }
@@ -296,14 +297,16 @@ message ResolveChangePrefixRequest {
   // Even- or odd-length `change_id` prefix in either jj `z-k` reverse-hex or
   // `0-9a-f` hex.
   string prefix = 2;
-  // Optional repository scope. When set (and `visible_head_ids` is empty),
-  // restricts candidate commits to those reachable from `repo_id`'s current
-  // `View.head_ids`. Currently returns `UNIMPLEMENTED` until reachability
-  // scoping is implemented.
+  // Repository scope; at least one of `repo_id` or `visible_head_ids` must be
+  // provided (otherwise rejected with `INVALID_ARGUMENT`). When set without
+  // `visible_head_ids`, restricts candidate commits to those reachable from
+  // `repo_id`'s current active views (`View.head_ids` and
+  // `View.wc_commit_ids`); when set alongside `visible_head_ids`, validates
+  // that `repo_id` belongs to `project_id` (`FAILED_PRECONDITION` on mismatch).
   optional string repo_id = 3;
-  // Optional explicit visible head `commit_id`s overriding `repo_id`'s current
-  // `View.head_ids` (for `--at-op` historical views). Currently returns
-  // `UNIMPLEMENTED` until reachability scoping is implemented.
+  // Explicit visible head `commit_id`s overriding `repo_id`'s current views
+  // (for `--at-op` historical views). At least one of `repo_id` or
+  // `visible_head_ids` must be provided (`INVALID_ARGUMENT` otherwise).
   repeated bytes visible_head_ids = 4;
   // Maximum `commit_ids` entries to return on `OBJECT_PREFIX_SINGLE_MATCH`
   // (`0` uses the server default cap; servers always clamp to a configured
@@ -316,7 +319,8 @@ message ResolveChangePrefixResponse {
   bytes matched_change_id = 2;
   repeated bytes commit_ids = 3;
   // True when `commit_ids` was capped at `max_results` (or the server's
-  // configured maximum).
+  // configured maximum) or when the traversal hit the server ancestry walk cap
+  // (`MAX_ANCESTRY_WALK_COMMITS`).
   bool truncated = 4;
 }
 

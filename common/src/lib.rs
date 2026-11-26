@@ -46,6 +46,9 @@ pub const VIEW_ID_LENGTH: usize = 16;
 pub const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_REPO_PATH_BYTES: usize = 4096;
 
+/// Chunk size (64 KiB) used by `ReadFile` and `WriteFileStream` gRPC streams.
+pub const FILE_STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
 pub const ROOT_COMMIT_ID_BYTES: [u8; COMMIT_ID_LENGTH] = [0u8; COMMIT_ID_LENGTH];
 pub const ROOT_CHANGE_ID_BYTES: [u8; CHANGE_ID_LENGTH] = [0u8; CHANGE_ID_LENGTH];
 pub const ROOT_OPERATION_ID_BYTES: [u8; OPERATION_ID_LENGTH] = [0u8; OPERATION_ID_LENGTH];
