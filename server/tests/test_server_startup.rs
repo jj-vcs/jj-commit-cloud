@@ -1672,3 +1672,109 @@ async fn test_server_s3_peer_bucket_verify_failure_warns_without_blocking_primar
     peer_task.abort();
     stall_task.abort();
 }
+
+#[test]
+fn test_server_cloud_run_rejects_sqlite_and_local_blobs_fail_closed() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "sqlite default",
+            &[
+                "--port=0",
+                "--store-type=sqlite",
+                "--sqlite-path=/tmp/unused-cr.db",
+            ],
+        ),
+        (
+            "spanner with local blob-path",
+            &[
+                "--port=0",
+                "--store-type=spanner",
+                "--spanner-database=projects/p/instances/i/databases/d",
+                "--blob-path=/tmp/unused-cr-blobs",
+            ],
+        ),
+        (
+            "postgres with local blob store",
+            &[
+                "--port=0",
+                "--store-type=postgres",
+                "--postgres-url=postgres://127.0.0.1:1/commit_cloud",
+                "--blob-store=local",
+            ],
+        ),
+        ("memory default (STORE_TYPE unset)", &["--port=0"]),
+        (
+            "memory with local blob-path",
+            &[
+                "--port=0",
+                "--store-type=memory",
+                "--blob-path=/tmp/unused-cr-blobs",
+            ],
+        ),
+        (
+            "spanner with in-memory blobs",
+            &[
+                "--port=0",
+                "--store-type=spanner",
+                "--spanner-database=projects/p/instances/i/databases/d",
+                "--blob-store=memory",
+            ],
+        ),
+        (
+            "postgres with in-memory blobs",
+            &[
+                "--port=0",
+                "--store-type=postgres",
+                "--postgres-url=postgres://127.0.0.1:1/commit_cloud",
+                "--blob-store=memory",
+            ],
+        ),
+        (
+            "spanner + gcs with LOCAL_PEER_BLOB_DIRS",
+            &[
+                "--port=0",
+                "--store-type=spanner",
+                "--spanner-database=projects/p/instances/i/databases/d",
+                "--gcs-bucket=gs://valid-bucket",
+                "--local-peer-blob-dirs=file:///peer=/tmp/unused-peer",
+            ],
+        ),
+    ];
+
+    for (label, args) in cases {
+        let out = run_server_cli(&[("K_SERVICE", "jj-cc-server")], args);
+        assert!(
+            !out.status.success(),
+            "Cloud Run case '{label}' must fail closed at startup"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("K_SERVICE")
+                && stderr.contains("STORE_TYPE=spanner")
+                && stderr.contains("STORE_TYPE=postgres")
+                && stderr.contains("GCS_BUCKET")
+                && stderr.contains("S3_BUCKET"),
+            "unexpected stderr for Cloud Run case '{label}': {stderr}"
+        );
+    }
+
+    // Valid shared metadata + shared object storage (with no local peer dirs) passes the
+    // `K_SERVICE` storage guard and only fails later when connecting to the unreachable DB.
+    let shared_out = run_server_cli(
+        &[("K_SERVICE", "jj-cc-server")],
+        &[
+            "--port=0",
+            "--store-type=postgres",
+            "--postgres-url=postgres://127.0.0.1:1/commit_cloud?sslmode=disable",
+            "--s3-bucket=valid-bucket",
+            "--s3-endpoint=http://127.0.0.1:1",
+        ],
+    );
+    assert!(!shared_out.status.success());
+    let shared_stderr = String::from_utf8_lossy(&shared_out.stderr);
+    assert!(
+        !shared_stderr.contains("K_SERVICE")
+            && !shared_stderr.contains("Cloud Run environment detected"),
+        "shared Postgres + S3 should pass K_SERVICE storage guard, got: {shared_stderr}"
+    );
+}

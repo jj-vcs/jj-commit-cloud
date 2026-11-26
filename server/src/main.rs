@@ -19,7 +19,9 @@
 //! content-addressed [`BlobStore`] (`memory`, `local`, `s3`, or `gcs`) inside [`CompositeStore`]
 //! with `validate_dependencies` enabled before serving gRPC traffic. Refuses to start
 //! `--store-type=spanner` or `--store-type=postgres` without an explicit blob store so metadata
-//! never outlives throwaway in-memory blobs.
+//! never outlives throwaway in-memory blobs, warns when shared metadata pairs with local disk
+//! blobs, and fails closed on Cloud Run (`K_SERVICE`) unless shared metadata and object storage
+//! are configured without local peer blob directories.
 //!
 //! # Security and Network Boundaries
 //! Wires [`ServerAuthLayer`] from optional static Bearer tokens (`--auth-token` /
@@ -573,6 +575,80 @@ fn resolve_blob_store(
     })
 }
 
+/// Fails closed on Cloud Run (`K_SERVICE` set and non-empty) unless shared metadata (`spanner`
+/// or `postgres`) is paired with shared object storage (`gcs` or `s3`) and no local peer blob
+/// directories (`LOCAL_PEER_BLOB_DIRS`) are configured, so deploying either the default SQLite
+/// image or a custom image with `STORE_TYPE` unset never silently runs ephemeral storage.
+fn validate_cloud_run_storage(
+    k_service: Option<&std::ffi::OsStr>,
+    store_type: StoreType,
+    resolved_blob_store: &ResolvedBlobStore,
+    has_local_peer_blob_dirs: bool,
+) -> Result<(), String> {
+    let on_cloud_run = k_service.is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if !on_cloud_run {
+        return Ok(());
+    }
+    let shared_metadata = matches!(store_type, StoreType::Spanner | StoreType::Postgres);
+    let shared_blobs = matches!(
+        resolved_blob_store,
+        ResolvedBlobStore::Gcs | ResolvedBlobStore::S3
+    );
+    if !shared_metadata || !shared_blobs || has_local_peer_blob_dirs {
+        return Err(
+            "Cloud Run environment detected (K_SERVICE is set), which cannot safely run SQLite, \
+             in-memory storage, or local filesystem blobs (including LOCAL_PEER_BLOB_DIRS) \
+             because container memory and disk are ephemeral and isolated per instance. Configure \
+             shared storage instead: set STORE_TYPE=spanner (with SPANNER_DATABASE) or \
+             STORE_TYPE=postgres (with POSTGRES_URL / DATABASE_URL) paired with GCS_BUCKET or \
+             S3_BUCKET."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Returns a prominent startup warning when shared metadata (`spanner` or `postgres`) is paired
+/// with a local filesystem blob store (`--blob-path` / `--blob-store=local`) or local peer blob
+/// directories (`--local-peer-blob-dirs` / `LOCAL_PEER_BLOB_DIRS`).
+fn local_blob_with_shared_metadata_warning(
+    store_type: StoreType,
+    resolved_blob_store: &ResolvedBlobStore,
+    has_local_peer_blob_dirs: bool,
+) -> Option<String> {
+    let store_label = match store_type {
+        StoreType::Spanner => "Cloud Spanner",
+        StoreType::Postgres => "PostgreSQL",
+        StoreType::Memory | StoreType::Sqlite => return None,
+    };
+    let (subject, verb) = match (resolved_blob_store, has_local_peer_blob_dirs) {
+        (ResolvedBlobStore::Local(blob_root), true) => (
+            format!(
+                "Local filesystem blob store ({}) and --local-peer-blob-dirs (LOCAL_PEER_BLOB_DIRS)",
+                blob_root.display()
+            ),
+            "are",
+        ),
+        (ResolvedBlobStore::Local(blob_root), false) => (
+            format!("Local filesystem blob store ({})", blob_root.display()),
+            "is",
+        ),
+        (_, true) => (
+            "Local peer blob directories (--local-peer-blob-dirs / LOCAL_PEER_BLOB_DIRS)"
+                .to_string(),
+            "are",
+        ),
+        (_, false) => return None,
+    };
+    Some(format!(
+        "{subject} {verb} paired with {store_label} metadata. Local filesystem blobs are only safe \
+         on single-replica deployments backed by a persistent volume; other replicas or ephemeral \
+         restarts will lose access to blobs referenced in {store_label}. Configure shared object \
+         storage with --gcs-bucket (GCS_BUCKET) or --s3-bucket (S3_BUCKET) for multi-replica or \
+         cloud deployments."
+    ))
+}
+
 fn build_spanner_connect_config(
     args: &Args,
     database: String,
@@ -1108,6 +1184,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         args.blob_path.as_deref(),
         &default_data_dir,
     )?;
+    let has_local_peer_blob_dirs = args
+        .local_peer_blob_dirs
+        .iter()
+        .any(|s| !s.trim().is_empty());
+    validate_cloud_run_storage(
+        std::env::var_os("K_SERVICE").as_deref(),
+        args.store_type,
+        &resolved_blob_store,
+        has_local_peer_blob_dirs,
+    )?;
     let mut primary_gcs_config = if matches!(resolved_blob_store, ResolvedBlobStore::Gcs) {
         let bucket =
             gcs_bucket.ok_or("--gcs-bucket (or GCS_BUCKET) is required when --blob-store=gcs")?;
@@ -1360,6 +1446,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         && args.store_type != StoreType::Memory
     {
         warn!("Blob payloads are kept in memory and are lost on restart");
+    }
+    if let Some(warning) = local_blob_with_shared_metadata_warning(
+        args.store_type,
+        &resolved_blob_store,
+        !local_peer_specs.is_empty(),
+    ) {
+        warn!("{warning}");
     }
 
     let primary_blob_store: Arc<dyn BlobStore> = match resolved_blob_store {
@@ -2055,6 +2148,154 @@ mod tests {
                 default_dir
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn test_cloud_run_guard_and_shared_metadata_local_blob_warning() {
+        use std::ffi::OsStr;
+
+        let local_blobs = ResolvedBlobStore::Local(PathBuf::from("/data/blobs"));
+        let k_svc = Some(OsStr::new("jj-cc-server"));
+
+        // On Cloud Run (`K_SERVICE` set), SQLite, in-memory storage, local blobs, and
+        // LOCAL_PEER_BLOB_DIRS all fail closed.
+        for (store, blobs, has_local_peers) in [
+            (StoreType::Sqlite, &local_blobs, false),
+            (StoreType::Sqlite, &ResolvedBlobStore::Memory, false),
+            (StoreType::Sqlite, &ResolvedBlobStore::Gcs, false),
+            (StoreType::Memory, &ResolvedBlobStore::Memory, false),
+            (StoreType::Memory, &local_blobs, false),
+            (StoreType::Memory, &ResolvedBlobStore::Gcs, false),
+            (StoreType::Spanner, &local_blobs, false),
+            (StoreType::Spanner, &ResolvedBlobStore::Memory, false),
+            (StoreType::Spanner, &ResolvedBlobStore::Gcs, true),
+            (StoreType::Postgres, &local_blobs, false),
+            (StoreType::Postgres, &ResolvedBlobStore::Memory, false),
+            (StoreType::Postgres, &ResolvedBlobStore::S3, true),
+        ] {
+            let err = validate_cloud_run_storage(k_svc, store, blobs, has_local_peers)
+                .expect_err("Cloud Run must reject non-shared metadata, blobs, or local peers");
+            assert!(
+                err.contains("K_SERVICE")
+                    && err.contains("STORE_TYPE=spanner")
+                    && err.contains("STORE_TYPE=postgres")
+                    && err.contains("GCS_BUCKET")
+                    && err.contains("S3_BUCKET"),
+                "unexpected Cloud Run error for ({store:?}, {blobs:?}, peers={has_local_peers}): {err}"
+            );
+        }
+
+        // On Cloud Run, Spanner/Postgres + GCS/S3 without local peer dirs pass.
+        for (store, blobs) in [
+            (StoreType::Spanner, &ResolvedBlobStore::Gcs),
+            (StoreType::Spanner, &ResolvedBlobStore::S3),
+            (StoreType::Postgres, &ResolvedBlobStore::S3),
+            (StoreType::Postgres, &ResolvedBlobStore::Gcs),
+        ] {
+            assert!(
+                validate_cloud_run_storage(k_svc, store, blobs, false).is_ok(),
+                "expected ({store:?}, {blobs:?}) to be allowed on Cloud Run"
+            );
+        }
+
+        // Off Cloud Run (unset or blank `K_SERVICE`), SQLite, memory, and local blobs are allowed.
+        for unset in [None, Some(OsStr::new("")), Some(OsStr::new("   "))] {
+            assert!(
+                validate_cloud_run_storage(unset, StoreType::Sqlite, &local_blobs, false).is_ok()
+            );
+            assert!(
+                validate_cloud_run_storage(
+                    unset,
+                    StoreType::Memory,
+                    &ResolvedBlobStore::Memory,
+                    false
+                )
+                .is_ok()
+            );
+            assert!(
+                validate_cloud_run_storage(unset, StoreType::Spanner, &local_blobs, true).is_ok()
+            );
+        }
+
+        // Prominent warning fires when Spanner or Postgres is paired with Local blobs or
+        // LOCAL_PEER_BLOB_DIRS.
+        let spanner_warn =
+            local_blob_with_shared_metadata_warning(StoreType::Spanner, &local_blobs, false)
+                .expect("Spanner + Local blobs must emit warning");
+        assert!(
+            spanner_warn.contains("is paired with Cloud Spanner metadata")
+                && spanner_warn.contains("single-replica")
+                && spanner_warn.contains("persistent volume")
+                && spanner_warn.contains("--gcs-bucket")
+                && spanner_warn.contains("--s3-bucket"),
+            "unexpected Spanner warning: {spanner_warn}"
+        );
+        let spanner_both_warn =
+            local_blob_with_shared_metadata_warning(StoreType::Spanner, &local_blobs, true)
+                .expect("Spanner + Local blobs + local peers must emit warning");
+        assert!(
+            spanner_both_warn.contains("are paired with Cloud Spanner metadata")
+                && spanner_both_warn.contains("LOCAL_PEER_BLOB_DIRS"),
+            "unexpected Spanner combined warning: {spanner_both_warn}"
+        );
+        let postgres_warn =
+            local_blob_with_shared_metadata_warning(StoreType::Postgres, &local_blobs, false)
+                .expect("Postgres + Local blobs must emit warning");
+        assert!(
+            postgres_warn.contains("is paired with PostgreSQL metadata")
+                && postgres_warn.contains("PostgreSQL")
+                && postgres_warn.contains("single-replica")
+                && postgres_warn.contains("--gcs-bucket")
+                && postgres_warn.contains("--s3-bucket"),
+            "unexpected Postgres warning: {postgres_warn}"
+        );
+        let spanner_peer_warn = local_blob_with_shared_metadata_warning(
+            StoreType::Spanner,
+            &ResolvedBlobStore::Gcs,
+            true,
+        )
+        .expect("Spanner + LOCAL_PEER_BLOB_DIRS must emit warning");
+        assert!(
+            spanner_peer_warn.contains("are paired with Cloud Spanner metadata")
+                && spanner_peer_warn.contains("LOCAL_PEER_BLOB_DIRS")
+                && spanner_peer_warn.contains("single-replica"),
+            "unexpected Spanner local peer warning: {spanner_peer_warn}"
+        );
+        let postgres_peer_warn = local_blob_with_shared_metadata_warning(
+            StoreType::Postgres,
+            &ResolvedBlobStore::S3,
+            true,
+        )
+        .expect("Postgres + LOCAL_PEER_BLOB_DIRS must emit warning");
+        assert!(
+            postgres_peer_warn.contains("LOCAL_PEER_BLOB_DIRS")
+                && postgres_peer_warn.contains("PostgreSQL"),
+            "unexpected Postgres local peer warning: {postgres_peer_warn}"
+        );
+        assert!(
+            local_blob_with_shared_metadata_warning(StoreType::Sqlite, &local_blobs, true)
+                .is_none()
+        );
+        assert!(
+            local_blob_with_shared_metadata_warning(StoreType::Memory, &local_blobs, true)
+                .is_none()
+        );
+        assert!(
+            local_blob_with_shared_metadata_warning(
+                StoreType::Spanner,
+                &ResolvedBlobStore::Gcs,
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            local_blob_with_shared_metadata_warning(
+                StoreType::Postgres,
+                &ResolvedBlobStore::S3,
+                false
+            )
+            .is_none()
         );
     }
 

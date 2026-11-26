@@ -2,7 +2,7 @@
 
 ## Summary
 
-jj-cc-server stores repository metadata (projects, repositories, commits, trees, symlinks, operations, views, operation heads, workspaces, and blob records) in [Cloud Spanner](https://cloud.google.com/spanner) when started with `--store-type spanner`, paired with an explicit blob store (`--blob-path` for local disk storage or `--blob-store=memory` for throwaway tests). Workspaces that pass the same `--repo-id` to `jj cc init` share one operation log: a commit made in one workspace shows up in `jj log` of the others. Concurrent writers use lock-free additive `UpdateOpHeads` inside serializable Spanner transactions: two writers starting from the same operation head both succeed with zero lost updates, keeping both sibling heads until `ReconcileOpHeads` merges them back to a single head.
+jj-cc-server stores repository metadata (projects, repositories, commits, trees, symlinks, operations, views, operation heads, workspaces, and blob records) in [Cloud Spanner](https://cloud.google.com/spanner) when started with `--store-type spanner`, paired with an explicit blob store. Production, multi-replica, and Cloud Run deployments should pair Cloud Spanner with [Cloud Storage](https://cloud.google.com/storage) (`--gcs-bucket` / `GCS_BUCKET`) or S3-compatible object storage (`--s3-bucket` / `S3_BUCKET`). Local filesystem blobs (`--blob-path` / `BLOB_PATH`) are safe only on single-replica deployments backed by a persistent volume (and log a startup warning when paired with Cloud Spanner), while `--blob-store=memory` is reserved for throwaway tests. Workspaces that pass the same `--repo-id` to `jj cc init` share one operation log: a commit made in one workspace shows up in `jj log` of the others. Concurrent writers use lock-free additive `UpdateOpHeads` inside serializable Spanner transactions: two writers starting from the same operation head both succeed with zero lost updates, keeping both sibling heads until `ReconcileOpHeads` merges them back to a single head.
 
 Follow these steps to build the server and the jj CLI, create a database on Cloud Spanner or the Spanner emulator, start the server with an explicit blob store, connect two workspaces, verify shared history and concurrent-writer reconciliation, and clean up. Every step lists the output to expect.
 
@@ -95,15 +95,17 @@ The `until` loop waits for the emulator's REST port, which takes about a second 
 
 ## Start the server
 
-In a terminal that has `CC_SRC`, `PATH`, `SPANNER_DB` and, for the emulator, `SPANNER_EMULATOR_HOST` set, start jj-cc-server with an explicit blob store (`--blob-path` for local disk storage or `--blob-store=memory` for throwaway tests).
+In a terminal that has `CC_SRC`, `PATH`, `SPANNER_DB` and, for the emulator, `SPANNER_EMULATOR_HOST` set, start jj-cc-server with an explicit blob store. Use Cloud Storage (`--gcs-bucket` / `GCS_BUCKET`) or S3-compatible object storage (`--s3-bucket` / `S3_BUCKET`) for Cloud Spanner deployments so every replica reads and writes the same durable object pool. Use `--blob-path` (`BLOB_PATH`) only for single-replica hosts backed by a persistent volume; jj-cc-server logs a startup warning whenever local filesystem blobs are paired with Cloud Spanner.
 
-Against Cloud Spanner (using the schema already applied with `gcloud` above):
+Against Cloud Spanner (using the schema already applied with `gcloud` above and a Cloud Storage bucket):
 
 ```sh
 jj-cc-server --port 8080 --store-type spanner \
     --spanner-database "$SPANNER_DB" \
-    --blob-path /tmp/jj-cc-blobs
+    --gcs-bucket gs://my-jj-cc-blobs
 ```
+
+For a single-host local smoke run without a Cloud Storage bucket, replace `--gcs-bucket gs://my-jj-cc-blobs` with `--blob-path /tmp/jj-cc-blobs` (single-replica persistent-volume only).
 
 Against the Spanner emulator, add `--spanner-auto-migrate` so the server creates the tables on startup. Replace `--blob-path /tmp/jj-cc-blobs` with `--blob-store=memory` for throwaway runs where blobs do not need to survive restarts:
 
@@ -114,18 +116,19 @@ jj-cc-server --port 8080 --store-type spanner \
     --blob-path /tmp/jj-cc-blobs
 ```
 
-Expected output, after a few seconds:
+Expected output against the emulator with local blobs, after a few seconds:
 
 ```
-WARN jj_cc_server: Bearer token authentication disabled: gRPC services accept any caller
+WARN jj_cc_server: gRPC authentication disabled: gRPC services accept any caller
 INFO jj_cc_server: Connecting to Cloud Spanner database 'projects/…/databases/jj-cc'
+WARN jj_cc_server: Local filesystem blob store (/tmp/jj-cc-blobs) is paired with Cloud Spanner metadata. ...
 INFO jj_cc_server: Opening local filesystem blob store at /tmp/jj-cc-blobs
 INFO jj_cc_server: jj-cc-server listening on 127.0.0.1:8080
 ```
 
-The `WARN` line is expected: the server does not authenticate callers yet, so keep it on `127.0.0.1`.
+The authentication `WARN` line is expected when running without authentication configured, so keep the server on `127.0.0.1`. The local-blob `WARN` line is expected whenever `--blob-path` is paired with Cloud Spanner.
 
-Without `--spanner-auto-migrate`, the server performs no DDL on startup, so `roles/spanner.databaseUser` is sufficient on Cloud Spanner. Stop the server with Ctrl+C.
+Without `--spanner-auto-migrate`, the server performs no DDL on startup, so `roles/spanner.databaseUser` is sufficient on Cloud Spanner. When deploying the default container image ([Dockerfile](../Dockerfile), which defaults to `STORE_TYPE=sqlite` at `/data/commit_cloud.db` for standalone local runs) to Cloud Run, jj-cc-server detects `K_SERVICE` and fails closed if SQLite or local filesystem blobs are selected, so configure `STORE_TYPE=spanner` (or `STORE_TYPE=postgres`) with `GCS_BUCKET` or `S3_BUCKET`. Stop the local server with Ctrl+C.
 
 ## Connect two workspaces
 
@@ -226,6 +229,7 @@ docker rm -f spanner-emulator && unset SPANNER_EMULATOR_HOST
 
 * **`cargo build` fails with `error: linker 'cc' not found`:** no C toolchain is installed. Install `build-essential` on Debian and Ubuntu, or `gcc` on other distributions, and run the build again.
 * **The emulator `curl` calls print `Connection reset by peer` or `Failed to connect`:** the emulator was not listening yet, so the instance and database do not exist and the server cannot open `$SPANNER_DB`. Run the `until` loop, then both `curl` calls again.
-* **The server exits with `--store-type=spanner requires an explicit blob store`:** Spanner stores metadata and requires an explicit blob store so file contents do not land in memory by mistake. Pass `--blob-path /tmp/jj-cc-blobs` (or `BLOB_PATH`) for local disk storage, or `--blob-store=memory` for throwaway tests.
+* **The server exits with `--store-type=spanner requires an explicit blob store`:** Cloud Spanner stores metadata and requires an explicit blob store so file contents do not land in memory by mistake. Pass `--gcs-bucket` (`GCS_BUCKET`) or `--s3-bucket` (`S3_BUCKET`) for shared and multi-replica deployments, `--blob-path /tmp/jj-cc-blobs` (`BLOB_PATH`) for single-replica persistent-volume hosts only, or `--blob-store=memory` for throwaway tests.
+* **The server exits on Cloud Run with `Cloud Run environment detected (K_SERVICE is set)`:** the container image ([Dockerfile](../Dockerfile)) defaults to `STORE_TYPE=sqlite` on `/data/commit_cloud.db` for standalone local runs, and jj-cc-server fails closed whenever `K_SERVICE` is set with SQLite or local filesystem blobs. Set `STORE_TYPE=spanner` (with `SPANNER_DATABASE`) or `STORE_TYPE=postgres` (with `POSTGRES_URL` / `DATABASE_URL`) together with `GCS_BUCKET` or `S3_BUCKET` on the Cloud Run service.
 * **The server logs `cannot create the authentication headers` and never prints `listening`:** the server has no Google credentials. Run `gcloud auth application-default login` on the machine that runs the server, or run it on a VM whose service account has `roles/spanner.databaseUser` on the database. Check that `SPANNER_EMULATOR_HOST` is unset when the target is Cloud Spanner, and set when it is the emulator.
 * **`jj cc init` fails with `Failed to connect to Commit Cloud server: transport error`:** nothing listens on `--server` yet. Wait for `jj-cc-server listening on 127.0.0.1:8080`, and check that the port in `--server` matches `--port`; when `--spanner-auto-migrate` is set, the first start can take several seconds while the server applies the schema.
