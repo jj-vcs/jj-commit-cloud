@@ -290,6 +290,7 @@ pub const SANITIZED_SERVER_ENV_VARS: &[&str] = &[
     "JJ_CC_AUTH_K8S_CA_CERT",
     "JJ_CC_AUTH_K8S_SA_TOKEN_FILE",
     "METRICS_LISTEN",
+    "K_SERVICE",
 ];
 
 enum StdoutStartupError {
@@ -1191,6 +1192,7 @@ mod tests {
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"SERVER_PROJECT_CACHE_ENTRIES"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"STREAM_SPILL_BUDGET_MB"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"SPILL_DIR"));
+        assert!(SANITIZED_SERVER_ENV_VARS.contains(&"K_SERVICE"));
     }
 
     #[tokio::test]
