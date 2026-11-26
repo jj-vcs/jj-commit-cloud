@@ -12,20 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Entrypoint for `jj-cc-server`, wiring gRPC `BackendService`, `OpStoreService`,
-//! `WorkspaceService`, and `tonic_health` with optional constant-time Bearer token
-//! authentication.
+//! Entrypoint and CLI wiring for the `jj-cc-server` gRPC server.
 //!
-//! # Cross-Process and RPC Boundaries
-//! Wraps `BackendService`, `OpStoreService`, and `WorkspaceService` in
-//! [`BearerAuthInterceptor`] while leaving `tonic_health` open for unauthenticated
-//! liveness/readiness probes, and refuses to bind non-loopback `--host` interfaces without
-//! authentication unless `--allow-unauthenticated` is explicitly enabled.
+//! # Authority and Crash-Safety Ordering
+//! Pairs a durable [`MetadataStore`] (`memory`, `sqlite`, or `spanner`) with a
+//! content-addressed [`BlobStore`] (`memory` or `local`) inside [`CompositeStore`]
+//! with `validate_dependencies` enabled before serving gRPC traffic. Refuses to start
+//! `--store-type=spanner` without an explicit blob store so metadata never outlives
+//! throwaway in-memory blobs.
+//!
+//! # Security and Network Boundaries
+//! Loads optional Bearer tokens from `--auth-token` / `--auth-token-file`, scrubs raw
+//! secret buffers after building [`BearerAuthInterceptor`], fails closed on empty token
+//! specs or unauthenticated non-loopback binds (unless `--allow-unauthenticated`), and
+//! exposes gRPC health probes unauthenticated for readiness checks.
 
-#![allow(clippy::result_large_err)]
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
-use std::sync::Arc;
 use tonic::transport::Server;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -33,56 +38,200 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use cc_common::backend::backend_service_server::BackendServiceServer;
 use cc_common::op_store::op_store_service_server::OpStoreServiceServer;
 use cc_common::workspace::workspace_service_server::WorkspaceServiceServer;
+use jj_commit_cloud_server::auth::{
+    BearerAuthInterceptor, load_tokens_from_file, resolve_listen_addrs, scrub_tokens,
+};
+use jj_commit_cloud_server::backend::{
+    CommitCloudBackendService, DEFAULT_STREAM_SPILL_BUDGET_BYTES,
+    DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
+};
+use jj_commit_cloud_server::op_store::CommitCloudOpStoreService;
+use jj_commit_cloud_server::store::{
+    BlobStore, CompositeStore, CompositeStoreConfig, LocalFsBlobStore, MemoryBlobStore,
+    MemoryMetadataStore, MetadataStore, SpannerConnectConfig, SpannerMetadataStore,
+    SqliteMetadataStore,
+};
+use jj_commit_cloud_server::workspace::CommitCloudWorkspaceService;
 
-pub mod auth;
-mod backend;
-pub mod error_util;
-mod hash_utils;
-pub mod jj_lib_adapters;
-mod op_store;
-pub mod reconcile_op_heads;
-pub mod store;
-mod workspace;
-
-use auth::{BearerAuthInterceptor, load_tokens_from_file, resolve_listen_addrs, scrub_tokens};
-use backend::CommitCloudBackendService;
-use op_store::CommitCloudOpStoreService;
-use store::{MemoryStore, Store};
-use workspace::CommitCloudWorkspaceService;
-
-// Storage backend to run the server against.
-#[derive(Copy, Clone, Debug, ValueEnum)]
+/// Metadata storage backend to run the server against.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 enum StoreType {
     Memory,
     Sqlite,
     Spanner,
 }
 
+/// Content-addressed blob storage backend.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum BlobStoreType {
+    Memory,
+    Local,
+}
+
+/// Upper bound for `--inline-blob-threshold-bytes` (4 MiB), matching the streaming upload
+/// spill threshold and staying well under Cloud Spanner's 10 MiB column limit.
+const MAX_INLINE_BLOB_THRESHOLD_BYTES: usize = DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES;
+
+/// Default value for `--stream-spill-budget-mb` (1024 MiB = 1 GiB).
+const DEFAULT_STREAM_SPILL_BUDGET_MB: u64 = DEFAULT_STREAM_SPILL_BUDGET_BYTES / (1024 * 1024);
+
+fn parse_inline_blob_threshold_bytes(raw: &str) -> Result<usize, String> {
+    let value: usize = raw
+        .parse()
+        .map_err(|e| format!("invalid --inline-blob-threshold-bytes value '{raw}': {e}"))?;
+    if value > MAX_INLINE_BLOB_THRESHOLD_BYTES {
+        return Err(format!(
+            "--inline-blob-threshold-bytes ({value}) exceeds maximum allowed value of \
+             {MAX_INLINE_BLOB_THRESHOLD_BYTES} bytes (4 MiB)"
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_stream_spill_budget_mb(raw: &str) -> Result<u64, String> {
+    let value: u64 = raw
+        .parse()
+        .map_err(|e| format!("invalid --stream-spill-budget-mb value '{raw}': {e}"))?;
+    let fits_bytes = value.checked_mul(1024 * 1024).is_some();
+    let fits_permits = value
+        .checked_mul(1024)
+        .is_some_and(|kib| kib <= tokio::sync::Semaphore::MAX_PERMITS as u64);
+    if !fits_bytes || !fits_permits {
+        return Err(format!(
+            "--stream-spill-budget-mb ({value}) exceeds maximum supported spill budget"
+        ));
+    }
+    Ok(value)
+}
+
+fn prepare_spill_dir(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    match std::fs::metadata(dir) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(format!(
+                    "--spill-dir '{}' exists but is not a directory",
+                    dir.display()
+                )
+                .into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("failed to create --spill-dir '{}': {e}", dir.display()))?;
+        }
+        Err(e) => {
+            return Err(format!("failed to inspect --spill-dir '{}': {e}", dir.display()).into());
+        }
+    }
+    // Probe writability at startup so misconfigured mounts fail fast before serving traffic.
+    let probe = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("--spill-dir '{}' is not writable: {e}", dir.display()))?;
+    drop(probe);
+    Ok(())
+}
+
+// No Debug derive: `auth_tokens` holds secrets.
 #[derive(Parser)]
-#[command(name = "jj-cc-server", about = "Jujutsu Commit Cloud Server")]
+#[command(name = "jj-cc-server", about = "jj Commit Cloud Server")]
 struct Args {
     /// Host interface to bind to
-    #[arg(long, default_value = "127.0.0.1")]
+    #[arg(long, env = "HOST", default_value = "127.0.0.1")]
     host: String,
 
     /// Port to listen on (use 0 for ephemeral port assignment)
-    #[arg(short, long, default_value_t = 8080)]
+    #[arg(short, long, env = "PORT", default_value_t = 8080)]
     port: u16,
 
-    /// Storage backend type
-    #[arg(long, value_enum, default_value_t = StoreType::Memory)]
+    /// Metadata storage backend type
+    #[arg(long, env = "STORE_TYPE", value_enum, default_value_t = StoreType::Memory)]
     store_type: StoreType,
 
+    /// Blob storage backend type (auto-detected from store-type and --blob-path if omitted;
+    /// required with --store-type=spanner unless --blob-path is set)
+    #[arg(long, env = "BLOB_STORE", value_enum)]
+    blob_store: Option<BlobStoreType>,
+
+    /// Maximum blob size in bytes stored inline inside MetadataStore (0 disables inlining;
+    /// max 4 MiB)
+    #[arg(
+        long,
+        env = "INLINE_BLOB_THRESHOLD_BYTES",
+        default_value_t = 0,
+        value_parser = parse_inline_blob_threshold_bytes
+    )]
+    inline_blob_threshold_bytes: usize,
+
+    /// Opt-in capacity for the cross-request project/repository registration cache
+    /// (`0` disables cross-request namespace caching by default)
+    #[arg(long, env = "SERVER_PROJECT_CACHE_ENTRIES", default_value_t = 0)]
+    server_project_cache_entries: usize,
+
+    /// Server-wide disk budget in MiB for temporary files spilled by `WriteFileStream`
+    /// uploads (`0` rejects all disk spills)
+    #[arg(
+        long,
+        env = "STREAM_SPILL_BUDGET_MB",
+        default_value_t = DEFAULT_STREAM_SPILL_BUDGET_MB,
+        value_parser = parse_stream_spill_budget_mb
+    )]
+    stream_spill_budget_mb: u64,
+
+    /// Optional directory for temporary `WriteFileStream` upload spill files (defaults to the
+    /// OS temp directory when unset)
+    #[arg(long, env = "SPILL_DIR")]
+    spill_dir: Option<PathBuf>,
+
     /// Path to SQLite database file (defaults to ~/.jj-cc-server/commit_cloud.db)
+    #[arg(long, env = "SQLITE_PATH")]
+    sqlite_path: Option<PathBuf>,
+
+    /// Root directory for local content-addressed blob storage
+    #[arg(long, env = "BLOB_PATH")]
+    blob_path: Option<PathBuf>,
+
+    /// Optional logical location URI override for local blob store (e.g. gs://region-a)
+    #[arg(long, env = "BLOB_LOCATION_ID")]
+    blob_location_id: Option<String>,
+
+    /// Cloud Spanner database resource path (projects/<p>/instances/<i>/databases/<d>)
+    #[arg(long, visible_alias = "spanner-db", env = "SPANNER_DATABASE")]
+    spanner_database: Option<String>,
+
+    /// Optional Spanner gRPC endpoint override (e.g. Spanner Omni or custom emulator URL)
+    #[arg(long, env = "SPANNER_ENDPOINT")]
+    spanner_endpoint: Option<String>,
+
+    /// Optional Spanner HTTP/REST admin endpoint override for DDL auto-migration
+    #[arg(long, env = "SPANNER_EMULATOR_REST_HOST")]
+    spanner_admin_endpoint: Option<String>,
+
+    /// Automatically create missing Spanner database and apply spanner_schema.sql on startup
+    #[arg(long, env = "SPANNER_AUTO_MIGRATE")]
+    spanner_auto_migrate: bool,
+
+    /// Target a local Cloud Spanner Emulator (allows plaintext endpoints and HTTP/1.0 REST DDL
+    /// administration without setting SPANNER_EMULATOR_HOST)
+    #[arg(long, env = "SPANNER_EMULATOR", default_value_t = false)]
+    spanner_emulator: bool,
+
+    /// Connect to a containerized Spanner Omni endpoint instead of managed Cloud Spanner
     #[arg(long)]
-    sqlite_path: Option<std::path::PathBuf>,
+    spanner_omni: bool,
 
-    /// Spanner database resource path (e.g. projects/<project>/instances/<instance>/databases/<db>)
-    #[arg(long, env = "SPANNER_DATABASE")]
-    spanner_db: Option<String>,
+    /// Path to custom Root CA PEM file for Spanner Omni TLS verification
+    #[arg(long)]
+    spanner_omni_ca_cert: Option<PathBuf>,
 
-    /// Comma-separated graphic-ASCII Bearer token(s) required on gRPC requests (prefer
-    /// `--auth-token-file` on shared hosts where CLI arguments appear in process listings)
+    /// Path to client certificate PEM file for Spanner Omni mTLS authentication
+    #[arg(long)]
+    spanner_omni_client_cert: Option<PathBuf>,
+
+    /// Path to client private key PEM file for Spanner Omni mTLS authentication
+    #[arg(long)]
+    spanner_omni_client_key: Option<PathBuf>,
+
+    /// Optional Bearer token(s) required on gRPC requests (comma-separated; health checks stay
+    /// open)
     #[arg(
         long = "auth-token",
         env = "JJ_CC_SERVER_AUTH_TOKEN",
@@ -91,8 +240,7 @@ struct Args {
     )]
     auth_tokens: Vec<String>,
 
-    /// Path to a UTF-8 file containing newline- or comma-separated graphic-ASCII Bearer
-    /// token(s) (whitespace-delimited `#` comments and blank lines are ignored)
+    /// Path to a file containing Bearer token(s) (newline- or comma-separated)
     #[arg(long = "auth-token-file", env = "JJ_CC_SERVER_AUTH_TOKEN_FILE")]
     auth_token_file: Option<std::path::PathBuf>,
 
@@ -102,66 +250,99 @@ struct Args {
     allow_unauthenticated: bool,
 }
 
-pub struct CommitCloudServerImpl {
-    pub store: Arc<dyn Store>,
+fn default_server_data_dir() -> PathBuf {
+    std::env::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".jj-cc-server")
 }
 
-impl Default for CommitCloudServerImpl {
-    fn default() -> Self {
-        Self {
-            store: Arc::new(MemoryStore::default()),
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ResolvedBlobStore {
+    Memory,
+    Local(PathBuf),
+}
+
+fn resolve_blob_store(
+    store_type: StoreType,
+    resolved_sqlite_path: &Path,
+    blob_store: Option<BlobStoreType>,
+    blob_path: Option<&Path>,
+    default_data_dir: &Path,
+) -> ResolvedBlobStore {
+    let sqlite_is_memory =
+        store_type == StoreType::Sqlite && resolved_sqlite_path == Path::new(":memory:");
+    let effective_blob_store = blob_store.unwrap_or(if blob_path.is_some() {
+        BlobStoreType::Local
+    } else {
+        match store_type {
+            StoreType::Memory => BlobStoreType::Memory,
+            StoreType::Sqlite if sqlite_is_memory => BlobStoreType::Memory,
+            // Spanner startup rejects a missing --blob-store and --blob-path above.
+            StoreType::Sqlite | StoreType::Spanner => BlobStoreType::Local,
+        }
+    });
+    match effective_blob_store {
+        BlobStoreType::Memory => ResolvedBlobStore::Memory,
+        BlobStoreType::Local => {
+            let blob_root = blob_path.map(Path::to_path_buf).unwrap_or_else(|| {
+                if store_type == StoreType::Sqlite && !sqlite_is_memory {
+                    let mut p = resolved_sqlite_path.as_os_str().to_os_string();
+                    p.push(".blobs");
+                    PathBuf::from(p)
+                } else {
+                    default_data_dir.join("blobs")
+                }
+            });
+            ResolvedBlobStore::Local(blob_root)
         }
     }
 }
 
-pub fn get_default_sqlite_path_from_home(
-    home: Option<&std::path::Path>,
-) -> Result<std::path::PathBuf, std::io::Error> {
-    if let Some(home_dir) = home {
-        let dir = home_dir.join(".jj-cc-server");
-        std::fs::create_dir_all(&dir).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!(
-                    "Failed to create default SQLite directory '{}': {}",
-                    dir.display(),
-                    e
-                ),
-            )
-        })?;
-        Ok(dir.join("commit_cloud.db"))
-    } else {
-        warn!("HOME environment variable is not set; using local directory for SQLite database");
-        Ok(std::path::PathBuf::from("commit_cloud.db"))
-    }
-}
+fn build_spanner_connect_config(
+    args: &Args,
+    database: String,
+    emulator_host_env: Option<&str>,
+    emulator_rest_host_env: Option<&str>,
+) -> SpannerConnectConfig {
+    let has_tls_certs = args.spanner_omni_ca_cert.is_some()
+        || args.spanner_omni_client_cert.is_some()
+        || args.spanner_omni_client_key.is_some();
+    let tls_or_omni = args.spanner_omni || has_tls_certs;
+    let emulator_host = emulator_host_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let emulator_rest_host = emulator_rest_host_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let emulator = !tls_or_omni
+        && (args.spanner_emulator || emulator_host.is_some() || emulator_rest_host.is_some());
+    let endpoint = args
+        .spanner_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(if emulator { emulator_host } else { None });
+    let admin_endpoint = args
+        .spanner_admin_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(if emulator { emulator_rest_host } else { None });
 
-pub fn get_default_sqlite_path() -> Result<std::path::PathBuf, std::io::Error> {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    get_default_sqlite_path_from_home(home.as_deref())
-}
-
-pub fn resolve_sqlite_path(
-    custom_path: Option<std::path::PathBuf>,
-) -> Result<std::path::PathBuf, std::io::Error> {
-    if let Some(path) = custom_path {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!(
-                        "Failed to create parent directory '{}' for SQLite database: {}",
-                        parent.display(),
-                        e
-                    ),
-                )
-            })?;
-        }
-        Ok(path)
-    } else {
-        get_default_sqlite_path()
+    SpannerConnectConfig {
+        database,
+        endpoint,
+        admin_endpoint,
+        omni: args.spanner_omni,
+        omni_ca_cert: args.spanner_omni_ca_cert.clone(),
+        omni_client_cert: args.spanner_omni_client_cert.clone(),
+        omni_client_key: args.spanner_omni_client_key.clone(),
+        auto_migrate: args.spanner_auto_migrate,
+        emulator,
     }
 }
 
@@ -178,12 +359,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with(tracing_subscriber::fmt::layer())
         .with(
             tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("jj_cc_server=info".parse()?),
+                .add_directive("jj_cc_server=info".parse()?)
+                .add_directive("jj_commit_cloud_server=info".parse()?),
         )
         .init();
 
     let mut args = Args::parse();
-
+    args.sqlite_path = args
+        .sqlite_path
+        .filter(|p| !p.as_os_str().is_empty() && p.to_str().is_none_or(|s| !s.trim().is_empty()));
+    args.blob_path = args
+        .blob_path
+        .filter(|p| !p.as_os_str().is_empty() && p.to_str().is_none_or(|s| !s.trim().is_empty()));
+    args.spill_dir = args
+        .spill_dir
+        .filter(|p| !p.as_os_str().is_empty() && p.to_str().is_none_or(|s| !s.trim().is_empty()));
+    if let Some(ref spill_dir) = args.spill_dir {
+        prepare_spill_dir(spill_dir)?;
+    }
+    args.blob_location_id = args
+        .blob_location_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    args.spanner_database = args
+        .spanner_database
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut combined_tokens = std::mem::take(&mut args.auth_tokens);
     if let Some(token_file) = &args.auth_token_file {
         match load_tokens_from_file(token_file) {
@@ -200,6 +401,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(combined_tokens);
     let auth = auth_res?;
 
+    // A secret that renders as "" or " , " must not leave the server open without a trace.
     let cli_auth_flag = std::env::args_os().any(|a| {
         let s = a.to_string_lossy();
         s == "--auth-token" || s.starts_with("--auth-token=")
@@ -210,7 +412,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         || std::env::var_os("JJ_CC_SERVER_AUTH_TOKEN").is_some();
     if auth_requested && !auth.is_enabled() {
         return Err(
-            "--auth-token (or JJ_CC_SERVER_AUTH_TOKEN) is set but contains no non-empty token; unset it to run without authentication"
+            "--auth-token (or JJ_CC_SERVER_AUTH_TOKEN) is set but contains no non-empty \
+                    token; unset it to run without authentication"
                 .into(),
         );
     }
@@ -227,27 +430,84 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         warn!("Bearer token authentication disabled: gRPC services accept any caller");
     }
 
-    let store: Arc<dyn Store> = match args.store_type {
-        StoreType::Memory => Arc::new(MemoryStore::default()),
+    let default_data_dir = default_server_data_dir();
+    let resolved_sqlite_path = args
+        .sqlite_path
+        .clone()
+        .unwrap_or_else(|| default_data_dir.join("commit_cloud.db"));
+    let has_blob_path = args.blob_path.is_some();
+    let metadata_store: Arc<dyn MetadataStore> = match args.store_type {
+        StoreType::Memory => Arc::new(MemoryMetadataStore::new()),
         StoreType::Sqlite => {
-            let path = resolve_sqlite_path(args.sqlite_path)?;
-            info!("Opening SQLite Database Store at '{}'", path.display());
-            Arc::new(store::SqliteStore::open(&path).map_err(|e| {
-                format!(
-                    "Failed to open SQLite database at '{}': {}",
-                    path.display(),
-                    e
-                )
-            })?)
+            info!(
+                "Opening SQLite metadata store at {}",
+                resolved_sqlite_path.display()
+            );
+            Arc::new(SqliteMetadataStore::open(&resolved_sqlite_path)?)
         }
         StoreType::Spanner => {
-            let spanner_db = args.spanner_db.ok_or_else(|| {
-                "--spanner-db (or SPANNER_DATABASE environment variable) must be specified when using the spanner store type"
-            })?;
-            info!("Connecting to Cloud Spanner at '{spanner_db}'");
-            Arc::new(store::SpannerStore::connect(&spanner_db).await?)
+            let database = args.spanner_database.clone().ok_or(
+                "--spanner-database (or SPANNER_DATABASE) is required when --store-type=spanner",
+            )?;
+            // Durable metadata over a silent in-memory blob default would lose file contents
+            // on restart while commits and trees still reference them.
+            if args.blob_store.is_none() && !has_blob_path {
+                return Err("--store-type=spanner requires an explicit blob store: set \
+                            --blob-path (BLOB_PATH), or pass \
+                            --blob-store=memory (BLOB_STORE=memory) for throwaway tests"
+                    .into());
+            }
+            info!("Connecting to Cloud Spanner database '{database}'");
+            let emulator_host_env = std::env::var("SPANNER_EMULATOR_HOST").ok();
+            let emulator_rest_host_env = std::env::var("SPANNER_EMULATOR_REST_HOST").ok();
+            let cfg = build_spanner_connect_config(
+                &args,
+                database,
+                emulator_host_env.as_deref(),
+                emulator_rest_host_env.as_deref(),
+            );
+            Arc::new(SpannerMetadataStore::connect(&cfg).await?)
         }
     };
+    let resolved_blob_store = resolve_blob_store(
+        args.store_type,
+        &resolved_sqlite_path,
+        args.blob_store,
+        args.blob_path.as_deref(),
+        &default_data_dir,
+    );
+    if matches!(resolved_blob_store, ResolvedBlobStore::Memory)
+        && args.store_type != StoreType::Memory
+    {
+        warn!("Blob payloads are kept in memory and are lost on restart");
+    }
+
+    let blob_store: Arc<dyn BlobStore> = match resolved_blob_store {
+        ResolvedBlobStore::Memory => match &args.blob_location_id {
+            Some(loc) => Arc::new(MemoryBlobStore::with_location(loc.clone())),
+            None => Arc::new(MemoryBlobStore::new()),
+        },
+        ResolvedBlobStore::Local(blob_root) => {
+            info!(
+                "Opening local filesystem blob store at {}",
+                blob_root.display()
+            );
+            match &args.blob_location_id {
+                Some(loc) => Arc::new(LocalFsBlobStore::open_with_location_id(&blob_root, loc)?),
+                None => Arc::new(LocalFsBlobStore::open(&blob_root)?),
+            }
+        }
+    };
+
+    let store = Arc::new(CompositeStore::with_config(
+        metadata_store,
+        blob_store,
+        CompositeStoreConfig {
+            inline_blob_threshold: args.inline_blob_threshold_bytes,
+            validate_dependencies: true,
+            registered_projects_cache_capacity: args.server_project_cache_entries,
+        },
+    ));
 
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
@@ -268,7 +528,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     info!("jj-cc-server listening on {}", local_addr);
 
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-    let backend_service = CommitCloudBackendService::new(store.clone());
+    let stream_spill_budget_bytes = args.stream_spill_budget_mb * 1024 * 1024;
+    let mut backend_service = CommitCloudBackendService::new(store.clone())
+        .with_stream_spill_budget_bytes(stream_spill_budget_bytes);
+    if let Some(spill_dir) = args.spill_dir {
+        info!(
+            "Using upload spill directory {} (budget: {} MiB)",
+            spill_dir.display(),
+            args.stream_spill_budget_mb
+        );
+        backend_service = backend_service.with_spill_dir(spill_dir);
+    }
     let op_store_service = CommitCloudOpStoreService::new(store.clone());
     let workspace_service = CommitCloudWorkspaceService::new(store);
 
@@ -276,97 +546,240 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .http2_max_header_list_size(64 * 1024)
         .add_service(health_service)
         .add_service(tonic::service::interceptor::InterceptedService::new(
-            BackendServiceServer::new(backend_service),
+            BackendServiceServer::new(backend_service)
+                .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES),
             auth.clone(),
         ))
         .add_service(tonic::service::interceptor::InterceptedService::new(
-            OpStoreServiceServer::new(op_store_service),
+            OpStoreServiceServer::new(op_store_service)
+                .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES),
             auth.clone(),
         ))
         .add_service(tonic::service::interceptor::InterceptedService::new(
-            WorkspaceServiceServer::new(workspace_service),
+            WorkspaceServiceServer::new(workspace_service)
+                .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES),
             auth,
         ))
-        .serve_with_incoming_shutdown(incoming, async {
-            match tokio::signal::ctrl_c().await {
-                Ok(()) => {
-                    info!("Shutdown signal received, shutting down gracefully...");
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to listen for shutdown signal: {}, shutting down...",
-                        e
-                    );
-                }
-            }
-        })
+        .serve_with_incoming_shutdown(incoming, shutdown_signal())
         .await?;
 
     Ok(())
 }
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("installing SIGTERM handler should succeed");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("SIGINT received, shutting down...");
+            }
+            _ = sigterm.recv() => {
+                info!("SIGTERM received, shutting down...");
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => info!("Shutdown signal received, shutting down..."),
+            Err(e) => tracing::warn!("Failed to listen for shutdown signal: {e}, shutting down..."),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
 
     #[test]
-    fn test_default_sqlite_path_happy_path() {
-        let temp_dir = tempdir().unwrap();
-        let path = get_default_sqlite_path_from_home(Some(temp_dir.path())).unwrap();
-        assert!(path.ends_with("commit_cloud.db"));
-        assert!(temp_dir.path().join(".jj-cc-server").is_dir());
-    }
+    fn test_cli_spanner_emulator_flag_defaults_false_and_parses_true() {
+        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        assert!(!default_args.spanner_emulator);
+        assert_eq!(default_args.server_project_cache_entries, 0);
 
-    #[test]
-    fn test_default_sqlite_path_without_home() {
-        let path = get_default_sqlite_path_from_home(None).unwrap();
-        assert_eq!(path, std::path::PathBuf::from("commit_cloud.db"));
-    }
+        let emu_args = Args::try_parse_from([
+            "jj-cc-server",
+            "--store-type=spanner",
+            "--spanner-database=projects/p/instances/i/databases/d",
+            "--spanner-endpoint=127.0.0.1:9010",
+            "--spanner-emulator",
+            "--spanner-auto-migrate",
+            "--blob-store=memory",
+            "--server-project-cache-entries=2048",
+        ])
+        .unwrap();
+        assert!(emu_args.spanner_emulator);
+        assert!(emu_args.spanner_auto_migrate);
+        assert_eq!(emu_args.spanner_endpoint.as_deref(), Some("127.0.0.1:9010"));
+        assert_eq!(emu_args.server_project_cache_entries, 2048);
 
-    #[test]
-    fn test_default_sqlite_path_failure_when_dir_creation_fails() {
-        let temp_dir = tempdir().unwrap();
-        let blocker_file = temp_dir.path().join(".jj-cc-server");
-        std::fs::write(&blocker_file, "blocking file").unwrap();
-
-        let result = get_default_sqlite_path_from_home(Some(temp_dir.path()));
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        let expected_io_err = std::fs::create_dir_all(&blocker_file).unwrap_err();
-        let expected_msg = format!(
-            "Failed to create default SQLite directory '{}': {}",
-            blocker_file.display(),
-            expected_io_err
+        // `SPANNER_EMULATOR_HOST` is plumbed explicitly into `SpannerConnectConfig` at the CLI
+        // boundary when Omni/TLS is not enabled, and ignored when `--spanner-omni` is set.
+        let env_cfg = build_spanner_connect_config(
+            &default_args,
+            "projects/p/instances/i/databases/d".to_string(),
+            Some("127.0.0.1:9010"),
+            Some("127.0.0.1:9020"),
         );
-        assert_eq!(err.to_string(), expected_msg);
-    }
+        assert!(env_cfg.emulator);
+        assert_eq!(env_cfg.endpoint.as_deref(), Some("127.0.0.1:9010"));
+        assert_eq!(env_cfg.admin_endpoint.as_deref(), Some("127.0.0.1:9020"));
 
-    #[test]
-    fn test_resolve_sqlite_path_custom_happy_path() {
-        let temp_dir = tempdir().unwrap();
-        let db_path = temp_dir.path().join("nested").join("custom.db");
-        let resolved = resolve_sqlite_path(Some(db_path.clone())).unwrap();
-        assert_eq!(resolved, db_path);
-        assert!(temp_dir.path().join("nested").is_dir());
-    }
-
-    #[test]
-    fn test_resolve_sqlite_path_custom_failure() {
-        let temp_dir = tempdir().unwrap();
-        let blocker_file = temp_dir.path().join("nested");
-        std::fs::write(&blocker_file, "blocking file").unwrap();
-
-        let db_path = blocker_file.join("custom.db");
-        let result = resolve_sqlite_path(Some(db_path));
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        let expected_io_err = std::fs::create_dir_all(&blocker_file).unwrap_err();
-        let expected_msg = format!(
-            "Failed to create parent directory '{}' for SQLite database: {}",
-            blocker_file.display(),
-            expected_io_err
+        let omni_args = Args::try_parse_from([
+            "jj-cc-server",
+            "--spanner-omni",
+            "--spanner-endpoint=omni.internal:443",
+        ])
+        .unwrap();
+        let omni_cfg = build_spanner_connect_config(
+            &omni_args,
+            "projects/p/instances/i/databases/d".to_string(),
+            Some("127.0.0.1:9010"),
+            Some("127.0.0.1:9020"),
         );
-        assert_eq!(err.to_string(), expected_msg);
+        assert!(!omni_cfg.emulator);
+        assert_eq!(omni_cfg.endpoint.as_deref(), Some("omni.internal:443"));
+        assert_eq!(omni_cfg.admin_endpoint, None);
+    }
+
+    #[test]
+    fn test_cli_inline_blob_threshold_bytes_enforces_4mib_upper_bound() {
+        let max_arg = format!("--inline-blob-threshold-bytes={MAX_INLINE_BLOB_THRESHOLD_BYTES}");
+        let at_max = Args::try_parse_from(["jj-cc-server", &max_arg]).unwrap();
+        assert_eq!(
+            at_max.inline_blob_threshold_bytes,
+            MAX_INLINE_BLOB_THRESHOLD_BYTES
+        );
+
+        let over_arg = format!(
+            "--inline-blob-threshold-bytes={}",
+            MAX_INLINE_BLOB_THRESHOLD_BYTES + 1
+        );
+        let err = Args::try_parse_from(["jj-cc-server", &over_arg])
+            .err()
+            .expect("value above 4 MiB must be rejected");
+        assert!(
+            err.to_string().contains("exceeds maximum allowed value"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_resolve_blob_store_handles_sqlite_memory_without_literal_memory_blobs_dir() {
+        let default_dir = Path::new("/var/lib/jj-cc-server");
+        let sqlite_mem = Path::new(":memory:");
+        let sqlite_file = Path::new("/tmp/commit_cloud.db");
+        let explicit_blobs = Path::new("/tmp/custom-blobs");
+
+        // --store-type=sqlite --sqlite-path=:memory: defaults to in-memory blobs.
+        assert_eq!(
+            resolve_blob_store(StoreType::Sqlite, sqlite_mem, None, None, default_dir),
+            ResolvedBlobStore::Memory
+        );
+        // Explicit --blob-store=local without --blob-path falls back to default data dir,
+        // never `./:memory:.blobs`.
+        assert_eq!(
+            resolve_blob_store(
+                StoreType::Sqlite,
+                sqlite_mem,
+                Some(BlobStoreType::Local),
+                None,
+                default_dir
+            ),
+            ResolvedBlobStore::Local(default_dir.join("blobs"))
+        );
+        // Explicit --blob-path uses Local with that exact path even for :memory: SQLite.
+        assert_eq!(
+            resolve_blob_store(
+                StoreType::Sqlite,
+                sqlite_mem,
+                None,
+                Some(explicit_blobs),
+                default_dir
+            ),
+            ResolvedBlobStore::Local(explicit_blobs.to_path_buf())
+        );
+        // File-backed SQLite still derives a sibling `<db>.blobs` directory by default.
+        assert_eq!(
+            resolve_blob_store(StoreType::Sqlite, sqlite_file, None, None, default_dir),
+            ResolvedBlobStore::Local(PathBuf::from("/tmp/commit_cloud.db.blobs"))
+        );
+        // Memory metadata defaults to Memory blobs; Spanner with explicit local falls back to
+        // default data dir.
+        assert_eq!(
+            resolve_blob_store(StoreType::Memory, sqlite_file, None, None, default_dir),
+            ResolvedBlobStore::Memory
+        );
+        assert_eq!(
+            resolve_blob_store(
+                StoreType::Spanner,
+                sqlite_file,
+                Some(BlobStoreType::Local),
+                None,
+                default_dir
+            ),
+            ResolvedBlobStore::Local(default_dir.join("blobs"))
+        );
+    }
+
+    #[test]
+    fn test_cli_stream_spill_budget_and_spill_dir_flags_and_validation() {
+        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        assert_eq!(
+            default_args.stream_spill_budget_mb,
+            DEFAULT_STREAM_SPILL_BUDGET_MB
+        );
+        assert_eq!(default_args.spill_dir, None);
+
+        let custom_args = Args::try_parse_from([
+            "jj-cc-server",
+            "--stream-spill-budget-mb=256",
+            "--spill-dir=/var/tmp/jj-cc-spills",
+        ])
+        .unwrap();
+        assert_eq!(custom_args.stream_spill_budget_mb, 256);
+        assert_eq!(
+            custom_args.spill_dir,
+            Some(PathBuf::from("/var/tmp/jj-cc-spills"))
+        );
+
+        let zero_args =
+            Args::try_parse_from(["jj-cc-server", "--stream-spill-budget-mb=0"]).unwrap();
+        assert_eq!(zero_args.stream_spill_budget_mb, 0);
+
+        let overflow_arg = format!("--stream-spill-budget-mb={}", u64::MAX);
+        let err = Args::try_parse_from(["jj-cc-server", &overflow_arg])
+            .err()
+            .expect("overflowing spill budget must be rejected");
+        assert!(
+            err.to_string()
+                .contains("exceeds maximum supported spill budget"),
+            "unexpected error: {err}"
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let nested_spill_dir = temp.path().join("nested").join("spills");
+        prepare_spill_dir(&nested_spill_dir).unwrap();
+        assert!(nested_spill_dir.is_dir());
+        assert_eq!(
+            std::fs::read_dir(&nested_spill_dir).unwrap().count(),
+            0,
+            "startup writability probe must leave no stray files"
+        );
+        // Existing directory also passes validation.
+        prepare_spill_dir(&nested_spill_dir).unwrap();
+
+        let not_a_dir = temp.path().join("regular-file");
+        std::fs::write(&not_a_dir, b"not a directory").unwrap();
+        let file_err = prepare_spill_dir(&not_a_dir).unwrap_err();
+        assert!(
+            file_err.to_string().contains("not a directory"),
+            "unexpected error: {file_err}"
+        );
     }
 }

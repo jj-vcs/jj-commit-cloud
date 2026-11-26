@@ -52,10 +52,8 @@ package commit_cloud.backend;
 // - `RESOURCE_EXHAUSTED`: `WriteFileStream` upload exceeds the server's maximum
 //   blob size (512 MiB).
 // - `DATA_LOSS`: Stored symlink bytes are not valid UTF-8 or contain NUL bytes.
-// - `UNIMPLEMENTED`: Requested RPC, option, field (`Commit.external_ids`), or
-//   repository `HashAlgorithm` is not yet enabled on this server (new RPCs,
-//   pagination/range options, watermark sync, and `Commit.external_ids`
-//   persistence are implemented in follow-up server PR #79).
+// - `UNIMPLEMENTED`: Requested option or repository `HashAlgorithm` is not yet
+//   enabled on this server.
 service BackendService {
   // Registers or ensures a shared `project_id` namespace that owns immutable
   // commits, directory trees, symlinks, and blob reachability across sibling
@@ -78,43 +76,37 @@ service BackendService {
 
   // Lists `commit_id` digests stored in `project_id`. Supports both full-scan
   // key-order cursor pagination (`page_token`) and incremental watermark sync
-  // (`since_token`, implemented in follow-up server PR #79 and returning
-  // `UNIMPLEMENTED` when watermark tracking is not enabled). On a multi-page
-  // full scan (`since_token` empty), the server snapshots `sync_token` at the
-  // start of page 1 and carries it across `next_page_token` so concurrent
-  // inserts behind the `commit_id` cursor are never missed by subsequent
-  // `since_token` calls. On an incremental scan (`since_token` non-empty),
-  // pages advance in watermark order and `sync_token` tracks the high-water
-  // mark of the returned commits (or stays at `since_token` when no new commits
-  // exist).
+  // (`since_token`). On a multi-page full scan (`since_token` empty), the
+  // server snapshots `sync_token` at the start of page 1 and carries it across
+  // `next_page_token` so concurrent inserts behind the `commit_id` cursor are
+  // never missed by subsequent `since_token` calls. On an incremental scan
+  // (`since_token` non-empty), pages advance in watermark order and
+  // `sync_token` tracks the high-water mark of the returned commits (or stays
+  // at `since_token` when no new commits exist).
   rpc ListCommits(ListCommitsRequest) returns (ListCommitsResponse);
 
   // Resolves a hex `commit_id` prefix within `project_id` via primary-key range
-  // scan (implemented in follow-up server PR #79; returns `UNIMPLEMENTED` until
-  // enabled). The virtual all-zero `ROOT_COMMIT_ID` participates in prefix
-  // matching even when no physical root commit row is stored.
+  // scan. The virtual all-zero `ROOT_COMMIT_ID` participates in prefix matching
+  // even when no physical root commit row is stored.
   rpc ResolveCommitPrefix(ResolveCommitPrefixRequest)
       returns (ResolveCommitPrefixResponse);
 
   // Resolves a `change_id` prefix (accepting either `z-k` reverse-hex or
   // `0-9a-f` hex) scoped to commits reachable from `visible_head_ids` or
-  // `repo_id`'s current views (matching `jj_lib::index::Index` semantics;
-  // implemented in follow-up server PR #79 and returns `UNIMPLEMENTED` until
-  // enabled). Callers must set `repo_id` or `visible_head_ids`; unscoped
-  // project-wide calls are rejected with `INVALID_ARGUMENT` (and mismatched
-  // `repo_id` / `project_id` bindings return `FAILED_PRECONDITION`). Returned
-  // `commit_ids` are bounded by `max_results` (clamped to a server maximum),
-  // and traversal is bounded by the server ancestry walk cap
-  // (`MAX_ANCESTRY_WALK_COMMITS`), setting `truncated = true` when either cap
-  // is reached.
+  // `repo_id`'s current views (matching `jj_lib::index::Index` semantics).
+  // Callers must set `repo_id` or `visible_head_ids`; unscoped project-wide
+  // calls are rejected with `INVALID_ARGUMENT` (and mismatched `repo_id` /
+  // `project_id` bindings return `FAILED_PRECONDITION`). Returned `commit_ids`
+  // are bounded by `max_results` (clamped to a server maximum), and traversal
+  // is bounded by the server ancestry walk cap (`MAX_ANCESTRY_WALK_COMMITS`),
+  // setting `truncated = true` when either cap is reached.
   rpc ResolveChangePrefix(ResolveChangePrefixRequest)
       returns (ResolveChangePrefixResponse);
 
   // Reads directory entries for `tree_id` in UTF-8 `RepoPathComponent` byte
   // order (`page_size = 0` returns all entries up to the server maximum;
-  // `page_size > 0` returns cursor-paginated slices, implemented in follow-up
-  // server PR #79 and returning `UNIMPLEMENTED` until enabled). Empty trees
-  // succeed without I/O.
+  // `page_size > 0` returns cursor-paginated slices). Empty trees succeed
+  // without I/O.
   rpc ReadTree(ReadTreeRequest) returns (ReadTreeResponse);
 
   // Persists directory entries, rejecting duplicate or invalid entry names and
@@ -123,8 +115,7 @@ service BackendService {
   rpc WriteTree(WriteTreeRequest) returns (WriteTreeResponse);
 
   // Streams file bytes in 64 KiB chunks. Supports optional `offset` and
-  // `max_bytes` for partial hydration (implemented in follow-up server PR #79;
-  // returns `UNIMPLEMENTED` when non-zero until enabled).
+  // `max_bytes` for partial hydration.
   rpc ReadFile(ReadFileRequest) returns (stream ReadFileResponse);
 
   // Persists a small file in a single unary call and returns its canonical Git
@@ -134,12 +125,11 @@ service BackendService {
 
   // Streams file uploads in chunks (up to the server's 512 MiB cap, returning
   // `RESOURCE_EXHAUSTED` above it) and returns the canonical Git blob
-  // `file_id` (20 bytes for SHA-1; implemented in follow-up server PR #79 and
-  // returns `UNIMPLEMENTED` until enabled). When the first chunk supplies
-  // `total_size`, the server hashes `"blob <total_size>\0"` in a single
-  // streaming pass and rejects truncated or overlong streams; when
-  // `expected_file_id` is supplied, the server verifies digest parity before
-  // publishing. Idempotent across concurrent uploads.
+  // `file_id` (20 bytes for SHA-1). When the first chunk supplies `total_size`,
+  // the server hashes `"blob <total_size>\0"` in a single streaming pass and
+  // rejects truncated or overlong streams; when `expected_file_id` is supplied,
+  // the server verifies digest parity before publishing. Idempotent across
+  // concurrent uploads.
   rpc WriteFileStream(stream WriteFileChunk) returns (WriteFileResponse);
 
   // Reads the UTF-8 target path of a symlink by its canonical Git blob
@@ -243,10 +233,9 @@ message Commit {
   // hashes. Excluded from `commit_id` hashing. Keys are lowercase ASCII
   // `[a-z0-9._-]` (1 to 64 bytes, excluding `.` and `..`, at most 16 entries
   // per commit) and values are 1 to 64 bytes (20 bytes for `git-sha1`, 32
-  // bytes for `git-sha256`). Persistence is implemented in follow-up server PR
-  // #79 (returns `UNIMPLEMENTED` when non-empty until enabled); secondary-index
-  // cross-commit uniqueness across `(project_id, key, external_id)` is planned
-  // for post-M1.
+  // bytes for `git-sha256`). Servers enforce key and digest format validation,
+  // while secondary-index cross-commit uniqueness across
+  // `(project_id, key, external_id)` is planned for post-M1.
   map<string, bytes> external_ids = 12;
 }
 
