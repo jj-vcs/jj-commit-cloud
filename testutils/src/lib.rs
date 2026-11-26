@@ -12,18 +12,62 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::Write as _;
+//! Integration test helpers for spawning isolated `jj-cc-server`, Spanner emulator, and VFS
+//! processes.
+//!
+//! **Cross-Process Pipe & Reaping Invariants:** Piped child stdout/stderr streams are drained to
+//! EOF on dedicated OS threads rather than Tokio tasks so synchronous `assert_cmd` calls inside
+//! single-threaded `#[tokio::test]` runtimes cannot starve pipe draining and deadlock the child.
+//! `ManagedChild` kills, reaps (`wait`), and joins drain threads on drop, including startup
+//! timeouts, panics, and future cancellation.
+
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 
+const MAX_CAPTURED_STDERR_BYTES: usize = 16 * 1024;
+
+/// Owns a spawned `std::process::Child` together with the OS threads draining its pipes.
+///
+/// Dropping kills and reaps the child before joining both drain threads, guaranteeing neither
+/// zombie processes nor leaked threads survive normal shutdown, startup timeouts, or panics.
+struct ManagedChild {
+    child: std::process::Child,
+    stdout_drain: Option<std::thread::JoinHandle<()>>,
+    stderr_drain: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ManagedChild {
+    fn new(child: std::process::Child) -> Self {
+        Self {
+            child,
+            stdout_drain: None,
+            stderr_drain: None,
+        }
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(handle) = self.stdout_drain.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_drain.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct ServerGuard {
-    child: Child,
+    _child: ManagedChild,
     url: String,
     daemons: DaemonSandbox,
 }
@@ -45,7 +89,7 @@ impl ServerGuard {
     }
 }
 
-/// Must match `cc_lib::client::DAEMON_SOCKET_DIR_ENV`.
+/// Legacy socket-dir override; also kept alongside `JJ_CC_DAEMON_DIR` for sandboxed tests.
 const DAEMON_SOCKET_DIR_ENV: &str = "JJ_CC_DAEMON_SOCKET_DIR";
 
 /// Environment variables read by `jj-cc-daemon` (via clap `env` or defaults) that are stripped
@@ -63,15 +107,12 @@ pub const SANITIZED_DAEMON_ENV_VARS: &[&str] = &[
     "JJ_CC_DAEMON_IDLE_SECS",
 ];
 
-/// Confines the daemons that `jj` starts on its own to one test.
+/// Confines auto-started `jj-cc-daemon` processes and daemon config to one test.
 ///
-/// `cc-lib` starts a `jj-cc-daemon` when nothing listens on the daemon
-/// socket, detaches it, and never stops it. By default the socket is in
-/// `/tmp`, named after the server URL, so the daemon outlives the test and a
-/// later test whose server reuses the port can reach it. Commands from
-/// [`DaemonSandbox::jj_cmd`] put the socket in a fresh temporary directory
-/// instead, and dropping the sandbox stops every daemon whose socket is in
-/// it.
+/// Commands from [`DaemonSandbox::jj_cmd`] isolate daemon discovery (`JJ_CC_DAEMON_DIR`),
+/// L2 cache (`JJ_CC_CACHE_DIR`), and daemon enablement config (`JJ_CC_DAEMON_CONFIG`) inside a
+/// fresh temporary directory, and dropping the sandbox stops every daemon whose state or socket
+/// directory lives inside it.
 pub struct DaemonSandbox {
     dir: tempfile::TempDir,
 }
@@ -87,14 +128,16 @@ impl DaemonSandbox {
         self.dir.path()
     }
 
-    /// The `jj` binary, with auto-started daemons kept in this sandbox.
+    /// The `jj` binary, with auto-started daemons and daemon config kept in this sandbox.
     pub fn jj_cmd(&self) -> assert_cmd::Command {
         let mut cmd = find_jj_cmd();
         for var in SANITIZED_DAEMON_ENV_VARS {
             cmd.env_remove(var);
         }
         cmd.env(DAEMON_SOCKET_DIR_ENV, self.dir.path());
+        cmd.env("JJ_CC_DAEMON_DIR", self.dir.path().join("daemon"));
         cmd.env("JJ_CC_CACHE_DIR", self.dir.path().join("cache"));
+        cmd.env("JJ_CC_DAEMON_CONFIG", self.dir.path().join("daemon.toml"));
         cmd
     }
 }
@@ -126,12 +169,6 @@ impl Drop for DaemonSandbox {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-}
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
     }
 }
 
@@ -176,10 +213,6 @@ pub fn server_binary_path() -> PathBuf {
     PathBuf::from(env!("JJ_CC_SERVER_BIN"))
 }
 
-pub fn find_server_bin() -> PathBuf {
-    server_binary_path()
-}
-
 pub async fn spawn_server() -> ServerGuard {
     spawn_server_with_args(&[]).await
 }
@@ -219,10 +252,155 @@ pub const SANITIZED_SERVER_ENV_VARS: &[&str] = &[
     "JJ_CC_ALLOW_UNAUTHENTICATED",
 ];
 
+enum StdoutStartupError {
+    ClosedBeforeAddress,
+    ReadFailed(std::io::Error),
+}
+
+async fn try_spawn_listening_child(
+    mut cmd: std::process::Command,
+    startup_timeout: Duration,
+) -> Result<(ManagedChild, String), String> {
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("The child process failed to spawn: {e}"))?;
+
+    // Guard the child immediately so startup timeouts, panics, or future cancellation kill and
+    // reap it and join any pipe-draining OS threads.
+    let mut managed = ManagedChild::new(child);
+
+    let stdout = managed
+        .child
+        .stdout
+        .take()
+        .expect("The stdout pipe should have been captured from the child process");
+    let mut stderr = managed
+        .child
+        .stderr
+        .take()
+        .expect("The stderr pipe should have been captured from the child process");
+
+    let stderr_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf_bg = Arc::clone(&stderr_buf);
+    let (stderr_done_tx, stderr_done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    // Drain stdout and stderr on dedicated OS threads rather than `tokio::spawn`: tests under
+    // `#[tokio::test]` use a single-threaded runtime and make blocking `assert_cmd` calls that
+    // starve Tokio tasks, which would otherwise fill the OS pipe buffer and deadlock the child.
+    let stderr_drain = std::thread::Builder::new()
+        .name("cc-srv-stderr".to_string())
+        .spawn(move || {
+            let mut chunk = [0u8; 4096];
+            let mut captured = 0usize;
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let remaining = MAX_CAPTURED_STDERR_BYTES - captured;
+                        let to_copy = n.min(remaining);
+                        if to_copy > 0 {
+                            let mut buf = stderr_buf_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            buf.extend_from_slice(&chunk[..to_copy]);
+                            captured += to_copy;
+                        }
+                        if captured >= MAX_CAPTURED_STDERR_BYTES {
+                            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = stderr_done_tx.send(());
+        })
+        .expect("The stderr drain thread should have spawned");
+    managed.stderr_drain = Some(stderr_drain);
+
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<Result<String, StdoutStartupError>>();
+
+    let stdout_drain = std::thread::Builder::new()
+        .name("cc-srv-stdout".to_string())
+        .spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let delivered = {
+                let mut line_bytes = Vec::new();
+                loop {
+                    line_bytes.clear();
+                    match reader.read_until(b'\n', &mut line_bytes) {
+                        Ok(0) => {
+                            let _ = addr_tx.send(Err(StdoutStartupError::ClosedBeforeAddress));
+                            break false;
+                        }
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&line_bytes);
+                            if let Some(addr) = extract_listening_address(&line) {
+                                break addr_tx.send(Ok(addr)).is_ok();
+                            }
+                        }
+                        Err(e) => {
+                            let _ = addr_tx.send(Err(StdoutStartupError::ReadFailed(e)));
+                            break false;
+                        }
+                    }
+                }
+            };
+
+            if delivered {
+                let _ = std::io::copy(&mut reader, &mut std::io::sink());
+            }
+        })
+        .expect("The stdout drain thread should have spawned");
+    managed.stdout_drain = Some(stdout_drain);
+
+    let capture_stderr = || {
+        String::from_utf8_lossy(&stderr_buf.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+    };
+
+    let server_addr = match tokio::time::timeout(startup_timeout, addr_rx).await {
+        Ok(Ok(Ok(addr))) => addr,
+        Ok(Ok(Err(StdoutStartupError::ClosedBeforeAddress))) => {
+            let _ = tokio::time::timeout(Duration::from_millis(200), stderr_done_rx).await;
+            drop(managed);
+            let captured = capture_stderr();
+            return Err(format!(
+                "The stdout pipe closed before the server listening address was printed (stderr: {captured})"
+            ));
+        }
+        Ok(Ok(Err(StdoutStartupError::ReadFailed(e)))) => {
+            let _ = tokio::time::timeout(Duration::from_millis(200), stderr_done_rx).await;
+            drop(managed);
+            let captured = capture_stderr();
+            return Err(format!(
+                "A line from the server stdout should have been read: {e:?} (stderr: {captured})"
+            ));
+        }
+        Ok(Err(_)) => {
+            let _ = tokio::time::timeout(Duration::from_millis(200), stderr_done_rx).await;
+            drop(managed);
+            let captured = capture_stderr();
+            return Err(format!(
+                "The stdout drain thread exited before delivering the server listening address (stderr: {captured})"
+            ));
+        }
+        Err(_) => {
+            drop(managed);
+            let captured = capture_stderr();
+            return Err(format!(
+                "The server listening address should have appeared in stdout before timeout (stderr: {captured})"
+            ));
+        }
+    };
+
+    Ok((managed, server_addr))
+}
+
 pub async fn spawn_server_with_env(env_vars: &[(&str, &str)], extra_args: &[&str]) -> ServerGuard {
     let server_binary_path = server_binary_path();
 
-    let mut cmd = Command::new(server_binary_path);
+    let mut cmd = std::process::Command::new(server_binary_path);
     cmd.arg("--port=0");
     for var in SANITIZED_SERVER_ENV_VARS {
         cmd.env_remove(var);
@@ -234,94 +412,14 @@ pub async fn spawn_server_with_env(env_vars: &[(&str, &str)], extra_args: &[&str
         cmd.arg(arg);
     }
 
-    let mut child = cmd
-        .kill_on_drop(true)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("The jj-cc-server process should have spawned");
-
-    let stdout = child
-        .stdout
-        .take()
-        .expect("The stdout pipe should have been captured from the child process");
-    let mut stderr = child
-        .stderr
-        .take()
-        .expect("The stderr pipe should have been captured from the child process");
-
-    let stderr_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let stderr_buf_bg = Arc::clone(&stderr_buf);
-    let stderr_drain = tokio::spawn(async move {
-        const MAX_CAPTURED_STDERR_BYTES: usize = 16 * 1024;
-        let mut chunk = [0u8; 4096];
-        while let Ok(n) = stderr.read(&mut chunk).await {
-            if n == 0 {
-                break;
-            }
-            let mut buf = stderr_buf_bg.lock().unwrap_or_else(|e| e.into_inner());
-            let remaining = MAX_CAPTURED_STDERR_BYTES.saturating_sub(buf.len());
-            if remaining > 0 {
-                buf.extend_from_slice(&chunk[..n.min(remaining)]);
-            }
-        }
-    });
-
-    let mut reader = BufReader::new(stdout).lines();
-
-    let timeout = tokio::time::sleep(Duration::from_secs(10));
-    tokio::pin!(timeout);
-
-    let server_addr = loop {
-        tokio::select! {
-            line_result = reader.next_line() => {
-                match line_result {
-                    Ok(Some(line)) => {
-                        if let Some(addr) = extract_listening_address(&line) {
-                            break addr;
-                        }
-                    }
-                    Ok(None) => {
-                        let _ = tokio::time::timeout(Duration::from_millis(200), stderr_drain).await;
-                        let captured = String::from_utf8_lossy(
-                            &stderr_buf.lock().unwrap_or_else(|e| e.into_inner()),
-                        )
-                        .into_owned();
-                        panic!(
-                            "The stdout pipe closed before the server listening address was printed (stderr: {captured})"
-                        );
-                    }
-                    Err(e) => {
-                        let captured = String::from_utf8_lossy(
-                            &stderr_buf.lock().unwrap_or_else(|e| e.into_inner()),
-                        )
-                        .into_owned();
-                        panic!(
-                            "A line from the server stdout should have been read: {e:?} (stderr: {captured})"
-                        );
-                    }
-                }
-            }
-            _ = &mut timeout => {
-                let captured = String::from_utf8_lossy(
-                    &stderr_buf.lock().unwrap_or_else(|e| e.into_inner()),
-                )
-                .into_owned();
-                panic!(
-                    "The server listening address should have appeared in stdout before timeout (stderr: {captured})"
-                );
-            }
-        }
-    };
-
-    // Keep draining stdout (and stderr via the detached `stderr_drain` task) in the background
-    // so the child process never blocks on a full pipe.
-    tokio::spawn(async move { while let Ok(Some(_)) = reader.next_line().await {} });
+    let (child, server_addr) = try_spawn_listening_child(cmd, Duration::from_secs(10))
+        .await
+        .unwrap_or_else(|err| panic!("{err}"));
 
     let url = format!("http://{}", server_addr);
 
     ServerGuard {
-        child,
+        _child: child,
         url,
         daemons: DaemonSandbox::new(),
     }
@@ -924,60 +1022,6 @@ pub async fn spawn_vfs_mount(workspace_path: &Path) -> VfsMountGuard {
     }
 }
 
-pub struct DaemonGuard {
-    child: Option<Child>,
-    socket_path: PathBuf,
-    _temp_dir: tempfile::TempDir,
-}
-
-impl DaemonGuard {
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
-    }
-}
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
-        }
-        if self.socket_path.exists() {
-            let _ = std::fs::remove_file(&self.socket_path);
-        }
-    }
-}
-
-pub async fn spawn_daemon(server_url: &str) -> DaemonGuard {
-    let temp_dir = tempfile::tempdir().expect("Failed to create tempdir for daemon socket");
-    let socket_path = temp_dir.path().join("daemon.sock");
-    let cache_dir = temp_dir.path().join("cache");
-    let daemon_bin = daemon_binary_path();
-    let mut cmd = Command::new(daemon_bin);
-    for var in SANITIZED_DAEMON_ENV_VARS {
-        cmd.env_remove(var);
-    }
-    cmd.arg("--server").arg(server_url);
-    cmd.arg("--socket").arg(&socket_path);
-    cmd.arg("--cache-dir").arg(&cache_dir);
-    let child = cmd.spawn().expect("Failed to spawn jj-cc-daemon");
-
-    let mut ready = false;
-    for _ in 0..100 {
-        if socket_path.exists() {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(ready, "Daemon socket did not become ready in time");
-
-    DaemonGuard {
-        child: Some(child),
-        socket_path,
-        _temp_dir: temp_dir,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1121,5 +1165,154 @@ mod tests {
         .expect_err("hung port should time out");
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         stall.abort();
+    }
+
+    const PIPE_HELPER_MODE_ENV: &str = "TESTUTILS_PIPE_HELPER_MODE";
+    const PIPE_HELPER_TRIGGER_ENV: &str = "TESTUTILS_PIPE_HELPER_TRIGGER";
+    const PIPE_HELPER_DONE_ENV: &str = "TESTUTILS_PIPE_HELPER_DONE";
+
+    fn pipe_helper_cmd(mode: &str) -> std::process::Command {
+        let exe = std::env::current_exe().expect("test binary path should resolve");
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args([
+            "--exact",
+            "tests::pipe_helper_entrypoint",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(PIPE_HELPER_MODE_ENV, mode);
+        cmd
+    }
+
+    #[test]
+    fn pipe_helper_entrypoint() {
+        let Ok(mode) = std::env::var(PIPE_HELPER_MODE_ENV) else {
+            return;
+        };
+        match mode.as_str() {
+            "flood" => {
+                let trigger = PathBuf::from(
+                    std::env::var_os(PIPE_HELPER_TRIGGER_ENV).expect("trigger path env"),
+                );
+                let done =
+                    PathBuf::from(std::env::var_os(PIPE_HELPER_DONE_ENV).expect("done path env"));
+
+                let mut stdout = std::io::stdout().lock();
+                let mut stderr = std::io::stderr().lock();
+                writeln!(stdout, "listening on 127.0.0.1:0").unwrap();
+                stdout.flush().unwrap();
+
+                let wait_deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !trigger.exists() {
+                    if std::time::Instant::now() >= wait_deadline {
+                        std::process::exit(2);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+
+                // Write 256 KiB to each pipe (>2x the 128 KiB target and >4x Linux's 64 KiB pipe
+                // buffer) while the parent test blocks its single Tokio thread synchronously.
+                let out_chunk = vec![b'o'; 16 * 1024];
+                let err_chunk = vec![b'e'; 16 * 1024];
+                for _ in 0..16 {
+                    stdout.write_all(&out_chunk).unwrap();
+                    stdout.flush().unwrap();
+                    stderr.write_all(&err_chunk).unwrap();
+                    stderr.flush().unwrap();
+                }
+
+                std::fs::write(&done, b"ok").unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            "fail" => {
+                let mut stderr = std::io::stderr().lock();
+                writeln!(stderr, "startup boom").unwrap();
+                let filler = vec![b'x'; MAX_CAPTURED_STDERR_BYTES * 2];
+                stderr.write_all(&filler).unwrap();
+                stderr.flush().unwrap();
+                std::process::exit(1);
+            }
+            "timeout" => {
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "waiting forever");
+                let _ = stderr.flush();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            other => panic!("unexpected {PIPE_HELPER_MODE_ENV}={other}"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_listening_child_drains_large_pipes_while_tokio_thread_blocks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let trigger_path = dir.path().join("trigger");
+        let done_path = dir.path().join("done");
+
+        let mut cmd = pipe_helper_cmd("flood");
+        cmd.env(PIPE_HELPER_TRIGGER_ENV, &trigger_path)
+            .env(PIPE_HELPER_DONE_ENV, &done_path);
+
+        let (managed, addr) = try_spawn_listening_child(cmd, Duration::from_secs(10))
+            .await
+            .expect("helper should announce listening address");
+        assert_eq!(addr, "127.0.0.1:0");
+
+        std::fs::write(&trigger_path, b"go").unwrap();
+
+        // Synchronously block the single Tokio thread (just like blocking `assert_cmd` calls)
+        // while the child writes 256 KiB to both stdout and stderr.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done_path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child deadlocked writing >128 KiB to stdout/stderr while single-threaded tokio runtime was blocked"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Dropping `managed` must promptly kill and reap the 30s-sleeping child and join both
+        // OS drain threads without hanging.
+        let drop_start = std::time::Instant::now();
+        drop(managed);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(3),
+            "dropping ManagedChild should kill, reap, and join drain threads promptly"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_listening_child_captures_bounded_stderr_on_early_exit() {
+        let cmd = pipe_helper_cmd("fail");
+        let err = match try_spawn_listening_child(cmd, Duration::from_secs(10)).await {
+            Ok(_) => panic!("early-exiting child must fail startup"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("startup boom"),
+            "startup error should include stderr diagnostics, got: {err}"
+        );
+        assert!(
+            err.len() <= MAX_CAPTURED_STDERR_BYTES + 256,
+            "captured stderr should be bounded to {MAX_CAPTURED_STDERR_BYTES} bytes, got {} bytes",
+            err.len()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawn_listening_child_kills_and_reaps_on_timeout() {
+        let cmd = pipe_helper_cmd("timeout");
+        let start = std::time::Instant::now();
+        let err = match try_spawn_listening_child(cmd, Duration::from_millis(250)).await {
+            Ok(_) => panic!("silent child must time out"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("before timeout"),
+            "unexpected timeout error: {err}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "startup timeout should kill, reap, and join drain threads promptly instead of waiting 30s"
+        );
     }
 }

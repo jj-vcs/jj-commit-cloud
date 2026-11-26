@@ -53,7 +53,7 @@ fn validate_ref_target(
     for term in &target.adds {
         validate_digest_len(&term.commit_id, cc_common::COMMIT_ID_LENGTH, field)?;
     }
-    let decoded = cc_common::conversions::op_store::ref_target_from_proto(target)
+    let decoded = cc_lib::cc_op_store::ref_target_from_proto(target)
         .map_err(|err| tonic::Status::invalid_argument(format!("{field}: {err}")))?;
     if !allow_absent && decoded.simplify().is_absent() {
         return Err(tonic::Status::invalid_argument(format!(

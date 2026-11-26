@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-tokio = { version = "1.39", features = ["process", "io-util", "rt", "time", "net"] }
+tokio = { version = "1.39", features = ["process", "io-util", "rt", "sync", "time", "net"] }
 assert_cmd = "2.0"
 tempfile = "3.10"
 

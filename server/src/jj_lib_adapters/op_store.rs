@@ -298,7 +298,7 @@ impl OpStore for ServerOpStore {
             .map_err(|e| OpStoreError::Other(e.into()))?
         {
             validate_stored_operation(id, &op).map_err(|e| OpStoreError::Other(e.into()))?;
-            let converted = operation_from_proto(op);
+            let converted = operation_from_proto(op)?;
             self.operation_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -323,7 +323,7 @@ impl OpStore for ServerOpStore {
                 commit_predecessors: vec![],
                 commit_predecessors_set: true,
             };
-            let converted = operation_from_proto(root_op);
+            let converted = operation_from_proto(root_op)?;
             self.operation_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
