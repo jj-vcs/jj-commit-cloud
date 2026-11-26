@@ -168,7 +168,8 @@ async fn test_reconcile_merges_divergent_bookmarks_and_prunes_ancestor_heads() {
             .await
             .unwrap()
             .unwrap(),
-    );
+    )
+    .unwrap();
     assert_eq!(merged_op.metadata.hostname, "jj-cc-server");
     assert_eq!(merged_op.metadata.username, "jj-cc-server");
     let parent_set: HashSet<_> = merged_op.parents.into_iter().collect();
