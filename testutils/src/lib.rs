@@ -43,6 +43,21 @@ impl ServerGuard {
 /// Must match `cc_lib::client::DAEMON_SOCKET_DIR_ENV`.
 const DAEMON_SOCKET_DIR_ENV: &str = "JJ_CC_DAEMON_SOCKET_DIR";
 
+/// Environment variables read by `jj-cc-daemon` (via clap `env` or defaults) that are stripped
+/// from test commands so a developer's shell environment cannot alter sandboxed daemons.
+pub const SANITIZED_DAEMON_ENV_VARS: &[&str] = &[
+    "JJ_CC_DAEMON_DIR",
+    "JJ_CC_DAEMON_SOCKET",
+    "JJ_CC_DAEMON_LISTEN",
+    "JJ_CC_CACHE_DIR",
+    "JJ_CC_UPSTREAM",
+    "JJ_CC_DAEMON_ALLOW_UPSTREAM",
+    "JJ_CC_DAEMON_MEMORY_MB",
+    "JJ_CC_DAEMON_MAX_DISK_CACHE_MB",
+    "JJ_CC_DISABLE_DISK_CACHE",
+    "JJ_CC_DAEMON_IDLE_SECS",
+];
+
 /// Confines the daemons that `jj` starts on its own to one test.
 ///
 /// `cc-lib` starts a `jj-cc-daemon` when nothing listens on the daemon
@@ -70,7 +85,11 @@ impl DaemonSandbox {
     /// The `jj` binary, with auto-started daemons kept in this sandbox.
     pub fn jj_cmd(&self) -> assert_cmd::Command {
         let mut cmd = find_jj_cmd();
+        for var in SANITIZED_DAEMON_ENV_VARS {
+            cmd.env_remove(var);
+        }
         cmd.env(DAEMON_SOCKET_DIR_ENV, self.dir.path());
+        cmd.env("JJ_CC_CACHE_DIR", self.dir.path().join("cache"));
         cmd
     }
 }
@@ -477,10 +496,15 @@ impl Drop for DaemonGuard {
 pub async fn spawn_daemon(server_url: &str) -> DaemonGuard {
     let temp_dir = tempfile::tempdir().expect("Failed to create tempdir for daemon socket");
     let socket_path = temp_dir.path().join("daemon.sock");
+    let cache_dir = temp_dir.path().join("cache");
     let daemon_bin = find_daemon_bin();
     let mut cmd = tokio::process::Command::new(daemon_bin);
+    for var in SANITIZED_DAEMON_ENV_VARS {
+        cmd.env_remove(var);
+    }
     cmd.arg("--server").arg(server_url);
     cmd.arg("--socket").arg(&socket_path);
+    cmd.arg("--cache-dir").arg(&cache_dir);
     let child = cmd.spawn().expect("Failed to spawn jj-cc-daemon");
 
     let mut ready = false;
