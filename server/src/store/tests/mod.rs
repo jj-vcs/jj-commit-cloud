@@ -19,7 +19,8 @@ mod repos;
 use std::sync::Arc;
 
 use super::{
-    LocalFsBlobStore, MemoryBlobStore, MemoryMetadataStore, MetadataStore, SqliteMetadataStore,
+    LocalFsBlobStore, MemoryBlobStore, MemoryMetadataStore, MetadataStore, ReplicatedBlobStore,
+    ReplicatedBlobStoreConfig, SqliteMetadataStore,
 };
 
 pub(crate) use objects::{
@@ -66,4 +67,38 @@ async fn test_local_fs_blob_store_contract_suite() {
     let dir = tempfile::tempdir().unwrap();
     let blobs = Arc::new(LocalFsBlobStore::open(dir.path().join("blobs")).unwrap());
     run_blob_store_contract_tests(blobs).await;
+}
+
+#[tokio::test]
+async fn test_replicated_blob_store_contract_suite() {
+    // Exercise both default uncached mode (cache_capacity_bytes == 0) with a LocalFs primary +
+    // in-memory peer and opt-in cached mode with an in-memory primary + LocalFs peer.
+    let dir = tempfile::tempdir().unwrap();
+    let local_fs = Arc::new(
+        LocalFsBlobStore::open_with_location_id(dir.path().join("local"), "file://local").unwrap(),
+    );
+    let peer_mem = Arc::new(MemoryBlobStore::with_location("memory://peer"));
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let repl_default = Arc::new(ReplicatedBlobStore::new(
+        local_fs,
+        vec![peer_mem],
+        meta.clone(),
+        ReplicatedBlobStoreConfig::default(),
+    ));
+    run_blob_store_contract_tests(repl_default).await;
+
+    let local_mem = Arc::new(MemoryBlobStore::with_location("memory://local"));
+    let peer_fs = Arc::new(
+        LocalFsBlobStore::open_with_location_id(dir.path().join("peer"), "file://peer").unwrap(),
+    );
+    let repl_cached = Arc::new(ReplicatedBlobStore::new(
+        local_mem,
+        vec![peer_fs],
+        meta,
+        ReplicatedBlobStoreConfig {
+            cache_capacity_bytes: 64 * 1024,
+            ..ReplicatedBlobStoreConfig::default()
+        },
+    ));
+    run_blob_store_contract_tests(repl_cached).await;
 }
