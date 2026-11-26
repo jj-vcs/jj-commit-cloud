@@ -12,9 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Storage trait and shared workspace normalization / optimistic CAS helpers for
+//! `jj-cc-server`.
+//!
+//! # Concurrency and Merge Invariants
+//! [`verify_workspace_cas`] enforces `UpdateWorkspaceRequest.expected_operation_id`
+//! preconditions uniformly across `MemoryStore`, `SqliteStore`, and `SpannerStore`
+//! (`None` = unconditional upsert, `Some(b"")` = create-only, `Some(op_id)` = require
+//! existing normalized `operation_id == op_id`, with idempotent `OK` on identical retries).
+
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use cc_common::backend::*;
 use cc_common::op_store::*;
+use cc_common::workspace::WorkspaceState;
+use prost::Message;
 
 pub mod memorystore;
 pub mod spannerstore;
@@ -61,9 +74,112 @@ impl std::error::Error for StoreError {}
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
-use cc_common::workspace::WorkspaceState;
+/// Canonicalizes a persisted `WorkspaceState` record so reads and CAS comparisons
+/// observe consistent defaults.
+#[allow(deprecated)]
+pub fn normalize_workspace_record(mut ws: WorkspaceState) -> WorkspaceState {
+    if ws.operation_id.is_empty() {
+        ws.operation_id = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    }
+    if ws.tree_ids.is_empty() && !ws.tree_id.is_empty() {
+        ws.tree_ids.push(ws.tree_id.clone());
+    } else if ws.tree_id.is_empty() && !ws.tree_ids.is_empty() {
+        ws.tree_id = ws.tree_ids[0].clone();
+    }
+    if ws.conflict_labels.iter().all(|l| l.is_empty()) {
+        ws.conflict_labels.clear();
+    }
+    if ws.sparse_patterns.is_empty() && !ws.sparse_patterns_set {
+        ws.sparse_patterns.push(String::new());
+    }
+    ws.sparse_patterns_set = true;
+    ws
+}
 
-// Use async fn for storage functions to not block server threads for read/write operations as current and future storage backends are implemented
+/// Decodes a persisted workspace row directly from its serialized `proto_data`
+/// payload, pinning the row's key/column identity (`repo_id`, `user`,
+/// `workspace_name`) and normalizing defaults.
+///
+/// Missing, empty, corrupt, or invariant-violating `proto_data` fails closed
+/// with [`StoreError::Decode`].
+pub fn decode_workspace_row(
+    repo_id: String,
+    user: String,
+    workspace_name: String,
+    proto_data: Option<Vec<u8>>,
+) -> StoreResult<WorkspaceState> {
+    let data = match proto_data {
+        Some(data) if !data.is_empty() => data,
+        _ => {
+            return Err(StoreError::Decode(format!(
+                "workspace '{workspace_name}' in repo '{repo_id}' is missing required proto_data"
+            )));
+        }
+    };
+    let mut decoded =
+        WorkspaceState::decode(data.as_slice()).map_err(|e| StoreError::Decode(e.to_string()))?;
+    decoded.repo_id = repo_id;
+    decoded.user = user;
+    decoded.workspace_name = workspace_name;
+    let normalized = normalize_workspace_record(decoded);
+    if normalized.tree_ids.is_empty() || normalized.tree_ids.len().is_multiple_of(2) {
+        return Err(StoreError::Decode(format!(
+            "workspace '{}' in repo '{}' has invalid tree_ids length {} (expected odd >= 1)",
+            normalized.workspace_name,
+            normalized.repo_id,
+            normalized.tree_ids.len()
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Evaluates `UpdateWorkspaceRequest.expected_operation_id` preconditions against the
+/// currently persisted workspace record (`existing`) and incoming normalized record (`incoming`).
+pub fn verify_workspace_cas(
+    existing: Option<&WorkspaceState>,
+    incoming: &WorkspaceState,
+    expected_operation_id: Option<&[u8]>,
+) -> StoreResult<()> {
+    let Some(expected) = expected_operation_id else {
+        return Ok(());
+    };
+    let existing_norm = existing.cloned().map(normalize_workspace_record);
+    let incoming_norm = normalize_workspace_record(incoming.clone());
+    if expected.is_empty() {
+        match existing_norm {
+            None => Ok(()),
+            Some(ex) if ex == incoming_norm => Ok(()),
+            Some(_) => Err(StoreError::CasConflict(format!(
+                "workspace '{}' in repo '{}' already exists",
+                incoming.workspace_name, incoming.repo_id
+            ))),
+        }
+    } else {
+        match existing_norm {
+            Some(ex) if ex == incoming_norm || ex.operation_id.as_slice() == expected => Ok(()),
+            Some(ex) => Err(StoreError::CasConflict(format!(
+                "workspace '{}' in repo '{}' operation_id mismatch: expected {}, found {}",
+                incoming.workspace_name,
+                incoming.repo_id,
+                hex::encode(expected),
+                hex::encode(&ex.operation_id)
+            ))),
+            None => Err(StoreError::CasConflict(format!(
+                "workspace '{}' in repo '{}' does not exist (expected operation_id {})",
+                incoming.workspace_name,
+                incoming.repo_id,
+                hex::encode(expected)
+            ))),
+        }
+    }
+}
+
+/// Estimated serialized size of a `WorkspaceState` entry inside `ListWorkspacesResponse`
+/// (protobuf length-delimited field tag + varint length overhead plus payload).
+pub fn workspace_list_entry_bytes(ws: &WorkspaceState) -> usize {
+    ws.encoded_len().saturating_add(8)
+}
+
 #[async_trait]
 pub trait Store: Send + Sync {
     async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool>;
@@ -79,6 +195,9 @@ pub trait Store: Send + Sync {
     async fn get_repo_project_id(&self, repo_id: &str) -> StoreResult<Option<String>>;
 
     async fn get_commit(&self, project_id: &str, commit_id: &[u8]) -> StoreResult<Option<Commit>>;
+    async fn has_commit(&self, project_id: &str, commit_id: &[u8]) -> StoreResult<bool> {
+        Ok(self.get_commit(project_id, commit_id).await?.is_some())
+    }
     async fn list_project_commit_ids(&self, project_id: &str) -> StoreResult<Vec<CommitId>>;
     async fn put_commit(
         &self,
@@ -92,6 +211,19 @@ pub trait Store: Send + Sync {
         project_id: &str,
         tree_id: &[u8],
     ) -> StoreResult<Option<Vec<TreeEntry>>>;
+    async fn find_existing_trees(
+        &self,
+        project_id: &str,
+        tree_ids: &[Vec<u8>],
+    ) -> StoreResult<HashSet<Vec<u8>>> {
+        let mut found = HashSet::new();
+        for tid in tree_ids {
+            if self.get_tree(project_id, tid).await?.is_some() {
+                found.insert(tid.clone());
+            }
+        }
+        Ok(found)
+    }
     async fn put_tree(
         &self,
         project_id: String,
@@ -116,6 +248,9 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<()>;
 
     async fn get_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<Option<View>>;
+    async fn has_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<bool> {
+        Ok(self.get_view(repo_id, view_id).await?.is_some())
+    }
     async fn put_view(&self, repo_id: String, view_id: Vec<u8>, view: View) -> StoreResult<()>;
 
     async fn get_op_heads(&self, repo_id: &str) -> StoreResult<Option<Vec<Vec<u8>>>>;
@@ -141,15 +276,175 @@ pub trait Store: Send + Sync {
     async fn get_workspace(
         &self,
         repo_id: &str,
-        user: &str,
         workspace_name: &str,
     ) -> StoreResult<Option<WorkspaceState>>;
-    async fn put_workspace(&self, workspace: WorkspaceState) -> StoreResult<()>;
-    async fn delete_workspace(
+    async fn put_workspace(&self, workspace: WorkspaceState) -> StoreResult<()> {
+        self.put_workspace_cas(workspace, None).await
+    }
+    async fn put_workspace_cas(
+        &self,
+        workspace: WorkspaceState,
+        expected_operation_id: Option<&[u8]>,
+    ) -> StoreResult<()>;
+    async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool>;
+    async fn list_workspaces(&self, repo_id: &str) -> StoreResult<Vec<WorkspaceState>>;
+    /// Returns up to `limit` workspaces strictly after `after_workspace_name` in
+    /// `workspace_name` UTF-8 byte order, stopping early once adding another record would exceed
+    /// `max_bytes` (always returning at least one record when one exists) alongside a `has_more`
+    /// flag.
+    async fn list_workspaces_page(
         &self,
         repo_id: &str,
-        user: &str,
-        workspace_name: &str,
-    ) -> StoreResult<bool>;
-    async fn list_workspaces(&self, repo_id: &str) -> StoreResult<Vec<WorkspaceState>>;
+        after_workspace_name: Option<&str>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> StoreResult<(Vec<WorkspaceState>, bool)>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(deprecated)]
+    fn decode_workspace_row_decodes_proto_data_pins_identity_and_normalizes() {
+        let commit = vec![0x11; cc_common::COMMIT_ID_LENGTH];
+        let op = vec![0x22; cc_common::OPERATION_ID_LENGTH];
+        let t1 = vec![0x33; cc_common::EMPTY_TREE_ID_BYTES.len()];
+        let t2 = vec![0x44; cc_common::EMPTY_TREE_ID_BYTES.len()];
+        let t3 = vec![0x55; cc_common::EMPTY_TREE_ID_BYTES.len()];
+
+        // Conflicted 3-term workspace decodes directly from proto_data while pinning
+        // repo_id, user, and workspace_name from the row key/columns.
+        let stored_ws = WorkspaceState {
+            repo_id: "embedded-repo".to_string(),
+            user: "embedded-user".to_string(),
+            workspace_name: "embedded-ws".to_string(),
+            commit_id: commit.clone(),
+            operation_id: op.clone(),
+            tree_id: Vec::new(),
+            sparse_patterns: vec!["src".to_string()],
+            tree_ids: vec![t1.clone(), t2.clone(), t3.clone()],
+            conflict_labels: vec!["side-a".into(), "base".into(), "side-b".into()],
+            sparse_patterns_set: true,
+        };
+        let decoded = decode_workspace_row(
+            "repo-1".to_string(),
+            "agent-42".to_string(),
+            "default".to_string(),
+            Some(stored_ws.encode_to_vec()),
+        )
+        .unwrap();
+
+        assert_eq!(decoded.repo_id, "repo-1");
+        assert_eq!(decoded.user, "agent-42");
+        assert_eq!(decoded.workspace_name, "default");
+        assert_eq!(decoded.commit_id, commit);
+        assert_eq!(decoded.operation_id, op);
+        assert_eq!(decoded.tree_id, t1);
+        assert_eq!(decoded.tree_ids, vec![t1.clone(), t2, t3]);
+        assert_eq!(
+            decoded.conflict_labels,
+            vec![
+                "side-a".to_string(),
+                "base".to_string(),
+                "side-b".to_string()
+            ]
+        );
+        assert_eq!(decoded.sparse_patterns, vec!["src".to_string()]);
+        assert!(decoded.sparse_patterns_set);
+
+        // Normalization fills default ROOT_OPERATION_ID, mirrors legacy tree_id -> tree_ids,
+        // and defaults omitted sparse_patterns to [""].
+        let legacy_shape = WorkspaceState {
+            repo_id: "repo-1".to_string(),
+            user: "alice".to_string(),
+            workspace_name: "default".to_string(),
+            commit_id: commit,
+            operation_id: Vec::new(),
+            tree_id: t1.clone(),
+            sparse_patterns: Vec::new(),
+            tree_ids: Vec::new(),
+            conflict_labels: Vec::new(),
+            sparse_patterns_set: false,
+        };
+        let normalized = decode_workspace_row(
+            "repo-1".to_string(),
+            "alice".to_string(),
+            "default".to_string(),
+            Some(legacy_shape.encode_to_vec()),
+        )
+        .unwrap();
+        assert_eq!(
+            normalized.operation_id,
+            cc_common::ROOT_OPERATION_ID_BYTES.to_vec()
+        );
+        assert_eq!(normalized.tree_id, t1);
+        assert_eq!(normalized.tree_ids, vec![t1]);
+        assert_eq!(normalized.sparse_patterns, vec![String::new()]);
+        assert!(normalized.sparse_patterns_set);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn decode_workspace_row_rejects_missing_empty_corrupt_or_invalid_tree_proto_data() {
+        for bad_proto in [None, Some(Vec::new()), Some(vec![0xFF, 0xFF, 0xFF, 0xFF])] {
+            let err = decode_workspace_row(
+                "repo-1".to_string(),
+                "alice".to_string(),
+                "default".to_string(),
+                bad_proto,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, StoreError::Decode(_)),
+                "expected StoreError::Decode, got {err:?}"
+            );
+        }
+
+        // Valid protobuf encoding with empty tree_ids / tree_id violates the odd >= 1 contract.
+        let empty_trees = WorkspaceState {
+            repo_id: "repo-1".to_string(),
+            user: "alice".to_string(),
+            workspace_name: "default".to_string(),
+            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+            tree_id: Vec::new(),
+            sparse_patterns: vec![String::new()],
+            tree_ids: Vec::new(),
+            conflict_labels: Vec::new(),
+            sparse_patterns_set: true,
+        };
+        let err_empty = decode_workspace_row(
+            "repo-1".to_string(),
+            "alice".to_string(),
+            "default".to_string(),
+            Some(empty_trees.encode_to_vec()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_empty, StoreError::Decode(_)),
+            "expected StoreError::Decode for empty tree_ids, got {err_empty:?}"
+        );
+
+        // Even-length tree_ids also violates the odd >= 1 Merge<TreeId> contract.
+        let t1 = vec![0x11; cc_common::EMPTY_TREE_ID_BYTES.len()];
+        let t2 = vec![0x22; cc_common::EMPTY_TREE_ID_BYTES.len()];
+        let even_trees = WorkspaceState {
+            tree_id: t1.clone(),
+            tree_ids: vec![t1, t2],
+            ..empty_trees
+        };
+        let err_even = decode_workspace_row(
+            "repo-1".to_string(),
+            "alice".to_string(),
+            "default".to_string(),
+            Some(even_trees.encode_to_vec()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_even, StoreError::Decode(_)),
+            "expected StoreError::Decode for even tree_ids, got {err_even:?}"
+        );
+    }
 }

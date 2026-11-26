@@ -12,12 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! SQLite [`Store`] backend for local and single-node deployments.
+//!
+//! # Authority and Crash-Safety Ordering
+//! `ensure_workspace_schema` validates that `workspaces` uses `PRIMARY KEY (repo_id, workspace_name)`
+//! with required `user`, `commit_id`, `operation_id`, `tree_id`, and `NOT NULL` `proto_data`
+//! columns, failing closed on legacy or incompatible schemas before serving reads or writes.
+//! Workspace CAS writes hold the connection mutex across read-verify-upsert and return
+//! `StoreError::CasConflict` on mismatch.
+
 use async_trait::async_trait;
 use cc_common::backend::*;
 use cc_common::op_store::*;
 use cc_common::workspace::WorkspaceState;
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -76,6 +86,7 @@ impl SqliteStore {
             None => Connection::open_in_memory()?,
         };
         new_conn.execute_batch(SQLITE_DATABASE_SCHEMA)?;
+        Self::ensure_workspace_schema(&new_conn)?;
         let mut conn = self.conn.lock().unwrap();
         *conn = new_conn;
         Ok(())
@@ -95,6 +106,65 @@ impl SqliteStore {
     fn init_tables(&self) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(SQLITE_DATABASE_SCHEMA)?;
+        Self::ensure_workspace_schema(&conn)?;
+        Ok(())
+    }
+
+    fn ensure_workspace_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
+        const REQUIRED_COLUMNS: &[&str] =
+            &["user", "commit_id", "operation_id", "tree_id", "proto_data"];
+
+        let (columns, mut pk_cols) = {
+            let mut stmt = conn.prepare("PRAGMA table_info(workspaces)")?;
+            let mut rows = stmt.query([])?;
+            let mut columns: std::collections::HashMap<String, bool> =
+                std::collections::HashMap::new();
+            let mut pk_cols: Vec<(i64, String)> = Vec::new();
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(1)?;
+                let not_null: i64 = row.get(3)?;
+                let pk_ordinal: i64 = row.get(5)?;
+                let lower = name.to_ascii_lowercase();
+                columns.insert(lower.clone(), not_null != 0);
+                if pk_ordinal > 0 {
+                    pk_cols.push((pk_ordinal, lower));
+                }
+            }
+            (columns, pk_cols)
+        };
+        pk_cols.sort_by_key(|(ordinal, _)| *ordinal);
+        let pk_names: Vec<&str> = pk_cols.iter().map(|(_, name)| name.as_str()).collect();
+        if pk_names != ["repo_id", "workspace_name"] {
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "incompatible SQLite 'workspaces' primary key ({}): expected PRIMARY KEY (repo_id, workspace_name); recreate or migrate the workspaces table before starting the server",
+                        pk_names.join(", "),
+                    ),
+                ),
+            )));
+        }
+        for col in REQUIRED_COLUMNS {
+            let Some(&not_null) = columns.get(*col) else {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "incompatible SQLite 'workspaces' schema: missing required '{col}' column; recreate or migrate the workspaces table before starting the server"
+                        ),
+                    ),
+                )));
+            };
+            if *col == "proto_data" && !not_null {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "incompatible SQLite 'workspaces' schema: 'proto_data' column must be NOT NULL; recreate or migrate the workspaces table before starting the server",
+                    ),
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -218,6 +288,22 @@ impl Store for SqliteStore {
         .map_err(|e| StoreError::Task(e.to_string()))?
     }
 
+    async fn has_commit(&self, project_id: &str, commit_id: &[u8]) -> StoreResult<bool> {
+        let conn = self.conn.clone();
+        let project_id = project_id.to_string();
+        let commit_id = commit_id.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT 1 FROM commits WHERE project_id = ?1 AND commit_id = ?2")
+                .map_err(|e| StoreError::Read(e.to_string()))?;
+            stmt.exists(params![project_id, commit_id])
+                .map_err(|e| StoreError::Read(e.to_string()))
+        })
+        .await
+        .map_err(|e| StoreError::Task(e.to_string()))?
+    }
+
     async fn list_project_commit_ids(&self, project_id: &str) -> StoreResult<Vec<CommitId>> {
         let conn = self.conn.clone();
         let project_id = project_id.to_string();
@@ -288,6 +374,37 @@ impl Store for SqliteStore {
                 }
                 None => Ok(None),
             }
+        })
+        .await
+        .map_err(|e| StoreError::Task(e.to_string()))?
+    }
+
+    async fn find_existing_trees(
+        &self,
+        project_id: &str,
+        tree_ids: &[Vec<u8>],
+    ) -> StoreResult<HashSet<Vec<u8>>> {
+        if tree_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let conn = self.conn.clone();
+        let project_id = project_id.to_string();
+        let ids = tree_ids.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT 1 FROM trees WHERE project_id = ?1 AND tree_id = ?2")
+                .map_err(|e| StoreError::Read(e.to_string()))?;
+            let mut found = HashSet::with_capacity(ids.len());
+            for id in ids {
+                if stmt
+                    .exists(params![&project_id, &id])
+                    .map_err(|e| StoreError::Read(e.to_string()))?
+                {
+                    found.insert(id);
+                }
+            }
+            Ok(found)
         })
         .await
         .map_err(|e| StoreError::Task(e.to_string()))?
@@ -422,6 +539,22 @@ impl Store for SqliteStore {
                 )),
                 None => Ok(None),
             }
+        })
+        .await
+        .map_err(|e| StoreError::Task(e.to_string()))?
+    }
+
+    async fn has_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<bool> {
+        let conn = self.conn.clone();
+        let repo_id = repo_id.to_string();
+        let view_id = view_id.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT 1 FROM views WHERE repo_id = ?1 AND view_id = ?2")
+                .map_err(|e| StoreError::Read(e.to_string()))?;
+            stmt.exists(params![repo_id, view_id])
+                .map_err(|e| StoreError::Read(e.to_string()))
         })
         .await
         .map_err(|e| StoreError::Task(e.to_string()))?
@@ -619,75 +752,104 @@ impl Store for SqliteStore {
     async fn get_workspace(
         &self,
         repo_id: &str,
-        user: &str,
         workspace_name: &str,
     ) -> StoreResult<Option<WorkspaceState>> {
         let conn = self.conn.clone();
         let repo_id = repo_id.to_string();
-        let user = user.to_string();
         let workspace_name = workspace_name.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().unwrap();
             let mut stmt = conn
-                .prepare("SELECT commit_id, operation_id, tree_id FROM workspaces WHERE repo_id = ?1 AND user = ?2 AND workspace_name = ?3")
+                .prepare("SELECT user, proto_data FROM workspaces WHERE repo_id = ?1 AND workspace_name = ?2")
                 .map_err(|e| StoreError::Read(e.to_string()))?;
-            let res: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = stmt
-                .query_row(params![repo_id, user, workspace_name], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            let res: Option<(String, Option<Vec<u8>>)> = stmt
+                .query_row(params![repo_id, workspace_name], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
                 })
                 .optional()
                 .map_err(|e| StoreError::Read(e.to_string()))?;
-            Ok(res.map(|(commit_id, operation_id, tree_id)| WorkspaceState {
-                repo_id,
-                user,
-                workspace_name,
-                commit_id,
-                operation_id,
-                tree_id,
-            }))
+            match res {
+                Some((user, proto_data)) => Ok(Some(super::decode_workspace_row(
+                    repo_id,
+                    user,
+                    workspace_name,
+                    proto_data,
+                )?)),
+                None => Ok(None),
+            }
         })
         .await
         .map_err(|e| StoreError::Task(e.to_string()))?
     }
 
-    async fn put_workspace(&self, workspace: WorkspaceState) -> StoreResult<()> {
+    #[allow(deprecated)]
+    async fn put_workspace_cas(
+        &self,
+        workspace: WorkspaceState,
+        expected_operation_id: Option<&[u8]>,
+    ) -> StoreResult<()> {
         let conn = self.conn.clone();
+        let expected = expected_operation_id.map(|b| b.to_vec());
         tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap();
-            conn.execute(
-                "INSERT OR REPLACE INTO workspaces (repo_id, user, workspace_name, commit_id, operation_id, tree_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            let mut conn = conn.lock().unwrap();
+            let normalized = super::normalize_workspace_record(workspace);
+            let proto_data = normalized.encode_to_vec();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| StoreError::Write(e.to_string()))?;
+            if expected.is_some() {
+                let existing: Option<(String, Option<Vec<u8>>)> = tx
+                    .query_row(
+                        "SELECT user, proto_data FROM workspaces WHERE repo_id = ?1 AND workspace_name = ?2",
+                        params![normalized.repo_id, normalized.workspace_name],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| StoreError::Read(e.to_string()))?;
+                let existing_ws = match existing {
+                    Some((existing_user, data)) => Some(super::decode_workspace_row(
+                        normalized.repo_id.clone(),
+                        existing_user,
+                        normalized.workspace_name.clone(),
+                        data,
+                    )?),
+                    None => None,
+                };
+                super::verify_workspace_cas(existing_ws.as_ref(), &normalized, expected.as_deref())?;
+                if existing_ws.as_ref() == Some(&normalized) {
+                    return Ok(());
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO workspaces (repo_id, workspace_name, user, commit_id, operation_id, tree_id, proto_data) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
-                    workspace.repo_id,
-                    workspace.user,
-                    workspace.workspace_name,
-                    workspace.commit_id,
-                    workspace.operation_id,
-                    workspace.tree_id,
+                    normalized.repo_id,
+                    normalized.workspace_name,
+                    normalized.user,
+                    normalized.commit_id,
+                    normalized.operation_id,
+                    normalized.tree_id,
+                    proto_data,
                 ],
             )
             .map_err(|e| StoreError::Write(e.to_string()))?;
+            tx.commit().map_err(|e| StoreError::Write(e.to_string()))?;
             Ok(())
         })
         .await
         .map_err(|e| StoreError::Task(e.to_string()))?
     }
 
-    async fn delete_workspace(
-        &self,
-        repo_id: &str,
-        user: &str,
-        workspace_name: &str,
-    ) -> StoreResult<bool> {
+    async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool> {
         let conn = self.conn.clone();
         let repo_id = repo_id.to_string();
-        let user = user.to_string();
         let workspace_name = workspace_name.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().unwrap();
             let count = conn
                 .execute(
-                    "DELETE FROM workspaces WHERE repo_id = ?1 AND user = ?2 AND workspace_name = ?3",
-                    params![repo_id, user, workspace_name],
+                    "DELETE FROM workspaces WHERE repo_id = ?1 AND workspace_name = ?2",
+                    params![repo_id, workspace_name],
                 )
                 .map_err(|e| StoreError::Write(e.to_string()))?;
             Ok(count > 0)
@@ -702,25 +864,100 @@ impl Store for SqliteStore {
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().unwrap();
             let mut stmt = conn
-                .prepare("SELECT user, workspace_name, commit_id, operation_id, tree_id FROM workspaces WHERE repo_id = ?1")
+                .prepare("SELECT user, workspace_name, proto_data FROM workspaces WHERE repo_id = ?1 ORDER BY workspace_name ASC")
                 .map_err(|e| StoreError::Read(e.to_string()))?;
             let rows = stmt
                 .query_map(params![repo_id], |row| {
-                    Ok(WorkspaceState {
-                        repo_id: repo_id.clone(),
-                        user: row.get(0)?,
-                        workspace_name: row.get(1)?,
-                        commit_id: row.get(2)?,
-                        operation_id: row.get(3)?,
-                        tree_id: row.get(4)?,
-                    })
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
                 })
                 .map_err(|e| StoreError::Read(e.to_string()))?;
             let mut workspaces = Vec::new();
             for r in rows {
-                workspaces.push(r.map_err(|e| StoreError::Read(e.to_string()))?);
+                let (user, workspace_name, proto_data) =
+                    r.map_err(|e| StoreError::Read(e.to_string()))?;
+                workspaces.push(super::decode_workspace_row(
+                    repo_id.clone(),
+                    user,
+                    workspace_name,
+                    proto_data,
+                )?);
             }
             Ok(workspaces)
+        })
+        .await
+        .map_err(|e| StoreError::Task(e.to_string()))?
+    }
+
+    async fn list_workspaces_page(
+        &self,
+        repo_id: &str,
+        after_workspace_name: Option<&str>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> StoreResult<(Vec<WorkspaceState>, bool)> {
+        if limit == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let conn = self.conn.clone();
+        let repo_id = repo_id.to_string();
+        let after = after_workspace_name.map(ToOwned::to_owned);
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap();
+            let mut stmt = match &after {
+                Some(_) => conn.prepare(
+                    "SELECT user, workspace_name, proto_data \
+                     FROM workspaces \
+                     WHERE repo_id = ?1 AND workspace_name > ?2 \
+                     ORDER BY workspace_name ASC \
+                     LIMIT ?3",
+                ),
+                None => conn.prepare(
+                    "SELECT user, workspace_name, proto_data \
+                     FROM workspaces \
+                     WHERE repo_id = ?1 \
+                     ORDER BY workspace_name ASC \
+                     LIMIT ?2",
+                ),
+            }
+            .map_err(|e| StoreError::Read(e.to_string()))?;
+            let mut rows = match &after {
+                Some(after_ws) => stmt.query(params![repo_id, after_ws, fetch_limit]),
+                None => stmt.query(params![repo_id, fetch_limit]),
+            }
+            .map_err(|e| StoreError::Read(e.to_string()))?;
+
+            let mut workspaces = Vec::new();
+            let mut response_bytes = 0usize;
+            let mut has_more = false;
+            while let Some(row) = rows.next().map_err(|e| StoreError::Read(e.to_string()))? {
+                if workspaces.len() >= limit {
+                    has_more = true;
+                    break;
+                }
+                let user: String = row.get(0).map_err(|e| StoreError::Read(e.to_string()))?;
+                let workspace_name: String =
+                    row.get(1).map_err(|e| StoreError::Read(e.to_string()))?;
+                let proto_data: Option<Vec<u8>> =
+                    row.get(2).map_err(|e| StoreError::Read(e.to_string()))?;
+                let ws =
+                    super::decode_workspace_row(repo_id.clone(), user, workspace_name, proto_data)?;
+                let entry_bytes = super::workspace_list_entry_bytes(&ws);
+                if let Some(budget) = max_bytes
+                    && !workspaces.is_empty()
+                    && response_bytes.saturating_add(entry_bytes) > budget
+                {
+                    has_more = true;
+                    break;
+                }
+                response_bytes = response_bytes.saturating_add(entry_bytes);
+                workspaces.push(ws);
+            }
+            Ok((workspaces, has_more))
         })
         .await
         .map_err(|e| StoreError::Task(e.to_string()))?
@@ -1539,6 +1776,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(deprecated)]
     async fn test_sqlite_put_and_read_workspace_succeeds() {
         let store = SqliteStore::in_memory().unwrap();
         store
@@ -1564,21 +1802,567 @@ mod tests {
             commit_id: vec![1, 2, 3, 4],
             operation_id: vec![5, 6, 7, 8],
             tree_id: vec![9, 10, 11, 12],
+            sparse_patterns: vec!["".to_string()],
+            tree_ids: vec![vec![9, 10, 11, 12]],
+            conflict_labels: Vec::new(),
+            sparse_patterns_set: true,
         };
 
         store.put_workspace(ws.clone()).await.unwrap();
 
         let fetched = store
-            .get_workspace("repo-1", "client_1@example.com", "default")
+            .get_workspace("repo-1", "default")
             .await
             .unwrap()
             .expect("workspace should be found");
+        assert_eq!(fetched.user, ws.user);
         assert_eq!(fetched.commit_id, ws.commit_id);
         assert_eq!(fetched.operation_id, ws.operation_id);
         assert_eq!(fetched.tree_id, ws.tree_id);
 
+        // Updating the same workspace under a different user modifies the single row in place.
+        let mut updated = ws.clone();
+        updated.user = "agent-42".to_string();
+        store.put_workspace(updated).await.unwrap();
+        let refetched = store
+            .get_workspace("repo-1", "default")
+            .await
+            .unwrap()
+            .expect("workspace should still exist");
+        assert_eq!(refetched.user, "agent-42");
+
         let all = store.list_workspaces("repo-1").await.unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].workspace_name, "default");
+        assert_eq!(all[0].user, "agent-42");
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn test_sqlite_workspace_requires_valid_proto_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("strict_proto.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+        store
+            .register_repo("repo-strict".to_string(), "proj-strict".to_string(), None)
+            .await
+            .unwrap();
+
+        // Schema enforces NOT NULL on proto_data at the SQLite constraint level.
+        {
+            let conn = store.conn.lock().unwrap();
+            let null_insert_err = conn
+                .execute(
+                    "INSERT INTO workspaces (repo_id, workspace_name, user, commit_id, operation_id, tree_id, proto_data)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                    params![
+                        "repo-strict",
+                        "null-proto",
+                        "alice",
+                        vec![0x11u8; cc_common::COMMIT_ID_LENGTH],
+                        vec![0x22u8; cc_common::OPERATION_ID_LENGTH],
+                        vec![0x33u8; cc_common::EMPTY_TREE_ID_BYTES.len()],
+                    ],
+                )
+                .expect_err("inserting NULL proto_data must violate NOT NULL constraint");
+            assert!(
+                null_insert_err.to_string().contains("NOT NULL")
+                    && null_insert_err.to_string().contains("proto_data"),
+                "unexpected NOT NULL error: {null_insert_err}"
+            );
+
+            // Empty or corrupt non-NULL proto_data rows fail closed with StoreError::Decode
+            // instead of silently falling back to scalar columns.
+            conn.execute(
+                "INSERT INTO workspaces (repo_id, workspace_name, user, commit_id, operation_id, tree_id, proto_data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    "repo-strict",
+                    "empty-proto",
+                    "alice",
+                    vec![0x11u8; cc_common::COMMIT_ID_LENGTH],
+                    vec![0x22u8; cc_common::OPERATION_ID_LENGTH],
+                    vec![0x33u8; cc_common::EMPTY_TREE_ID_BYTES.len()],
+                    Vec::<u8>::new(),
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workspaces (repo_id, workspace_name, user, commit_id, operation_id, tree_id, proto_data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    "repo-strict",
+                    "corrupt-proto",
+                    "alice",
+                    vec![0x11u8; cc_common::COMMIT_ID_LENGTH],
+                    vec![0x22u8; cc_common::OPERATION_ID_LENGTH],
+                    vec![0x33u8; cc_common::EMPTY_TREE_ID_BYTES.len()],
+                    vec![0xFFu8, 0xFF, 0xFF, 0xFF],
+                ],
+            )
+            .unwrap();
+        }
+        for bad_ws in ["empty-proto", "corrupt-proto"] {
+            let err = store
+                .get_workspace("repo-strict", bad_ws)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::Decode(_)),
+                "expected StoreError::Decode for {bad_ws}, got {err:?}"
+            );
+        }
+        let list_err = store.list_workspaces("repo-strict").await.unwrap_err();
+        assert!(
+            matches!(list_err, StoreError::Decode(_)),
+            "expected StoreError::Decode from list_workspaces, got {list_err:?}"
+        );
+
+        // Unconditional put_workspace populates valid proto_data and reads back cleanly.
+        let valid_ws = WorkspaceState {
+            repo_id: "repo-strict".to_string(),
+            user: "alice".to_string(),
+            workspace_name: "empty-proto".to_string(),
+            commit_id: vec![0x11u8; cc_common::COMMIT_ID_LENGTH],
+            operation_id: vec![0x22u8; cc_common::OPERATION_ID_LENGTH],
+            tree_id: vec![0x33u8; cc_common::EMPTY_TREE_ID_BYTES.len()],
+            sparse_patterns: vec!["src".to_string()],
+            tree_ids: vec![vec![0x33u8; cc_common::EMPTY_TREE_ID_BYTES.len()]],
+            conflict_labels: Vec::new(),
+            sparse_patterns_set: true,
+        };
+        store.put_workspace(valid_ws.clone()).await.unwrap();
+        let fetched = store
+            .get_workspace("repo-strict", "empty-proto")
+            .await
+            .unwrap()
+            .expect("rewritten workspace should decode from proto_data");
+        assert_eq!(fetched, valid_ws);
+    }
+
+    #[test]
+    fn test_sqlite_rejects_incompatible_workspace_schema() {
+        // Legacy 3-column primary key (repo_id, user, workspace_name) must fail closed
+        // without altering the table.
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_pk_path = dir.path().join("legacy_three_col_pk.db");
+        {
+            let conn = Connection::open(&legacy_pk_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE projects (project_id TEXT PRIMARY KEY, name TEXT);
+                CREATE TABLE repos (repo_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT);
+                CREATE TABLE workspaces (
+                    repo_id TEXT NOT NULL,
+                    user TEXT NOT NULL,
+                    workspace_name TEXT NOT NULL,
+                    commit_id BLOB NOT NULL,
+                    operation_id BLOB NOT NULL,
+                    tree_id BLOB NOT NULL,
+                    PRIMARY KEY (repo_id, user, workspace_name)
+                );
+                ",
+            )
+            .unwrap();
+        }
+        let err = match SqliteStore::open(&legacy_pk_path) {
+            Ok(_) => panic!("opening a 3-column workspaces primary key database must fail"),
+            Err(err) => err,
+        };
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("repo_id, user, workspace_name")
+                && err_msg.contains("PRIMARY KEY (repo_id, workspace_name)"),
+            "unexpected error message: {err_msg}"
+        );
+        {
+            let conn = Connection::open(&legacy_pk_path).unwrap();
+            let mut stmt = conn.prepare("PRAGMA table_info(workspaces)").unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                !cols.iter().any(|c| c.eq_ignore_ascii_case("proto_data")),
+                "proto_data must not be added to an incompatible workspaces table: {cols:?}"
+            );
+        }
+
+        // Reversed 2-column primary key (workspace_name, repo_id) must fail closed.
+        let reversed_pk_path = dir.path().join("reversed_pk.db");
+        {
+            let conn = Connection::open(&reversed_pk_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE workspaces (
+                    repo_id TEXT NOT NULL,
+                    workspace_name TEXT NOT NULL,
+                    user TEXT NOT NULL,
+                    commit_id BLOB NOT NULL,
+                    operation_id BLOB NOT NULL,
+                    tree_id BLOB NOT NULL,
+                    proto_data BLOB NOT NULL,
+                    PRIMARY KEY (workspace_name, repo_id)
+                );
+                ",
+            )
+            .unwrap();
+        }
+        let rev_err = match SqliteStore::open(&reversed_pk_path) {
+            Ok(_) => panic!("opening a reversed workspaces primary key database must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            rev_err.to_string().contains("workspace_name, repo_id"),
+            "unexpected error message: {rev_err}"
+        );
+
+        // Missing any required non-PK column on an otherwise 2-column PK table must fail closed.
+        let required_defs = [
+            ("user", "user TEXT NOT NULL"),
+            ("commit_id", "commit_id BLOB NOT NULL"),
+            ("operation_id", "operation_id BLOB NOT NULL"),
+            ("tree_id", "tree_id BLOB NOT NULL"),
+        ];
+        for (missing_name, _) in required_defs {
+            let missing_col_path = dir.path().join(format!("missing_{missing_name}.db"));
+            let other_cols = required_defs
+                .iter()
+                .filter(|(name, _)| *name != missing_name)
+                .map(|(_, def)| *def)
+                .collect::<Vec<_>>()
+                .join(",\n                    ");
+            {
+                let conn = Connection::open(&missing_col_path).unwrap();
+                conn.execute_batch(&format!(
+                    "
+                    CREATE TABLE workspaces (
+                        repo_id TEXT NOT NULL,
+                        workspace_name TEXT NOT NULL,
+                        {other_cols},
+                        proto_data BLOB NOT NULL,
+                        PRIMARY KEY (repo_id, workspace_name)
+                    );
+                    "
+                ))
+                .unwrap();
+            }
+            let missing_col_err = match SqliteStore::open(&missing_col_path) {
+                Ok(_) => {
+                    panic!("opening a workspaces table without {missing_name} column must fail")
+                }
+                Err(err) => err,
+            };
+            assert!(
+                missing_col_err
+                    .to_string()
+                    .contains(&format!("missing required '{missing_name}' column")),
+                "unexpected error message for missing {missing_name}: {missing_col_err}"
+            );
+        }
+
+        // Pre-proto_data 2-column PK table must fail closed without altering the table.
+        let missing_proto_path = dir.path().join("missing_proto_data.db");
+        {
+            let conn = Connection::open(&missing_proto_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE projects (project_id TEXT PRIMARY KEY, name TEXT);
+                CREATE TABLE repos (repo_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT);
+                CREATE TABLE workspaces (
+                    repo_id TEXT NOT NULL,
+                    workspace_name TEXT NOT NULL,
+                    user TEXT NOT NULL,
+                    commit_id BLOB NOT NULL,
+                    operation_id BLOB NOT NULL,
+                    tree_id BLOB NOT NULL,
+                    PRIMARY KEY (repo_id, workspace_name)
+                );
+                INSERT INTO projects (project_id) VALUES ('proj-legacy');
+                INSERT INTO repos (repo_id, project_id) VALUES ('repo-legacy', 'proj-legacy');
+                ",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workspaces (repo_id, workspace_name, user, commit_id, operation_id, tree_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    "repo-legacy",
+                    "legacy-ws",
+                    "alice",
+                    vec![0x11u8; cc_common::COMMIT_ID_LENGTH],
+                    vec![0x22u8; cc_common::OPERATION_ID_LENGTH],
+                    vec![0x33u8; cc_common::EMPTY_TREE_ID_BYTES.len()],
+                ],
+            )
+            .unwrap();
+        }
+        let missing_proto_err = match SqliteStore::open(&missing_proto_path) {
+            Ok(_) => panic!("opening a workspaces table without proto_data column must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            missing_proto_err
+                .to_string()
+                .contains("missing required 'proto_data' column"),
+            "unexpected error message: {missing_proto_err}"
+        );
+        {
+            let conn = Connection::open(&missing_proto_path).unwrap();
+            let mut stmt = conn.prepare("PRAGMA table_info(workspaces)").unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                !cols.iter().any(|c| c.eq_ignore_ascii_case("proto_data")),
+                "proto_data must not be added via ALTER TABLE: {cols:?}"
+            );
+        }
+
+        // Nullable proto_data column must also fail closed so NULL rows cannot exist.
+        let nullable_proto_path = dir.path().join("nullable_proto_data.db");
+        {
+            let conn = Connection::open(&nullable_proto_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE workspaces (
+                    repo_id TEXT NOT NULL,
+                    workspace_name TEXT NOT NULL,
+                    user TEXT NOT NULL,
+                    commit_id BLOB NOT NULL,
+                    operation_id BLOB NOT NULL,
+                    tree_id BLOB NOT NULL,
+                    proto_data BLOB,
+                    PRIMARY KEY (repo_id, workspace_name)
+                );
+                ",
+            )
+            .unwrap();
+        }
+        let nullable_proto_err = match SqliteStore::open(&nullable_proto_path) {
+            Ok(_) => panic!("opening a workspaces table with nullable proto_data must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            nullable_proto_err
+                .to_string()
+                .contains("'proto_data' column must be NOT NULL"),
+            "unexpected error message: {nullable_proto_err}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn test_sqlite_list_workspaces_page_keyset_pagination() {
+        let store = SqliteStore::in_memory().unwrap();
+        store
+            .register_repo("repo-1".to_string(), "proj-1".to_string(), None)
+            .await
+            .unwrap();
+        store
+            .register_repo("repo-2".to_string(), "proj-1".to_string(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store
+                .list_workspaces_page("repo-1", None, 10, None)
+                .await
+                .unwrap(),
+            (Vec::new(), false)
+        );
+
+        let make_ws = |repo_id: &str, user: &str, ws_name: &str| WorkspaceState {
+            repo_id: repo_id.to_string(),
+            user: user.to_string(),
+            workspace_name: ws_name.to_string(),
+            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+            tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            sparse_patterns: vec![String::new()],
+            tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            conflict_labels: Vec::new(),
+            sparse_patterns_set: true,
+        };
+
+        let fixtures = [
+            ("repo-1", "bob", "ws-2"),
+            ("repo-1", "alice", "z-ws"),
+            ("repo-1", "alice", "a-ws"),
+            ("repo-1", "bob", "ws-1"),
+            ("repo-1", "", "default"),
+            ("repo-1", "carol", "main"),
+            ("repo-2", "alice", "isolated"),
+        ];
+        for (repo, user, ws) in fixtures {
+            store.put_workspace(make_ws(repo, user, ws)).await.unwrap();
+        }
+
+        assert_eq!(
+            store
+                .list_workspaces_page("repo-1", None, 0, None)
+                .await
+                .unwrap(),
+            (Vec::new(), false)
+        );
+
+        let (p1, has_more1) = store
+            .list_workspaces_page("repo-1", None, 2, None)
+            .await
+            .unwrap();
+        let keys1: Vec<(&str, &str)> = p1
+            .iter()
+            .map(|w| (w.user.as_str(), w.workspace_name.as_str()))
+            .collect();
+        assert_eq!(keys1, vec![("alice", "a-ws"), ("", "default")]);
+        assert!(has_more1);
+
+        let (p2, has_more2) = store
+            .list_workspaces_page("repo-1", Some("default"), 2, None)
+            .await
+            .unwrap();
+        let keys2: Vec<(&str, &str)> = p2
+            .iter()
+            .map(|w| (w.user.as_str(), w.workspace_name.as_str()))
+            .collect();
+        assert_eq!(keys2, vec![("carol", "main"), ("bob", "ws-1")]);
+        assert!(has_more2);
+
+        let (p3, has_more3) = store
+            .list_workspaces_page("repo-1", Some("ws-1"), 5, None)
+            .await
+            .unwrap();
+        let keys3: Vec<(&str, &str)> = p3
+            .iter()
+            .map(|w| (w.user.as_str(), w.workspace_name.as_str()))
+            .collect();
+        assert_eq!(keys3, vec![("bob", "ws-2"), ("alice", "z-ws")]);
+        assert!(!has_more3);
+
+        assert_eq!(
+            store
+                .list_workspaces_page("repo-1", Some("z-ws"), 5, None)
+                .await
+                .unwrap(),
+            (Vec::new(), false)
+        );
+        assert_eq!(
+            store
+                .list_workspaces_page("repo-1", Some("zzz"), 5, None)
+                .await
+                .unwrap(),
+            (Vec::new(), false)
+        );
+
+        let (after_gap, has_more_gap) = store
+            .list_workspaces_page("repo-1", Some("n-deleted"), 2, None)
+            .await
+            .unwrap();
+        let gap_keys: Vec<(&str, &str)> = after_gap
+            .iter()
+            .map(|w| (w.user.as_str(), w.workspace_name.as_str()))
+            .collect();
+        assert_eq!(gap_keys, vec![("bob", "ws-1"), ("bob", "ws-2")]);
+        assert!(has_more_gap);
+
+        // Tight byte budget always returns at least one record and sets has_more = true.
+        let (single, has_more_budget) = store
+            .list_workspaces_page("repo-1", None, 10, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(has_more_budget);
+
+        // Verify SQLite uses a primary-key range seek for the workspace_name cursor predicate.
+        let plan: String = {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN \
+                     SELECT user, workspace_name, proto_data \
+                     FROM workspaces \
+                     WHERE repo_id = ?1 AND workspace_name > ?2 \
+                     ORDER BY workspace_name ASC \
+                     LIMIT ?3",
+                )
+                .unwrap();
+            stmt.query_map(params!["repo-1", "default", 2i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n")
+        };
+        assert!(
+            plan.contains("SEARCH workspaces USING INDEX")
+                && plan.contains("workspace_name>?")
+                && !plan.contains("USE TEMP B-TREE"),
+            "expected primary-key B-tree seek on (repo_id, workspace_name), got: {plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_lightweight_existence_checks_avoid_decoding_payloads() {
+        let store = SqliteStore::in_memory().unwrap();
+        store
+            .register_repo("repo-1".to_string(), "proj-1".to_string(), None)
+            .await
+            .unwrap();
+
+        let c1 = vec![0x11; 20];
+        let v1 = vec![0x22; 16];
+        let t1 = vec![0x33; 20];
+        let t2 = vec![0x44; 20];
+        let t_missing = vec![0x55; 20];
+
+        assert!(!store.has_commit("proj-1", &c1).await.unwrap());
+        assert!(!store.has_view("repo-1", &v1).await.unwrap());
+        assert!(
+            store
+                .find_existing_trees("proj-1", &[t1.clone(), t2.clone()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Insert raw rows (including undecodable bytes) to prove existence checks do not decode blobs.
+        {
+            let conn = store.conn.lock().unwrap();
+            let invalid_proto = vec![0xFFu8, 0xFF, 0xFF, 0xFF];
+            conn.execute(
+                "INSERT INTO commits (project_id, commit_id, data) VALUES (?1, ?2, ?3)",
+                params!["proj-1", &c1, &invalid_proto],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO views (repo_id, view_id, data) VALUES (?1, ?2, ?3)",
+                params!["repo-1", &v1, &invalid_proto],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trees (project_id, tree_id, data) VALUES (?1, ?2, ?3)",
+                params!["proj-1", &t1, &invalid_proto],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trees (project_id, tree_id, data) VALUES (?1, ?2, ?3)",
+                params!["proj-1", &t2, &invalid_proto],
+            )
+            .unwrap();
+        }
+
+        assert!(store.has_commit("proj-1", &c1).await.unwrap());
+        assert!(!store.has_commit("proj-other", &c1).await.unwrap());
+        assert!(store.has_view("repo-1", &v1).await.unwrap());
+        assert!(!store.has_view("repo-other", &v1).await.unwrap());
+        let found = store
+            .find_existing_trees("proj-1", &[t1.clone(), t_missing, t2.clone()])
+            .await
+            .unwrap();
+        assert_eq!(found, HashSet::from([t1, t2]));
     }
 }

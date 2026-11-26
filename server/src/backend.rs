@@ -22,6 +22,7 @@ use cc_common::backend::*;
 use crate::error_util::ensure_project_registered_error;
 use crate::hash_utils::{compute_git_blob_hash, compute_git_commit_hash, compute_git_tree_hash};
 use crate::store::Store;
+use crate::workspace::validate_repo_id;
 
 #[derive(Clone)]
 pub struct CommitCloudBackendService {
@@ -65,6 +66,7 @@ impl BackendService for CommitCloudBackendService {
         }
 
         if let Some(repo_id) = req.repo_id.filter(|s| !s.is_empty()) {
+            validate_repo_id(&repo_id)?;
             if let Some(existing_project_id) = self.store.get_repo_project_id(&repo_id).await? {
                 if existing_project_id != project_id {
                     return Err(tonic::Status::invalid_argument(format!(
