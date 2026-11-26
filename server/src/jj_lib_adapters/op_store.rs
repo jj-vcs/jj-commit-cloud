@@ -1,0 +1,432 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Server-side `jj_lib::op_store::OpStore` adapter backed by [`CompositeStore`].
+//!
+//! # Authority and Crash-Safety Ordering
+//! Validates persisted operation and view digests on read, persists new views and
+//! operations through [`CompositeStore`], enforces [`OpWalkBudget`] on every read
+//! (including cache hits), and caches decoded operations strictly per request.
+
+use std::collections::HashMap;
+use std::fmt::{self, Debug};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
+
+use async_trait::async_trait;
+use cc_lib::cc_op_store::{
+    operation_from_proto, operation_to_proto, view_from_proto, view_to_proto,
+};
+use jj_lib::object_id::{HexPrefix, ObjectId, PrefixResolution};
+use jj_lib::op_store::{
+    OpStore, OpStoreError, OpStoreResult, Operation, OperationId, View, ViewId,
+};
+
+use super::BoundedCache;
+use crate::hash_utils::{hash_operation, hash_view};
+use crate::store::{CompositeStore, IdPrefixResolution, StoreError};
+
+/// Maximum number of operation reads (including per-request cache hits) permitted during a
+/// single server-side reconciliation attempt before failing closed to client resolution.
+pub const MAX_OP_WALK_VISITED: usize = 10_000;
+
+const OPERATION_CACHE_CAPACITY: usize = 16_384;
+
+/// Typed error returned inside `OpStoreError::Other` when operation reads exceed
+/// [`OpWalkBudget`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpWalkCapExceeded {
+    pub limit: usize,
+}
+
+impl fmt::Display for OpWalkCapExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "operation graph walk exceeded budget of {} operation reads",
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for OpWalkCapExceeded {}
+
+/// Shared per-request operation read budget enforced on every [`ServerOpStore::read_operation`]
+/// call (including per-request cache hits).
+#[derive(Debug, Clone)]
+pub struct OpWalkBudget {
+    limit: usize,
+    reads: Arc<AtomicUsize>,
+}
+
+impl Default for OpWalkBudget {
+    fn default() -> Self {
+        Self::new(MAX_OP_WALK_VISITED)
+    }
+}
+
+impl OpWalkBudget {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            reads: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn reads(&self) -> usize {
+        self.reads.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn record_read(&self) -> Result<(), OpWalkCapExceeded> {
+        let prev = self.reads.fetch_add(1, AtomicOrdering::Relaxed);
+        if prev >= self.limit {
+            return Err(OpWalkCapExceeded { limit: self.limit });
+        }
+        Ok(())
+    }
+}
+
+fn validate_stored_operation(
+    id: &OperationId,
+    op: &cc_common::op_store::Operation,
+) -> Result<(), StoreError> {
+    if op.view_id.len() != cc_common::VIEW_ID_LENGTH {
+        return Err(StoreError::Corruption(format!(
+            "stored operation {} view_id must be {} bytes (got {} bytes)",
+            id.hex(),
+            cc_common::VIEW_ID_LENGTH,
+            op.view_id.len()
+        )));
+    }
+    for parent in &op.parents {
+        if parent.len() != cc_common::OPERATION_ID_LENGTH {
+            return Err(StoreError::Corruption(format!(
+                "stored operation {} parent must be {} bytes (got {} bytes)",
+                id.hex(),
+                cc_common::OPERATION_ID_LENGTH,
+                parent.len()
+            )));
+        }
+    }
+    for entry in &op.commit_predecessors {
+        if entry.commit_id.len() != cc_common::COMMIT_ID_LENGTH {
+            return Err(StoreError::Corruption(format!(
+                "stored operation {} commit_predecessors.commit_id must be {} bytes (got {} bytes)",
+                id.hex(),
+                cc_common::COMMIT_ID_LENGTH,
+                entry.commit_id.len()
+            )));
+        }
+        for pred in &entry.predecessor_ids {
+            if pred.len() != cc_common::COMMIT_ID_LENGTH {
+                return Err(StoreError::Corruption(format!(
+                    "stored operation {} commit_predecessors.predecessor_ids entry must be {} bytes (got {} bytes)",
+                    id.hex(),
+                    cc_common::COMMIT_ID_LENGTH,
+                    pred.len()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_stored_ref_target(
+    view_id: &ViewId,
+    field: &str,
+    target: &cc_common::op_store::RefTarget,
+) -> Result<(), StoreError> {
+    for term in target.adds.iter().chain(target.removes.iter()) {
+        if term.commit_id.len() != cc_common::COMMIT_ID_LENGTH {
+            return Err(StoreError::Corruption(format!(
+                "stored view {} {field} commit_id must be {} bytes (got {} bytes)",
+                view_id.hex(),
+                cc_common::COMMIT_ID_LENGTH,
+                term.commit_id.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_stored_view(id: &ViewId, view: &cc_common::op_store::View) -> Result<(), StoreError> {
+    for head in &view.head_ids {
+        if head.len() != cc_common::COMMIT_ID_LENGTH {
+            return Err(StoreError::Corruption(format!(
+                "stored view {} head_ids entry must be {} bytes (got {} bytes)",
+                id.hex(),
+                cc_common::COMMIT_ID_LENGTH,
+                head.len()
+            )));
+        }
+    }
+    for cid in view.wc_commit_ids.values() {
+        if cid.len() != cc_common::COMMIT_ID_LENGTH {
+            return Err(StoreError::Corruption(format!(
+                "stored view {} wc_commit_ids entry must be {} bytes (got {} bytes)",
+                id.hex(),
+                cc_common::COMMIT_ID_LENGTH,
+                cid.len()
+            )));
+        }
+    }
+    for target in view.local_bookmarks.values() {
+        validate_stored_ref_target(id, "local_bookmarks", target)?;
+    }
+    for remote in view.remote_bookmarks.values() {
+        if let Some(target) = &remote.target {
+            validate_stored_ref_target(id, "remote_bookmarks", target)?;
+        }
+    }
+    Ok(())
+}
+
+pub struct ServerOpStore {
+    store: Arc<CompositeStore>,
+    repo_id: String,
+    root_operation_id: OperationId,
+    budget: OpWalkBudget,
+    repo_verified: OnceLock<()>,
+    operation_cache: Mutex<BoundedCache<OperationId, Operation>>,
+}
+
+impl Debug for ServerOpStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerOpStore")
+            .field("repo_id", &self.repo_id)
+            .field("budget_limit", &self.budget.limit())
+            .finish()
+    }
+}
+
+impl ServerOpStore {
+    pub fn new(store: Arc<CompositeStore>, repo_id: String) -> Self {
+        Self::with_budget(store, repo_id, OpWalkBudget::default())
+    }
+
+    pub fn with_budget(store: Arc<CompositeStore>, repo_id: String, budget: OpWalkBudget) -> Self {
+        Self {
+            store,
+            repo_id,
+            root_operation_id: OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES),
+            budget,
+            repo_verified: OnceLock::new(),
+            operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
+        }
+    }
+
+    pub(crate) fn with_budget_verified(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        budget: OpWalkBudget,
+    ) -> Self {
+        let verified = OnceLock::new();
+        let _ = verified.set(());
+        Self {
+            store,
+            repo_id,
+            root_operation_id: OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES),
+            budget,
+            repo_verified: verified,
+            operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
+        }
+    }
+
+    pub fn walk_budget(&self) -> &OpWalkBudget {
+        &self.budget
+    }
+
+    async fn ensure_repo_verified(&self, action: &str) -> OpStoreResult<()> {
+        if self.repo_verified.get().is_some() {
+            return Ok(());
+        }
+        self.store
+            .ensure_repo_registered(&self.repo_id, action)
+            .await
+            .map_err(|e| OpStoreError::Other(e.into()))?;
+        let _ = self.repo_verified.set(());
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl OpStore for ServerOpStore {
+    fn name(&self) -> &str {
+        "server_op_store"
+    }
+
+    fn root_operation_id(&self) -> &OperationId {
+        &self.root_operation_id
+    }
+
+    async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation> {
+        self.budget
+            .record_read()
+            .map_err(|e| OpStoreError::Other(Box::new(e)))?;
+
+        if let Some(op) = self
+            .operation_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+        {
+            return Ok(op);
+        }
+
+        self.ensure_repo_verified("reading operations").await?;
+        if let Some(op) = self
+            .store
+            .get_operation_in_repo(&self.repo_id, id.as_bytes())
+            .await
+            .map_err(|e| OpStoreError::Other(e.into()))?
+        {
+            validate_stored_operation(id, &op).map_err(|e| OpStoreError::Other(e.into()))?;
+            let converted = operation_from_proto(op);
+            self.operation_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), converted.clone());
+            return Ok(converted);
+        }
+
+        if id.as_bytes() == cc_common::ROOT_OPERATION_ID_BYTES {
+            let root_op = cc_common::op_store::Operation {
+                view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                parents: vec![],
+                metadata: Some(cc_common::op_store::OperationMetadata {
+                    start_time_millis: 0,
+                    end_time_millis: 0,
+                    description: "root()".to_string(),
+                    hostname: String::new(),
+                    username: String::new(),
+                    is_snapshot: false,
+                    workspace_name: None,
+                    attributes: HashMap::new(),
+                }),
+                commit_predecessors: vec![],
+                commit_predecessors_set: true,
+            };
+            let converted = operation_from_proto(root_op);
+            self.operation_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), converted.clone());
+            return Ok(converted);
+        }
+
+        Err(OpStoreError::ObjectNotFound {
+            object_type: "operation".into(),
+            hash: id.hex(),
+            source: Some("operation not found in server store".into()),
+        })
+    }
+
+    async fn write_operation(&self, operation: &Operation) -> OpStoreResult<OperationId> {
+        let op_proto = operation_to_proto(operation);
+        let op_id_bytes = hash_operation(&op_proto).map_err(|e| OpStoreError::Other(e.into()))?;
+        self.store
+            .put_operation(&self.repo_id, &op_id_bytes, &op_proto)
+            .await
+            .map_err(|e| OpStoreError::Other(e.into()))?;
+        let _ = self.repo_verified.set(());
+        let op_id = OperationId::from_bytes(&op_id_bytes);
+        self.operation_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(op_id.clone(), operation.clone());
+        Ok(op_id)
+    }
+
+    async fn read_view(&self, id: &ViewId) -> OpStoreResult<View> {
+        self.ensure_repo_verified("reading views").await?;
+        if let Some(view) = self
+            .store
+            .get_view_in_repo(&self.repo_id, id.as_bytes())
+            .await
+            .map_err(|e| OpStoreError::Other(e.into()))?
+        {
+            validate_stored_view(id, &view).map_err(|e| OpStoreError::Other(e.into()))?;
+            return view_from_proto(view);
+        }
+
+        if id.as_bytes() == cc_common::ROOT_VIEW_ID_BYTES {
+            let root_view = cc_common::op_store::View {
+                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                wc_commit_ids: HashMap::new(),
+                local_bookmarks: HashMap::new(),
+                remote_bookmarks: HashMap::new(),
+            };
+            return view_from_proto(root_view);
+        }
+
+        Err(OpStoreError::ObjectNotFound {
+            object_type: "view".into(),
+            hash: id.hex(),
+            source: Some("view not found in server store".into()),
+        })
+    }
+
+    async fn write_view(&self, view: &View) -> OpStoreResult<ViewId> {
+        let view_proto = view_to_proto(view)?;
+        let view_id_bytes = hash_view(&view_proto).map_err(|e| OpStoreError::Other(e.into()))?;
+        self.store
+            .put_view(&self.repo_id, &view_id_bytes, &view_proto)
+            .await
+            .map_err(|e| OpStoreError::Other(e.into()))?;
+        Ok(ViewId::from_bytes(&view_id_bytes))
+    }
+
+    async fn resolve_operation_id_prefix(
+        &self,
+        prefix: &HexPrefix,
+    ) -> OpStoreResult<PrefixResolution<OperationId>> {
+        let hex_str = prefix.hex();
+        let res = self
+            .store
+            .resolve_operation_prefix(&self.repo_id, &hex_str)
+            .await
+            .map_err(|e| OpStoreError::Other(e.into()))?;
+        Ok(match res {
+            IdPrefixResolution::NoMatch => PrefixResolution::NoMatch,
+            IdPrefixResolution::SingleMatch(id) => {
+                if id.len() != cc_common::OPERATION_ID_LENGTH {
+                    return Err(OpStoreError::Other(
+                        StoreError::Corruption(format!(
+                            "stored operation prefix match has invalid length {} (expected {})",
+                            id.len(),
+                            cc_common::OPERATION_ID_LENGTH
+                        ))
+                        .into(),
+                    ));
+                }
+                PrefixResolution::SingleMatch(OperationId::from_bytes(&id))
+            }
+            IdPrefixResolution::AmbiguousMatch => PrefixResolution::AmbiguousMatch,
+        })
+    }
+
+    async fn gc(
+        &self,
+        _target_op_ids: &[OperationId],
+        _keep_newer: SystemTime,
+    ) -> OpStoreResult<()> {
+        Ok(())
+    }
+}

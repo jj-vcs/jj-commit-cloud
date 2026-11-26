@@ -56,6 +56,8 @@ package commit_cloud.workspace;
 //   `existed = false` when `(repo_id, workspace_name)` or `repo_id` is absent.
 //
 // Status Codes:
+// - `UNAUTHENTICATED`: Server requires Bearer authentication and request
+//   metadata lacks a valid `authorization: Bearer <token>` header.
 // - `NOT_FOUND`: `repo_id` is unregistered on `GetWorkspace`, `UpdateWorkspace`,
 //   `ListWorkspaces`, or `CheckWorkingCopyChanges`, or `CheckWorkingCopyChanges`
 //   targets an unknown workspace or commit. `GetWorkspace` returns `OK` with

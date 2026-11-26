@@ -27,13 +27,10 @@ package commit_cloud.op_store;
 //   content-addressed writes.
 // - `UpdateOpHeads` and `PublishOperation` execute under serializable
 //   isolation, removing `old_op_head_ids` and adding the new operation head
-//   while retaining concurrent sibling heads. Under the target contract (wired
-//   in follow-up server PR #79's additive `MetadataStore`), both are additive
-//   and lock-free: stale or `ROOT_OPERATION_ID` entries in `old_op_head_ids` do
-//   not fail with `ABORTED`, so newly initialized or concurrent workspaces
-//   converge via `ReconcileOpHeads`. Before PR #79, the monolithic `Store`
-//   still returns `ABORTED` on stale non-root `old_op_head_ids` (while
-//   exempting `ROOT_OPERATION_ID`).
+//   while retaining concurrent sibling heads. Both are additive and lock-free:
+//   stale or `ROOT_OPERATION_ID` entries in `old_op_head_ids` do not fail with
+//   `ABORTED`, so newly initialized or concurrent workspaces converge via
+//   `ReconcileOpHeads`.
 //
 // Status Codes:
 // - `UNAUTHENTICATED`: Server requires Bearer authentication and request
@@ -52,13 +49,8 @@ package commit_cloud.op_store;
 //   `commit_predecessors`; mismatched `operation.view_id`; `ROOT_OPERATION_ID`
 //   supplied as `UpdateOpHeads.new_op_head_id`; or missing message payload.
 // - `ABORTED`: `ReconcileOpHeads` exhausted internal compare-and-swap retries
-//   against concurrent operation-head updates, or (before follow-up server PR
-//   #79 wires the additive `MetadataStore`) `UpdateOpHeads` saw a stale
-//   non-root entry in `old_op_head_ids`. Under PR #79's additive, lock-free
-//   contract, `UpdateOpHeads` and `PublishOperation` do not return `ABORTED`.
-// - `UNIMPLEMENTED`: Requested RPC (`ResolveOperationPrefix`,
-//   `PublishOperation`) is not yet enabled on this server (implemented in
-//   follow-up server PR #79).
+//   against concurrent operation-head updates (`UpdateOpHeads` and
+//   `PublishOperation` are additive and lock-free and do not return `ABORTED`).
 service OpStoreService {
   // Reads an operation node by 16-byte `operation_id`. Synthesizes the all-zero
   // root operation.
@@ -69,8 +61,7 @@ service OpStoreService {
   rpc WriteOperation(WriteOperationRequest) returns (WriteOperationResponse);
 
   // Resolves a hexadecimal `OperationId` prefix to zero, one, or multiple
-  // (ambiguous) matches (implemented in follow-up server PR #79; returns
-  // `UNIMPLEMENTED` until enabled).
+  // (ambiguous) matches.
   rpc ResolveOperationPrefix(ResolveOperationPrefixRequest)
       returns (ResolveOperationPrefixResponse);
 
@@ -89,13 +80,9 @@ service OpStoreService {
   // Atomically advances operation heads from `old_op_head_ids` to
   // `new_op_head_id`, preserving concurrent sibling heads for 3-way
   // reconciliation. Rejects virtual `ROOT_OPERATION_ID` as `new_op_head_id`
-  // (`INVALID_ARGUMENT`). Under the target contract (wired in follow-up server
-  // PR #79's additive `MetadataStore`), `UpdateOpHeads` is additive and
-  // lock-free: stale or `ROOT_OPERATION_ID` entries in `old_op_head_ids` do
-  // not fail with `ABORTED`, so newly initialized or concurrent workspaces
-  // converge via `ReconcileOpHeads`. Before PR #79, the monolithic `Store`
-  // still returns `ABORTED` on stale non-root `old_op_head_ids` (while
-  // exempting `ROOT_OPERATION_ID`).
+  // (`INVALID_ARGUMENT`). Additive and lock-free: stale or `ROOT_OPERATION_ID`
+  // entries in `old_op_head_ids` do not fail with `ABORTED`, so newly
+  // initialized or concurrent workspaces converge via `ReconcileOpHeads`.
   rpc UpdateOpHeads(UpdateOpHeadsRequest) returns (UpdateOpHeadsResponse);
 
   // Reconciles divergent operation heads on the server using `jj_lib`'s 3-way
@@ -110,9 +97,8 @@ service OpStoreService {
       returns (ReconcileOpHeadsResponse);
 
   // Persists a `View`, its referencing `Operation`, and an additive, lock-free
-  // `UpdateOpHeads` transition in a single roundtrip (implemented in follow-up
-  // server PR #79; returns `UNIMPLEMENTED` until enabled). `operation.view_id`
-  // may be left empty (the server fills it from `hash_view(view)`) or set to
+  // `UpdateOpHeads` transition in a single roundtrip. `operation.view_id` may
+  // be left empty (the server fills it from `hash_view(view)`) or set to
   // `hash_view(view)` (returning `INVALID_ARGUMENT` on mismatch). Like
   // `UpdateOpHeads`, stale or `ROOT_OPERATION_ID` entries in `old_op_head_ids`
   // do not fail with `ABORTED`; concurrent writers converge via
