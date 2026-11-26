@@ -555,6 +555,15 @@ pub fn try_compute_git_blob_hash(content: &[u8]) -> Result<Vec<u8>, String> {
     Ok(hash.as_bytes().to_vec())
 }
 
+/// Returns `true` when `blob_id` is a 20-byte Git blob SHA-1 digest matching `content`.
+pub fn verify_git_blob_hash(blob_id: &[u8], content: &[u8]) -> bool {
+    if blob_id.len() != SHA1_ID_LENGTH {
+        return false;
+    }
+    gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, content)
+        .is_ok_and(|hash| hash.as_bytes() == blob_id)
+}
+
 /// Computes a 20-byte Git tree SHA-1 digest in canonical Git entry sort order.
 ///
 /// Rejects entries that the digest could not cover exactly: missing or `ConflictId` values,

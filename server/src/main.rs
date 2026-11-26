@@ -16,7 +16,7 @@
 //!
 //! # Authority and Crash-Safety Ordering
 //! Pairs a durable [`MetadataStore`] (`memory`, `sqlite`, or `spanner`) with a
-//! content-addressed [`BlobStore`] (`memory` or `local`) inside [`CompositeStore`]
+//! content-addressed [`BlobStore`] (`memory`, `local`, or `gcs`) inside [`CompositeStore`]
 //! with `validate_dependencies` enabled before serving gRPC traffic. Refuses to start
 //! `--store-type=spanner` without an explicit blob store so metadata never outlives
 //! throwaway in-memory blobs.
@@ -27,8 +27,10 @@
 //! specs or unauthenticated non-loopback binds (unless `--allow-unauthenticated`), and
 //! exposes gRPC health probes unauthenticated for readiness checks.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use tonic::transport::Server;
@@ -46,10 +48,12 @@ use jj_commit_cloud_server::backend::{
     DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
 };
 use jj_commit_cloud_server::op_store::CommitCloudOpStoreService;
+use jj_commit_cloud_server::store::gcsblob::{normalize_bucket_identifiers, validate_gcs_endpoint};
 use jj_commit_cloud_server::store::{
-    BlobStore, CompositeStore, CompositeStoreConfig, LocalFsBlobStore, MemoryBlobStore,
-    MemoryMetadataStore, MetadataStore, SpannerConnectConfig, SpannerMetadataStore,
-    SqliteMetadataStore,
+    BlobStore, CompositeStore, CompositeStoreConfig, GcsBlobStore, GcsConnectConfig,
+    LocalFsBlobStore, MemoryBlobStore, MemoryMetadataStore, MetadataStore, ReplicatedBlobStore,
+    ReplicatedBlobStoreConfig, SpannerConnectConfig, SpannerMetadataStore, SqliteMetadataStore,
+    verify_git_blob_sha1,
 };
 use jj_commit_cloud_server::workspace::CommitCloudWorkspaceService;
 
@@ -66,6 +70,7 @@ enum StoreType {
 enum BlobStoreType {
     Memory,
     Local,
+    Gcs,
 }
 
 /// Upper bound for `--inline-blob-threshold-bytes` (4 MiB), matching the streaming upload
@@ -146,8 +151,8 @@ struct Args {
     #[arg(long, env = "STORE_TYPE", value_enum, default_value_t = StoreType::Memory)]
     store_type: StoreType,
 
-    /// Blob storage backend type (auto-detected from store-type and --blob-path if omitted;
-    /// required with --store-type=spanner unless --blob-path is set)
+    /// Blob storage backend type (auto-detected from --gcs-bucket, --blob-path, and --store-type
+    /// if omitted; required with --store-type=spanner unless --gcs-bucket or --blob-path is set)
     #[arg(long, env = "BLOB_STORE", value_enum)]
     blob_store: Option<BlobStoreType>,
 
@@ -166,8 +171,10 @@ struct Args {
     #[arg(long, env = "SERVER_PROJECT_CACHE_ENTRIES", default_value_t = 0)]
     server_project_cache_entries: usize,
 
-    /// Server-wide disk budget in MiB for temporary files spilled by `WriteFileStream`
-    /// uploads (`0` rejects all disk spills)
+    /// Disk budget in MiB for temporary files spilled by `WriteFileStream` uploads (`0` rejects
+    /// all disk spills). Also applied as a separate budget for background async write fan-out
+    /// staging so foreground uploads stay isolated from fan-out, meaning peak `--spill-dir` usage
+    /// can reach up to 2x this value when async write fan-out is enabled
     #[arg(
         long,
         env = "STREAM_SPILL_BUDGET_MB",
@@ -176,8 +183,8 @@ struct Args {
     )]
     stream_spill_budget_mb: u64,
 
-    /// Optional directory for temporary `WriteFileStream` upload spill files (defaults to the
-    /// OS temp directory when unset)
+    /// Optional directory for temporary `WriteFileStream` upload spill files and large-blob
+    /// async write fan-out staging files (defaults to the OS temp directory when unset)
     #[arg(long, env = "SPILL_DIR")]
     spill_dir: Option<PathBuf>,
 
@@ -192,6 +199,10 @@ struct Args {
     /// Optional logical location URI override for local blob store (e.g. gs://region-a)
     #[arg(long, env = "BLOB_LOCATION_ID")]
     blob_location_id: Option<String>,
+
+    /// Optional peer local blob directories formatted as `<location_uri>=<dir_path>`
+    #[arg(long, env = "LOCAL_PEER_BLOB_DIRS", value_delimiter = ',')]
+    local_peer_blob_dirs: Vec<String>,
 
     /// Cloud Spanner database resource path (projects/<p>/instances/<i>/databases/<d>)
     #[arg(long, visible_alias = "spanner-db", env = "SPANNER_DATABASE")]
@@ -230,6 +241,43 @@ struct Args {
     #[arg(long)]
     spanner_omni_client_key: Option<PathBuf>,
 
+    /// Primary Google Cloud Storage bucket (`my-bucket` or `gs://my-bucket`)
+    #[arg(long, env = "GCS_BUCKET")]
+    gcs_bucket: Option<String>,
+
+    /// Optional comma-separated peer Cloud Storage buckets (`gs://peer` or `gs://peer=http://endpoint`)
+    #[arg(long, env = "GCS_PEER_BUCKETS", value_delimiter = ',')]
+    gcs_peer_buckets: Vec<String>,
+
+    /// Optional Cloud Storage endpoint override (e.g. local emulator or VPC-SC endpoint)
+    #[arg(long, env = "STORAGE_EMULATOR_HOST")]
+    gcs_endpoint: Option<String>,
+
+    /// Opt-in cross-request read-through LRU blob cache size in MiB (`0` disables cross-request
+    /// blob caching by default; opt in for single-tenant runs). Setting a non-zero size wraps the
+    /// blob store in ReplicatedBlobStore
+    #[arg(long, env = "BLOB_CACHE_MB", default_value_t = 0)]
+    blob_cache_mb: usize,
+
+    /// Optional exact byte-level override for the opt-in cross-request LRU blob cache (`0`
+    /// disables caching; cannot be combined with a non-zero --blob-cache-mb)
+    #[arg(long, env = "BLOB_CACHE_BYTES")]
+    blob_cache_bytes: Option<usize>,
+
+    /// Retry window in milliseconds for metadata-confirmed blobs that no blob store returns yet
+    /// (0 disables). Cloud Storage provides read-after-write consistency within a bucket, and peer
+    /// fallback covers lag between buckets, so only object stores without read-after-write
+    /// consistency need this
+    #[arg(long, env = "GCS_REPLICATION_RETRY_MS", default_value_t = 0)]
+    gcs_replication_retry_ms: u64,
+
+    /// Best-effort asynchronous copy of uploaded blobs to configured peer buckets in the
+    /// background. Writes are acknowledged once persisted to the primary bucket; background copies
+    /// share a bounded task pool, are dropped with a warning when saturated, are not retried on
+    /// failure, and are not persisted across server restarts
+    #[arg(long, env = "GCS_ASYNC_WRITE_FANOUT")]
+    gcs_async_write_fanout: bool,
+
     /// Optional Bearer token(s) required on gRPC requests (comma-separated; health checks stay
     /// open)
     #[arg(
@@ -250,6 +298,44 @@ struct Args {
     allow_unauthenticated: bool,
 }
 
+fn resolve_blob_cache_capacity_bytes(
+    blob_cache_mb: usize,
+    blob_cache_bytes: Option<usize>,
+) -> Result<usize, String> {
+    if blob_cache_mb > 0 && blob_cache_bytes.is_some() {
+        return Err(
+            "cannot set both --blob-cache-mb (BLOB_CACHE_MB) and --blob-cache-bytes \
+             (BLOB_CACHE_BYTES)"
+                .to_string(),
+        );
+    }
+    if let Some(bytes) = blob_cache_bytes {
+        return Ok(bytes);
+    }
+    blob_cache_mb
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("--blob-cache-mb ({blob_cache_mb}) overflows usize byte capacity"))
+}
+
+fn is_storage_emulator_env_endpoint(
+    endpoint: Option<&str>,
+    storage_emulator_env: Option<&str>,
+) -> bool {
+    matches!(
+        (endpoint, storage_emulator_env),
+        (Some(ep), Some(env_ep)) if !env_ep.trim().is_empty() && ep.trim() == env_ep.trim()
+    )
+}
+
+/// Disables inner Cloud Storage SDK retries on initial read and probe requests only when
+/// `ReplicatedBlobStore` will actively own peer failover or visibility retries. Primary upload
+/// retries (`if_generation_match(0)`) and mid-stream download resume remain active in all modes.
+/// Single-bucket cache-only wrapping performs zero replication retries, so keeping initial read
+/// retries enabled on the inner client preserves a single retry owner.
+fn should_disable_primary_read_retries(has_distinct_peer: bool, replication_retry_ms: u64) -> bool {
+    has_distinct_peer || replication_retry_ms > 0
+}
+
 fn default_server_data_dir() -> PathBuf {
     std::env::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -260,24 +346,29 @@ fn default_server_data_dir() -> PathBuf {
 enum ResolvedBlobStore {
     Memory,
     Local(PathBuf),
+    Gcs,
 }
 
 fn resolve_blob_store(
     store_type: StoreType,
     resolved_sqlite_path: &Path,
     blob_store: Option<BlobStoreType>,
+    has_gcs_bucket: bool,
     blob_path: Option<&Path>,
     default_data_dir: &Path,
 ) -> ResolvedBlobStore {
     let sqlite_is_memory =
         store_type == StoreType::Sqlite && resolved_sqlite_path == Path::new(":memory:");
-    let effective_blob_store = blob_store.unwrap_or(if blob_path.is_some() {
+    let effective_blob_store = blob_store.unwrap_or(if has_gcs_bucket {
+        BlobStoreType::Gcs
+    } else if blob_path.is_some() {
         BlobStoreType::Local
     } else {
         match store_type {
             StoreType::Memory => BlobStoreType::Memory,
             StoreType::Sqlite if sqlite_is_memory => BlobStoreType::Memory,
-            // Spanner startup rejects a missing --blob-store and --blob-path above.
+            // Spanner startup rejects a missing --blob-store, --gcs-bucket, and --blob-path
+            // above, so the Spanner arm is unreachable without explicit flags.
             StoreType::Sqlite | StoreType::Spanner => BlobStoreType::Local,
         }
     });
@@ -295,6 +386,7 @@ fn resolve_blob_store(
             });
             ResolvedBlobStore::Local(blob_root)
         }
+        BlobStoreType::Gcs => ResolvedBlobStore::Gcs,
     }
 }
 
@@ -443,7 +535,164 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .sqlite_path
         .clone()
         .unwrap_or_else(|| default_data_dir.join("commit_cloud.db"));
+    let gcs_bucket = args.gcs_bucket.as_deref().and_then(|raw| {
+        if raw.bytes().any(|b| b.is_ascii_control()) {
+            Some(raw.to_string())
+        } else {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    });
+    let has_gcs_bucket = gcs_bucket.is_some();
     let has_blob_path = args.blob_path.is_some();
+
+    let spanner_database = if args.store_type == StoreType::Spanner {
+        let database = args.spanner_database.clone().ok_or(
+            "--spanner-database (or SPANNER_DATABASE) is required when --store-type=spanner",
+        )?;
+        // Durable metadata over a silent in-memory blob default would lose file contents
+        // on restart while commits and trees still reference them.
+        if args.blob_store.is_none() && !has_gcs_bucket && !has_blob_path {
+            return Err("--store-type=spanner requires an explicit blob store: set \
+                        --gcs-bucket (GCS_BUCKET) or --blob-path (BLOB_PATH), or pass \
+                        --blob-store=memory (BLOB_STORE=memory) for throwaway tests"
+                .into());
+        }
+        Some(database)
+    } else {
+        None
+    };
+
+    let cache_capacity_bytes =
+        resolve_blob_cache_capacity_bytes(args.blob_cache_mb, args.blob_cache_bytes)?;
+    let storage_emulator_env = std::env::var("STORAGE_EMULATOR_HOST")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let resolved_blob_store = resolve_blob_store(
+        args.store_type,
+        &resolved_sqlite_path,
+        args.blob_store,
+        has_gcs_bucket,
+        args.blob_path.as_deref(),
+        &default_data_dir,
+    );
+    let mut primary_gcs_config = if matches!(resolved_blob_store, ResolvedBlobStore::Gcs) {
+        let bucket =
+            gcs_bucket.ok_or("--gcs-bucket (or GCS_BUCKET) is required when --blob-store=gcs")?;
+        let (_, location_uri) = normalize_bucket_identifiers(&bucket)?;
+        let cfg = GcsConnectConfig {
+            bucket,
+            endpoint: args.gcs_endpoint.clone(),
+            emulator: is_storage_emulator_env_endpoint(
+                args.gcs_endpoint.as_deref(),
+                storage_emulator_env.as_deref(),
+            ),
+            disable_read_retries: false,
+        };
+        cfg.validate()?;
+        Some((cfg, location_uri))
+    } else {
+        if let Some(bucket) = &gcs_bucket {
+            normalize_bucket_identifiers(bucket)?;
+        }
+        if let Some(ep) = args.gcs_endpoint.as_deref()
+            && (ep.bytes().any(|b| b.is_ascii_control()) || !ep.trim().is_empty())
+        {
+            validate_gcs_endpoint(
+                ep,
+                is_storage_emulator_env_endpoint(Some(ep), storage_emulator_env.as_deref()),
+            )?;
+        }
+        None
+    };
+
+    let mut gcs_peer_configs: Vec<(GcsConnectConfig, String)> = Vec::new();
+    for raw_spec in &args.gcs_peer_buckets {
+        let spec = if raw_spec.bytes().any(|b| b.is_ascii_control()) {
+            raw_spec.as_str()
+        } else {
+            let trimmed = raw_spec.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            trimmed
+        };
+        let (bucket, endpoint) = match spec.split_once('=') {
+            Some((b, ep)) => {
+                let bucket = if b.bytes().any(|c| c.is_ascii_control()) {
+                    b
+                } else {
+                    b.trim()
+                };
+                let ep_clean = if ep.bytes().any(|c| c.is_ascii_control()) {
+                    ep
+                } else {
+                    ep.trim()
+                };
+                if bucket.is_empty() || ep_clean.is_empty() {
+                    return Err(format!(
+                        "invalid --gcs-peer-buckets entry {spec:?} \
+                         (expected <bucket> or <bucket>=<endpoint>)"
+                    )
+                    .into());
+                }
+                (bucket.to_string(), Some(ep_clean.to_string()))
+            }
+            None => (spec.to_string(), args.gcs_endpoint.clone()),
+        };
+        let (_, location_uri) = normalize_bucket_identifiers(&bucket)?;
+        let emulator =
+            is_storage_emulator_env_endpoint(endpoint.as_deref(), storage_emulator_env.as_deref());
+        // Peer Cloud Storage stores are always wrapped under ReplicatedBlobStore, which owns
+        // initial read failover and visibility retries, while idempotent fan-out uploads and
+        // mid-stream download resume keep SDK retry/resume policies active.
+        let cfg = GcsConnectConfig {
+            bucket,
+            endpoint,
+            emulator,
+            disable_read_retries: true,
+        };
+        cfg.validate()?;
+        gcs_peer_configs.push((cfg, location_uri));
+    }
+
+    let mut local_peer_specs: Vec<(String, String)> = Vec::new();
+    for spec in args
+        .local_peer_blob_dirs
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let (loc_uri, dir_str) = spec.split_once('=').ok_or_else(|| {
+            format!("invalid --local-peer-blob-dirs entry '{spec}' (expected <uri>=<path>)")
+        })?;
+        let loc_uri = loc_uri.trim();
+        let dir_str = dir_str.trim();
+        if loc_uri.is_empty() || dir_str.is_empty() {
+            return Err(format!(
+                "invalid --local-peer-blob-dirs entry '{spec}' (expected <uri>=<path>)"
+            )
+            .into());
+        }
+        local_peer_specs.push((loc_uri.to_string(), dir_str.to_string()));
+    }
+
+    // Disable initial read retries only when ReplicatedBlobStore will own peer failover or
+    // visibility retries. Primary upload retries and mid-stream download resume always stay
+    // enabled; single-bucket cache-only wrapping performs zero retries, so initial read retries
+    // stay enabled on the inner client as the sole retry owner.
+    if let Some((cfg, location_uri)) = primary_gcs_config.as_mut() {
+        let has_distinct_peer = gcs_peer_configs.iter().any(|(_, loc)| loc != location_uri)
+            || local_peer_specs.iter().any(|(loc, _)| loc != location_uri);
+        cfg.disable_read_retries =
+            should_disable_primary_read_retries(has_distinct_peer, args.gcs_replication_retry_ms);
+    }
+
     let metadata_store: Arc<dyn MetadataStore> = match args.store_type {
         StoreType::Memory => Arc::new(MemoryMetadataStore::new()),
         StoreType::Sqlite => {
@@ -454,17 +703,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(SqliteMetadataStore::open(&resolved_sqlite_path)?)
         }
         StoreType::Spanner => {
-            let database = args.spanner_database.clone().ok_or(
+            let database = spanner_database.ok_or(
                 "--spanner-database (or SPANNER_DATABASE) is required when --store-type=spanner",
             )?;
-            // Durable metadata over a silent in-memory blob default would lose file contents
-            // on restart while commits and trees still reference them.
-            if args.blob_store.is_none() && !has_blob_path {
-                return Err("--store-type=spanner requires an explicit blob store: set \
-                            --blob-path (BLOB_PATH), or pass \
-                            --blob-store=memory (BLOB_STORE=memory) for throwaway tests"
-                    .into());
-            }
             let emulator_host_env = std::env::var("SPANNER_EMULATOR_HOST").ok();
             let emulator_rest_host_env = std::env::var("SPANNER_EMULATOR_REST_HOST").ok();
             let cfg = build_spanner_connect_config(
@@ -477,20 +718,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(SpannerMetadataStore::connect(&cfg).await?)
         }
     };
-    let resolved_blob_store = resolve_blob_store(
-        args.store_type,
-        &resolved_sqlite_path,
-        args.blob_store,
-        args.blob_path.as_deref(),
-        &default_data_dir,
-    );
     if matches!(resolved_blob_store, ResolvedBlobStore::Memory)
         && args.store_type != StoreType::Memory
     {
         warn!("Blob payloads are kept in memory and are lost on restart");
     }
 
-    let blob_store: Arc<dyn BlobStore> = match resolved_blob_store {
+    let primary_blob_store: Arc<dyn BlobStore> = match resolved_blob_store {
         ResolvedBlobStore::Memory => match &args.blob_location_id {
             Some(loc) => Arc::new(MemoryBlobStore::with_location(loc.clone())),
             None => Arc::new(MemoryBlobStore::new()),
@@ -505,7 +739,61 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None => Arc::new(LocalFsBlobStore::open(&blob_root)?),
             }
         }
+        ResolvedBlobStore::Gcs => {
+            let (cfg, location_uri) = primary_gcs_config
+                .ok_or("--gcs-bucket (or GCS_BUCKET) is required when --blob-store=gcs")?;
+            info!("Connecting to Cloud Storage bucket '{location_uri}'");
+            Arc::new(GcsBlobStore::connect(&cfg).await?)
+        }
     };
+
+    let mut seen_peer_locations: HashSet<String> = HashSet::new();
+    seen_peer_locations.insert(primary_blob_store.location_id().to_string());
+    let mut peer_stores: Vec<Arc<dyn BlobStore>> = Vec::new();
+    for (cfg, location_uri) in gcs_peer_configs {
+        if !seen_peer_locations.insert(location_uri.clone()) {
+            info!("Skipping local or duplicate peer Cloud Storage bucket '{location_uri}'");
+            continue;
+        }
+        info!("Registering peer Cloud Storage bucket '{location_uri}'");
+        peer_stores.push(Arc::new(GcsBlobStore::connect(&cfg).await?));
+    }
+    for (loc_uri, dir_str) in local_peer_specs {
+        if !seen_peer_locations.insert(loc_uri.clone()) {
+            info!("Skipping local or duplicate peer local blob directory '{loc_uri}'");
+            continue;
+        }
+        info!("Registering peer local blob directory '{loc_uri}' -> '{dir_str}'");
+        peer_stores.push(Arc::new(LocalFsBlobStore::open_with_location_id(
+            dir_str, loc_uri,
+        )?));
+    }
+
+    let stream_spill_budget_bytes = args.stream_spill_budget_mb * 1024 * 1024;
+
+    // The replication layer serves multi-bucket deployments; a single blob store reads directly
+    // (including native ranged reads) unless an opt-in cache or retry window is requested.
+    // Cross-request blob caching stays disabled (`0` bytes) by default even with peers.
+    let blob_store: Arc<dyn BlobStore> =
+        if !peer_stores.is_empty() || cache_capacity_bytes > 0 || args.gcs_replication_retry_ms > 0
+        {
+            Arc::new(ReplicatedBlobStore::new(
+                primary_blob_store,
+                peer_stores,
+                metadata_store.clone(),
+                ReplicatedBlobStoreConfig {
+                    cache_capacity_bytes,
+                    replication_retry_budget: Duration::from_millis(args.gcs_replication_retry_ms),
+                    initial_retry_backoff: Duration::from_millis(20),
+                    async_write_fanout: args.gcs_async_write_fanout,
+                    integrity_verifier: Some(Arc::new(verify_git_blob_sha1)),
+                    spill_dir: args.spill_dir.clone(),
+                    spill_budget_bytes: stream_spill_budget_bytes,
+                },
+            ))
+        } else {
+            primary_blob_store
+        };
 
     let store = Arc::new(CompositeStore::with_config(
         metadata_store,
@@ -536,7 +824,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     info!("jj-cc-server listening on {}", local_addr);
 
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-    let stream_spill_budget_bytes = args.stream_spill_budget_mb * 1024 * 1024;
     let mut backend_service = CommitCloudBackendService::new(store.clone())
         .with_stream_spill_budget_bytes(stream_spill_budget_bytes);
     if let Some(spill_dir) = args.spill_dir {
@@ -776,6 +1063,65 @@ mod tests {
     }
 
     #[test]
+    fn test_cli_blob_cache_mb_defaults_to_zero_and_validates_overrides() {
+        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        assert_eq!(default_args.blob_cache_mb, 0);
+        assert_eq!(default_args.blob_cache_bytes, None);
+        assert_eq!(
+            resolve_blob_cache_capacity_bytes(
+                default_args.blob_cache_mb,
+                default_args.blob_cache_bytes
+            )
+            .unwrap(),
+            0
+        );
+
+        let opt_in_mb = Args::try_parse_from(["jj-cc-server", "--blob-cache-mb=64"]).unwrap();
+        assert_eq!(opt_in_mb.blob_cache_mb, 64);
+        assert_eq!(
+            resolve_blob_cache_capacity_bytes(opt_in_mb.blob_cache_mb, opt_in_mb.blob_cache_bytes)
+                .unwrap(),
+            64 * 1024 * 1024
+        );
+
+        let opt_in_bytes =
+            Args::try_parse_from(["jj-cc-server", "--blob-cache-bytes=4096"]).unwrap();
+        assert_eq!(
+            resolve_blob_cache_capacity_bytes(
+                opt_in_bytes.blob_cache_mb,
+                opt_in_bytes.blob_cache_bytes
+            )
+            .unwrap(),
+            4096
+        );
+
+        let conflict = resolve_blob_cache_capacity_bytes(64, Some(4096)).unwrap_err();
+        assert!(
+            conflict.contains("--blob-cache-mb") && conflict.contains("--blob-cache-bytes"),
+            "unexpected conflict error: {conflict}"
+        );
+
+        let overflow = resolve_blob_cache_capacity_bytes(usize::MAX, None).unwrap_err();
+        assert!(
+            overflow.contains("overflows"),
+            "unexpected overflow error: {overflow}"
+        );
+
+        assert!(is_storage_emulator_env_endpoint(
+            Some(" http://gcs-emulator:4443 "),
+            Some("http://gcs-emulator:4443")
+        ));
+        assert!(!is_storage_emulator_env_endpoint(
+            Some("http://remote.example:4443"),
+            Some("http://gcs-emulator:4443")
+        ));
+        assert!(!is_storage_emulator_env_endpoint(
+            Some("http://remote.example:4443"),
+            None
+        ));
+    }
+
+    #[test]
     fn test_resolve_blob_store_handles_sqlite_memory_without_literal_memory_blobs_dir() {
         let default_dir = Path::new("/var/lib/jj-cc-server");
         let sqlite_mem = Path::new(":memory:");
@@ -784,7 +1130,14 @@ mod tests {
 
         // --store-type=sqlite --sqlite-path=:memory: defaults to in-memory blobs.
         assert_eq!(
-            resolve_blob_store(StoreType::Sqlite, sqlite_mem, None, None, default_dir),
+            resolve_blob_store(
+                StoreType::Sqlite,
+                sqlite_mem,
+                None,
+                false,
+                None,
+                default_dir
+            ),
             ResolvedBlobStore::Memory
         );
         // Explicit --blob-store=local without --blob-path falls back to default data dir,
@@ -794,6 +1147,7 @@ mod tests {
                 StoreType::Sqlite,
                 sqlite_mem,
                 Some(BlobStoreType::Local),
+                false,
                 None,
                 default_dir
             ),
@@ -805,6 +1159,7 @@ mod tests {
                 StoreType::Sqlite,
                 sqlite_mem,
                 None,
+                false,
                 Some(explicit_blobs),
                 default_dir
             ),
@@ -812,13 +1167,27 @@ mod tests {
         );
         // File-backed SQLite still derives a sibling `<db>.blobs` directory by default.
         assert_eq!(
-            resolve_blob_store(StoreType::Sqlite, sqlite_file, None, None, default_dir),
+            resolve_blob_store(
+                StoreType::Sqlite,
+                sqlite_file,
+                None,
+                false,
+                None,
+                default_dir
+            ),
             ResolvedBlobStore::Local(PathBuf::from("/tmp/commit_cloud.db.blobs"))
         );
         // Memory metadata defaults to Memory blobs; Spanner with explicit local falls back to
-        // default data dir.
+        // default data dir; a Cloud Storage bucket selects Gcs.
         assert_eq!(
-            resolve_blob_store(StoreType::Memory, sqlite_file, None, None, default_dir),
+            resolve_blob_store(
+                StoreType::Memory,
+                sqlite_file,
+                None,
+                false,
+                None,
+                default_dir
+            ),
             ResolvedBlobStore::Memory
         );
         assert_eq!(
@@ -826,11 +1195,70 @@ mod tests {
                 StoreType::Spanner,
                 sqlite_file,
                 Some(BlobStoreType::Local),
+                false,
                 None,
                 default_dir
             ),
             ResolvedBlobStore::Local(default_dir.join("blobs"))
         );
+        assert_eq!(
+            resolve_blob_store(
+                StoreType::Spanner,
+                sqlite_file,
+                None,
+                true,
+                None,
+                default_dir
+            ),
+            ResolvedBlobStore::Gcs
+        );
+    }
+
+    #[test]
+    fn test_primary_read_retries_stay_enabled_for_single_bucket_cache_only() {
+        // Single-bucket opt-in cache (`--blob-cache-mb` / `--blob-cache-bytes` with no peers and
+        // default `--gcs-replication-retry-ms=0`) wraps in `ReplicatedBlobStore` with zero
+        // replication retries, so initial read retries stay active on the inner client as the sole
+        // retry owner.
+        let cache_only_mb = Args::try_parse_from(["jj-cc-server", "--blob-cache-mb=64"]).unwrap();
+        assert_eq!(cache_only_mb.gcs_replication_retry_ms, 0);
+        assert!(
+            resolve_blob_cache_capacity_bytes(
+                cache_only_mb.blob_cache_mb,
+                cache_only_mb.blob_cache_bytes,
+            )
+            .unwrap()
+                > 0
+        );
+        assert!(!should_disable_primary_read_retries(
+            false,
+            cache_only_mb.gcs_replication_retry_ms
+        ));
+
+        let cache_only_bytes =
+            Args::try_parse_from(["jj-cc-server", "--blob-cache-bytes=4096"]).unwrap();
+        assert_eq!(cache_only_bytes.gcs_replication_retry_ms, 0);
+        assert!(
+            resolve_blob_cache_capacity_bytes(
+                cache_only_bytes.blob_cache_mb,
+                cache_only_bytes.blob_cache_bytes,
+            )
+            .unwrap()
+                > 0
+        );
+        assert!(!should_disable_primary_read_retries(
+            false,
+            cache_only_bytes.gcs_replication_retry_ms
+        ));
+
+        assert!(!should_disable_primary_read_retries(false, 0));
+
+        // Configuring a distinct peer or a non-zero replication retry budget transfers initial
+        // read-retry ownership to `ReplicatedBlobStore`, disabling inner initial read retries
+        // while keeping upload retries and mid-stream download resume active.
+        assert!(should_disable_primary_read_retries(true, 0));
+        assert!(should_disable_primary_read_retries(false, 250));
+        assert!(should_disable_primary_read_retries(true, 250));
     }
 
     #[test]
