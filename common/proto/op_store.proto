@@ -265,8 +265,8 @@ message RemoteRef {
 // `view_from_proto` decodes absent wire fields as empty while failing closed on
 // malformed keys or targets). This guard only covers paths going through
 // `jj_lib::op_store::View` conversions; callers that construct `View` protos
-// directly (such as the legacy `git_importer`, replaced in PR #82) bypass it
-// and must handle unsupported refs explicitly.
+// directly (such as `git_bridge`) bypass it and must handle unsupported refs
+// explicitly.
 message View {
   repeated bytes head_ids = 1;
   map<string, bytes> wc_commit_ids = 2;

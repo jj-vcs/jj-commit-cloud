@@ -108,9 +108,10 @@ pub(super) fn sha1_object_id(bytes: &[u8], field: &str) -> BackendResult<gix::ha
         .map_err(|e| BackendError::Other(format!("invalid {field}: {e}").into()))
 }
 
-pub(super) fn canonical_git_commit_bytes(
+pub(crate) fn canonical_git_commit_bytes(
     proto: &cc_common::backend::Commit,
     sig_override: Option<&[u8]>,
+    include_change_id: bool,
 ) -> BackendResult<Vec<u8>> {
     const REVERSE_HEX_CHARS: &[u8; 16] = b"zyxwvutsrqponmlk";
     const FORWARD_HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
@@ -162,7 +163,7 @@ pub(super) fn canonical_git_commit_bytes(
             .collect();
         extra_headers.push(("jj:trees".into(), trees_hex.join(" ").into()));
     }
-    if !proto.change_id.is_empty() {
+    if include_change_id && !proto.change_id.is_empty() {
         let rev_bytes: Vec<u8> = proto
             .change_id
             .iter()
@@ -425,7 +426,7 @@ pub fn apply_commit_signing(
     }
 
     let proto = commit_to_proto(commit);
-    let unsigned_data = canonical_git_commit_bytes(&proto, None)?;
+    let unsigned_data = canonical_git_commit_bytes(&proto, None, true)?;
     let sig = sign_fn(&unsigned_data).map_err(|e| BackendError::Other(Box::new(e)))?;
     if sig.is_empty() {
         return Err(BackendError::Other(
@@ -625,14 +626,14 @@ pub(super) fn verified_commit_from_proto(
             }
         }
     } else if !is_root {
-        let unsigned_data = canonical_git_commit_bytes(&proto_commit, None)?;
+        let unsigned_data = canonical_git_commit_bytes(&proto_commit, None, true)?;
         if let Some(mut sig) = proto_commit.secure_sig.take() {
             if sig.sig.is_empty() {
                 return Err(BackendError::Other(
                     "ReadCommit secure_sig.sig must not be empty".into(),
                 ));
             }
-            let signed_bytes = canonical_git_commit_bytes(&proto_commit, Some(&sig.sig))?;
+            let signed_bytes = canonical_git_commit_bytes(&proto_commit, Some(&sig.sig), true)?;
             let computed = gix::objs::compute_hash(
                 gix::hash::Kind::Sha1,
                 gix::objs::Kind::Commit,
