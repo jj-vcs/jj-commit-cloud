@@ -51,7 +51,7 @@ use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 
 use crate::util::{CommitCloudConfig, run_async, run_on_tokio};
 
-mod codec;
+pub(crate) mod codec;
 mod streaming;
 
 pub use codec::{apply_commit_signing, commit_from_proto, commit_to_proto};

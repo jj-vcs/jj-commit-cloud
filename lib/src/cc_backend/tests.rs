@@ -400,7 +400,7 @@ fn apply_commit_signing_and_verified_commit_from_proto_roundtrip() {
     let sig = commit.secure_sig.clone().expect("signature populated");
 
     let proto = commit_to_proto(&commit);
-    let signed_bytes = canonical_git_commit_bytes(&proto, Some(&sig.sig)).unwrap();
+    let signed_bytes = canonical_git_commit_bytes(&proto, Some(&sig.sig), true).unwrap();
     let expected_id = CommitId::from_bytes(
         gix::objs::compute_hash(
             gix::hash::Kind::Sha1,
@@ -545,7 +545,7 @@ fn apply_commit_signing_rejects_already_signed_commit() {
 fn verified_commit_from_proto_rejects_malformed_wire_payloads_without_panicking() {
     let base = make_base_commit();
     let proto = commit_to_proto(&base);
-    let unsigned = canonical_git_commit_bytes(&proto, None).unwrap();
+    let unsigned = canonical_git_commit_bytes(&proto, None, true).unwrap();
     let expected_id = CommitId::from_bytes(
         gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Commit, &unsigned)
             .unwrap()
@@ -573,7 +573,7 @@ fn verified_commit_from_proto_rejects_malformed_wire_payloads_without_panicking(
         cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
     ];
     assert!(verified_commit_from_proto(&expected_id, short_tree.clone()).is_err());
-    assert!(canonical_git_commit_bytes(&short_tree, None).is_err());
+    assert!(canonical_git_commit_bytes(&short_tree, None, true).is_err());
 
     let mut single_tree_label = proto.clone();
     single_tree_label.conflict_labels = vec!["side-a".to_string()];
@@ -873,7 +873,7 @@ fn verified_commit_from_proto_accepts_legacy_all_empty_conflict_labels_and_rejec
         TreeId::from_bytes(&[0x33; cc_common::TREE_ID_LENGTH]),
     ]);
     let mut proto = commit_to_proto(&commit);
-    let canonical_bytes = canonical_git_commit_bytes(&proto, None).unwrap();
+    let canonical_bytes = canonical_git_commit_bytes(&proto, None, true).unwrap();
     let expected_id = CommitId::from_bytes(
         gix::objs::compute_hash(
             gix::hash::Kind::Sha1,
@@ -911,7 +911,7 @@ fn verified_commit_from_proto_accepts_legacy_all_empty_conflict_labels_and_rejec
     // Valid partial labels matching tree count succeed when digest includes them.
     let mut labeled_proto = proto;
     labeled_proto.conflict_labels = vec!["left".to_string(), String::new(), "right".to_string()];
-    let labeled_bytes = canonical_git_commit_bytes(&labeled_proto, None).unwrap();
+    let labeled_bytes = canonical_git_commit_bytes(&labeled_proto, None, true).unwrap();
     let labeled_id = CommitId::from_bytes(
         gix::objs::compute_hash(
             gix::hash::Kind::Sha1,
