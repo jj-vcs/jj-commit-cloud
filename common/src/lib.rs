@@ -34,9 +34,14 @@ pub mod workspace {
 
 pub mod external_ids;
 pub use external_ids::{
-    validate_external_ids, GIT_SHA1_ID_LENGTH, GIT_SHA256_ID_LENGTH, MAX_EXTERNAL_IDS,
-    MAX_EXTERNAL_ID_KEY_LEN, MAX_EXTERNAL_ID_VALUE_LEN,
+    GIT_SHA1_ID_LENGTH, GIT_SHA256_ID_LENGTH, MAX_EXTERNAL_ID_KEY_LEN, MAX_EXTERNAL_ID_VALUE_LEN,
+    MAX_EXTERNAL_IDS, validate_external_ids,
 };
+
+#[allow(clippy::result_large_err)]
+pub mod server_info {
+    tonic::include_proto!("commit_cloud.server_info");
+}
 
 pub mod conversions;
 
@@ -424,11 +429,13 @@ mod tests {
         assert!(
             validate_unix_socket_path_len(Path::new(""), LINUX_UNIX_SOCKET_PATH_BYTES).is_err()
         );
-        assert!(validate_unix_socket_path_len(
-            Path::new("/tmp/bad\0.sock"),
-            LINUX_UNIX_SOCKET_PATH_BYTES
-        )
-        .is_err());
+        assert!(
+            validate_unix_socket_path_len(
+                Path::new("/tmp/bad\0.sock"),
+                LINUX_UNIX_SOCKET_PATH_BYTES
+            )
+            .is_err()
+        );
     }
 
     #[cfg(unix)]

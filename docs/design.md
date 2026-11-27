@@ -179,7 +179,7 @@ Storing repository state in jj's append-only operation log eliminates `.lock` fi
 
 ### Security and Multi-Repository Isolation
 
-In Milestone 1, transport encryption uses TLS (`https://`) with native root certificates, and [server/](../server/) adds constant-time Bearer token verification with multi-token rotation across all gRPC services while keeping health probes open for container orchestrators. Independent projects on the same Commit Cloud deployment maintain disjoint commit graphs and per-project blob ownership records (`ProjectBlobs`), written only after a caller streams the full file bytes rather than from a hash-only existence check, ensuring a caller in one project cannot read or probe whether another project holds a given file hash.
+In Milestone 1, transport encryption uses TLS (`https://`) with native root certificates, and [server/](../server/) adds constant-time Bearer token verification with multi-token rotation across all repository gRPC services while keeping health probes and the build-commit report (`ServerInfoService`) open for container orchestrators and deploy checks. Independent projects on the same Commit Cloud deployment maintain disjoint commit graphs and per-project blob ownership records (`ProjectBlobs`), written only after a caller streams the full file bytes rather than from a hash-only existence check, ensuring a caller in one project cannot read or probe whether another project holds a given file hash.
 
 ### Scalability and Latency
 

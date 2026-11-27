@@ -29,7 +29,8 @@
 //! # Cross-Process and RPC Boundaries
 //! [`backend::CommitCloudBackendService`], [`op_store::CommitCloudOpStoreService`], and
 //! [`workspace::CommitCloudWorkspaceService`] translate [`store::StoreError`] variants
-//! into deterministic gRPC status codes.
+//! into deterministic gRPC status codes. [`server_info::CommitCloudServerInfoService`]
+//! reports the build commit and is served without the Bearer-token interceptor.
 
 #![allow(clippy::result_large_err, clippy::type_complexity)]
 
@@ -39,5 +40,6 @@ pub mod hash_utils;
 pub mod jj_lib_adapters;
 pub mod op_store;
 pub mod reconcile_op_heads;
+pub mod server_info;
 pub mod store;
 pub mod workspace;

@@ -35,12 +35,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/backend.proto");
     println!("cargo:rerun-if-changed=proto/op_store.proto");
     println!("cargo:rerun-if-changed=proto/workspace.proto");
+    println!("cargo:rerun-if-changed=proto/server_info.proto");
     ensure_protoc()?;
     tonic_build::configure().compile_protos(
         &[
             "proto/backend.proto",
             "proto/op_store.proto",
             "proto/workspace.proto",
+            "proto/server_info.proto",
         ],
         &["proto"],
     )?;

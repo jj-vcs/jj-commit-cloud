@@ -22,6 +22,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 
+/// Commit id compiled into the jj-cc-server binary that these helpers spawn, as
+/// reported by `ServerInfoService.GetServerInfo`.
+pub const TEST_BUILD_COMMIT: &str = env!("TESTUTILS_BUILD_COMMIT");
+
 pub struct ServerGuard {
     child: Child,
     url: String,
