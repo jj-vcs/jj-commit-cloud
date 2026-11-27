@@ -43,6 +43,12 @@ async fn spawn_empty_tree_upstream() -> String {
         ) -> Result<tonic::Response<RegisterRepositoryResponse>, tonic::Status> {
             unimpl()
         }
+        async fn delete_repository(
+            &self,
+            _: Request<DeleteRepositoryRequest>,
+        ) -> Result<tonic::Response<DeleteRepositoryResponse>, tonic::Status> {
+            unimpl()
+        }
         async fn read_commit(
             &self,
             _: Request<ReadCommitRequest>,
@@ -625,6 +631,12 @@ async fn idle_timeout_waits_for_active_rpc_and_then_shuts_down() {
             &self,
             _: Request<RegisterRepositoryRequest>,
         ) -> Result<tonic::Response<RegisterRepositoryResponse>, tonic::Status> {
+            unimpl()
+        }
+        async fn delete_repository(
+            &self,
+            _: Request<DeleteRepositoryRequest>,
+        ) -> Result<tonic::Response<DeleteRepositoryResponse>, tonic::Status> {
             unimpl()
         }
         async fn read_commit(
@@ -1580,6 +1592,12 @@ async fn ram_only_daemon_never_creates_cache_dir_and_preserves_l1_isolation_and_
             &self,
             _: Request<RegisterRepositoryRequest>,
         ) -> Result<tonic::Response<RegisterRepositoryResponse>, tonic::Status> {
+            unimpl()
+        }
+        async fn delete_repository(
+            &self,
+            _: Request<DeleteRepositoryRequest>,
+        ) -> Result<tonic::Response<DeleteRepositoryResponse>, tonic::Status> {
             unimpl()
         }
         async fn read_commit(

@@ -75,6 +75,12 @@ impl BackendService for UnaryOnlyBackendServer {
             project_id: r.project_id,
         }))
     }
+    async fn delete_repository(
+        &self,
+        _: Request<DeleteRepositoryRequest>,
+    ) -> Result<Response<DeleteRepositoryResponse>, Status> {
+        unimpl()
+    }
     async fn read_commit(
         &self,
         _: Request<ReadCommitRequest>,
@@ -1063,6 +1069,12 @@ impl BackendService for MockTreeAndStreamBackend {
             project_id: r.project_id,
         }))
     }
+    async fn delete_repository(
+        &self,
+        _: Request<DeleteRepositoryRequest>,
+    ) -> Result<Response<DeleteRepositoryResponse>, Status> {
+        unimpl()
+    }
     async fn read_commit(
         &self,
         _: Request<ReadCommitRequest>,
@@ -1584,6 +1596,12 @@ fn test_read_file_mid_stream_not_found_maps_to_object_not_found() {
                 project_id: r.project_id,
             }))
         }
+        async fn delete_repository(
+            &self,
+            _: Request<cc_common::backend::DeleteRepositoryRequest>,
+        ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+            unimpl()
+        }
         async fn read_commit(
             &self,
             _: Request<ReadCommitRequest>,
@@ -1728,6 +1746,12 @@ impl BackendService for IntegrityMockBackend {
             repo_id: r.repo_id.unwrap_or_else(|| "repo-integrity".to_string()),
             project_id: r.project_id,
         }))
+    }
+    async fn delete_repository(
+        &self,
+        _: Request<cc_common::backend::DeleteRepositoryRequest>,
+    ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+        unimpl()
     }
     async fn read_commit(
         &self,
@@ -2178,6 +2202,12 @@ fn test_file_and_symlink_rpcs_populate_canonical_path() {
         ) -> Result<Response<RegisterRepositoryResponse>, Status> {
             unimpl()
         }
+        async fn delete_repository(
+            &self,
+            _: Request<cc_common::backend::DeleteRepositoryRequest>,
+        ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+            unimpl()
+        }
         async fn read_commit(
             &self,
             _: Request<ReadCommitRequest>,
@@ -2497,6 +2527,12 @@ fn test_backend_rpcs_omit_oversized_advisory_path_hint() {
             &self,
             _: Request<RegisterRepositoryRequest>,
         ) -> Result<Response<RegisterRepositoryResponse>, Status> {
+            unimpl()
+        }
+        async fn delete_repository(
+            &self,
+            _: Request<DeleteRepositoryRequest>,
+        ) -> Result<Response<DeleteRepositoryResponse>, Status> {
             unimpl()
         }
         async fn read_commit(

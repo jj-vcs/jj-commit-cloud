@@ -1828,6 +1828,331 @@ async fn test_write_and_read_commit_external_ids_roundtrip_and_validation() {
     }
 }
 
+static DELETE_REPOSITORY_AUDIT_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn test_delete_repository_rpc_validation_precondition_and_metrics() {
+    let _audit_guard = DELETE_REPOSITORY_AUDIT_TEST_LOCK.lock().await;
+    let store = Arc::new(CompositeStore::in_memory());
+    let metrics = ServerMetrics::new();
+    let svc = CommitCloudBackendService::with_metrics(store.clone(), metrics.clone());
+
+    // Invalid repo_id and empty/invalid optional project_id return INVALID_ARGUMENT.
+    for (repo_id, project_id) in [
+        ("", None),
+        ("../bad", None),
+        ("valid-repo", Some("")),
+        ("valid-repo", Some("../bad")),
+    ] {
+        let err = svc
+            .delete_repository(Request::new(DeleteRepositoryRequest {
+                repo_id: repo_id.to_string(),
+                project_id: project_id.map(str::to_string),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    // Absent repo returns existed = false.
+    let absent = svc
+        .delete_repository(Request::new(DeleteRepositoryRequest {
+            repo_id: "missing-repo".to_string(),
+            project_id: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!absent.existed);
+
+    svc.register_repository(Request::new(RegisterRepositoryRequest {
+        project_id: "proj-del".to_string(),
+        repo_id: Some("repo-del".to_string()),
+        name: None,
+        hash_algorithm: HashAlgorithm::Sha1 as i32,
+    }))
+    .await
+    .unwrap();
+    metrics.record_workspace_upsert("repo-del", "default");
+    assert_eq!(metrics.snapshot().active_workspaces, 1);
+
+    // Mismatched project_id returns FAILED_PRECONDITION and leaves workspace gauge intact.
+    let mismatch = svc
+        .delete_repository(Request::new(DeleteRepositoryRequest {
+            repo_id: "repo-del".to_string(),
+            project_id: Some("other-proj".to_string()),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(metrics.snapshot().active_workspaces, 1);
+
+    // Matching project_id deletes repository and drops its tracked workspaces.
+    let deleted = svc
+        .delete_repository(Request::new(DeleteRepositoryRequest {
+            repo_id: "repo-del".to_string(),
+            project_id: Some("proj-del".to_string()),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(deleted.existed);
+    assert_eq!(metrics.snapshot().active_workspaces, 0);
+
+    // Idempotent second call returns existed = false.
+    let repeat = svc
+        .delete_repository(Request::new(DeleteRepositoryRequest {
+            repo_id: "repo-del".to_string(),
+            project_id: Some("proj-del".to_string()),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!repeat.existed);
+}
+
+#[tokio::test]
+async fn test_delete_repository_emits_structured_audit_log_events() {
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+
+    use tower::{Layer, Service};
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[derive(Clone, Default)]
+    struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+    struct GuardWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for GuardWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufferWriter {
+        type Writer = GuardWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            GuardWriter(Arc::clone(&self.0))
+        }
+    }
+
+    #[derive(Clone)]
+    struct DispatchLayer(tracing::Dispatch);
+
+    impl<S> Layer<S> for DispatchLayer {
+        type Service = DispatchService<S>;
+
+        fn layer(&self, inner: S) -> Self::Service {
+            DispatchService {
+                inner,
+                dispatch: self.0.clone(),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct DispatchService<S> {
+        inner: S,
+        dispatch: tracing::Dispatch,
+    }
+
+    impl<S, Req> Service<Req> for DispatchService<S>
+    where
+        S: Service<Req>,
+    {
+        type Response = S::Response;
+        type Error = S::Error;
+        type Future = tracing::instrument::WithDispatch<S::Future>;
+
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, req: Req) -> Self::Future {
+            self.inner.call(req).with_subscriber(self.dispatch.clone())
+        }
+    }
+
+    let _audit_guard = DELETE_REPOSITORY_AUDIT_TEST_LOCK.lock().await;
+
+    let captured = BufferWriter::default();
+    let subscriber = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_target(true)
+                .with_writer(captured.clone()),
+        )
+        .with(tracing_subscriber::EnvFilter::new("audit=info"));
+
+    // Keep a second live `Dispatch` so `tracing-core` disables its `has_just_one` fast path
+    // (`Rebuilder::JustOne`); otherwise a concurrent test thread without a subscriber can
+    // initialize a static callsite against `NoSubscriber` and cache `Interest::never()`.
+    let _multi_dispatch_guard =
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let dispatch = tracing::Dispatch::new(subscriber);
+
+    let svc = make_service();
+    svc.register_repository(Request::new(RegisterRepositoryRequest {
+        project_id: "proj-audit".to_string(),
+        repo_id: Some("repo-audit".to_string()),
+        name: None,
+        hash_algorithm: HashAlgorithm::Sha1 as i32,
+    }))
+    .await
+    .unwrap();
+
+    // Direct in-process calls (no TCP transport) record `remote_addr=unknown`.
+    async {
+        let err = svc
+            .delete_repository(Request::new(DeleteRepositoryRequest {
+                repo_id: "repo-audit".to_string(),
+                project_id: Some("wrong-proj".to_string()),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        let deleted = svc
+            .delete_repository(Request::new(DeleteRepositoryRequest {
+                repo_id: "repo-audit".to_string(),
+                project_id: Some("proj-audit".to_string()),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(deleted.existed);
+
+        let absent = svc
+            .delete_repository(Request::new(DeleteRepositoryRequest {
+                repo_id: "repo-audit".to_string(),
+                project_id: Some("proj-audit".to_string()),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!absent.existed);
+    }
+    .with_subscriber(dispatch.clone())
+    .await;
+
+    // Over TCP gRPC, `request.remote_addr()` populates the real peer socket address.
+    svc.register_repository(Request::new(RegisterRepositoryRequest {
+        project_id: "proj-tcp".to_string(),
+        repo_id: Some("repo-tcp".to_string()),
+        name: None,
+        hash_algorithm: HashAlgorithm::Sha1 as i32,
+    }))
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let server_svc = svc.clone();
+    let server_dispatch = dispatch.clone();
+    let server_handle = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .layer(DispatchLayer(server_dispatch))
+            .add_service(
+                cc_common::backend::backend_service_server::BackendServiceServer::new(server_svc),
+            )
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = cc_common::backend::backend_service_client::BackendServiceClient::new(channel);
+    let tcp_err = client
+        .delete_repository(Request::new(DeleteRepositoryRequest {
+            repo_id: "repo-tcp".to_string(),
+            project_id: Some("wrong-tcp-proj".to_string()),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(tcp_err.code(), tonic::Code::FailedPrecondition);
+    let tcp_deleted = client
+        .delete_repository(Request::new(DeleteRepositoryRequest {
+            repo_id: "repo-tcp".to_string(),
+            project_id: Some("proj-tcp".to_string()),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(tcp_deleted.existed);
+    server_handle.abort();
+
+    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = logs.lines().collect();
+    assert_eq!(lines.len(), 5, "expected 5 audit log lines, got:\n{logs}");
+
+    assert!(
+        lines[0].contains("WARN")
+            && lines[0].contains("audit:")
+            && lines[0].contains("event=\"delete_repository_rejected\"")
+            && lines[0].contains("repo_id=repo-audit")
+            && lines[0].contains("project_id=Some(\"wrong-proj\")")
+            && lines[0].contains("remote_addr=unknown")
+            && lines[0].contains("code=FailedPrecondition"),
+        "unexpected rejected audit line: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("WARN")
+            && lines[1].contains("audit:")
+            && lines[1].contains("event=\"delete_repository\"")
+            && lines[1].contains("repo_id=repo-audit")
+            && lines[1].contains("project_id=Some(\"proj-audit\")")
+            && lines[1].contains("remote_addr=unknown")
+            && lines[1].contains("existed=true")
+            && lines[1].contains("Repository deleted"),
+        "unexpected delete audit line: {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains("WARN")
+            && lines[2].contains("audit:")
+            && lines[2].contains("event=\"delete_repository\"")
+            && lines[2].contains("repo_id=repo-audit")
+            && lines[2].contains("remote_addr=unknown")
+            && lines[2].contains("existed=false"),
+        "unexpected idempotent delete audit line: {}",
+        lines[2]
+    );
+    assert!(
+        lines[3].contains("WARN")
+            && lines[3].contains("audit:")
+            && lines[3].contains("event=\"delete_repository_rejected\"")
+            && lines[3].contains("repo_id=repo-tcp")
+            && lines[3].contains("remote_addr=127.0.0.1:")
+            && lines[3].contains("code=FailedPrecondition"),
+        "unexpected TCP rejected audit line: {}",
+        lines[3]
+    );
+    assert!(
+        lines[4].contains("WARN")
+            && lines[4].contains("audit:")
+            && lines[4].contains("event=\"delete_repository\"")
+            && lines[4].contains("repo_id=repo-tcp")
+            && lines[4].contains("project_id=Some(\"proj-tcp\")")
+            && lines[4].contains("remote_addr=127.0.0.1:")
+            && lines[4].contains("existed=true"),
+        "unexpected TCP delete audit line: {}",
+        lines[4]
+    );
+}
+
 #[tokio::test]
 async fn test_optional_path_validation_across_file_symlink_and_tree_rpcs() {
     let svc = make_service();
@@ -2771,4 +3096,110 @@ async fn test_write_file_stream_aligns_size_limit_with_blob_store_capacity() {
     assert_eq!(from_file_calls.load(Ordering::SeqCst), 1);
 
     capped_server.abort();
+}
+
+#[tokio::test]
+async fn test_resolve_change_prefix_verifies_and_evicts_stale_project_cache() {
+    use crate::store::{
+        CompositeStoreConfig, MemoryBlobStore, MemoryMetadataStore, MetadataStore as _,
+    };
+
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            registered_projects_cache_capacity: 16,
+            ..Default::default()
+        },
+    ));
+    let svc = CommitCloudBackendService::new(store.clone());
+
+    // Register repo in proj-a and warm repo_projects cache.
+    store
+        .register_repo_in_project("rcp-repo", Some("proj-a"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .resolve_repo_project("rcp-repo", "warm")
+            .await
+            .unwrap(),
+        "proj-a"
+    );
+
+    // Out-of-band delete + rebind to proj-b, then write a commit in proj-b.
+    meta.delete_repository("rcp-repo", Some("proj-a"))
+        .await
+        .unwrap();
+    meta.register_repo_in_project("rcp-repo", "proj-b", None)
+        .await
+        .unwrap();
+
+    let commit_id = svc
+        .write_commit(Request::new(WriteCommitRequest {
+            project_id: "proj-b".to_string(),
+            commit: Some(base_commit()),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .commit_id;
+
+    // ResolveChangePrefix with visible_head_ids + repo_id sees stale cached proj-a != proj-b,
+    // verifies live metadata, evicts stale proj-a, and succeeds against proj-b.
+    let resp = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "proj-b".to_string(),
+            prefix: "4242".to_string(),
+            repo_id: Some("rcp-repo".to_string()),
+            visible_head_ids: vec![commit_id.clone()],
+            max_results: 10,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.commit_ids, vec![commit_id.clone()]);
+    assert_eq!(
+        store
+            .resolve_repo_project("rcp-repo", "after rebind resolve")
+            .await
+            .unwrap(),
+        "proj-b"
+    );
+
+    // Genuine project mismatch still returns FAILED_PRECONDITION.
+    let mismatch_err = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "proj-a".to_string(),
+            prefix: "4242".to_string(),
+            repo_id: Some("rcp-repo".to_string()),
+            visible_head_ids: vec![commit_id.clone()],
+            max_results: 10,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch_err.code(), tonic::Code::FailedPrecondition);
+
+    // Out-of-band delete returns NOT_FOUND and evicts the stale cached proj-b binding.
+    meta.delete_repository("rcp-repo", Some("proj-b"))
+        .await
+        .unwrap();
+    let not_found_err = svc
+        .resolve_change_prefix(Request::new(ResolveChangePrefixRequest {
+            project_id: "proj-a".to_string(),
+            prefix: "4242".to_string(),
+            repo_id: Some("rcp-repo".to_string()),
+            visible_head_ids: vec![commit_id],
+            max_results: 10,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(not_found_err.code(), tonic::Code::NotFound);
+    assert!(matches!(
+        store
+            .resolve_repo_project("rcp-repo", "after delete resolve")
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
 }

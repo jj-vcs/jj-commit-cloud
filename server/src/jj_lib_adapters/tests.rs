@@ -541,6 +541,15 @@ impl MetadataStore for FaultyCommitMeta {
             .register_repo_in_project(repo_id, project_id, name)
             .await
     }
+    async fn delete_repository(
+        &self,
+        repo_id: &str,
+        expected_project_id: Option<&str>,
+    ) -> crate::store::StoreResult<bool> {
+        self.inner
+            .delete_repository(repo_id, expected_project_id)
+            .await
+    }
     async fn get_commit(
         &self,
         project_id: &str,
@@ -722,6 +731,24 @@ impl MetadataStore for FaultyCommitMeta {
     ) -> crate::store::StoreResult<()> {
         self.inner.put_operation(repo_id, op_id, op).await
     }
+    async fn put_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        op_id: &[u8],
+        op: &ProtoOperation,
+        require_dependencies_exist: bool,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_operation_for_project(
+                repo_id,
+                expected_project_id,
+                op_id,
+                op,
+                require_dependencies_exist,
+            )
+            .await
+    }
     async fn resolve_operation_id_prefix(
         &self,
         repo_id: &str,
@@ -747,6 +774,17 @@ impl MetadataStore for FaultyCommitMeta {
     ) -> crate::store::StoreResult<()> {
         self.inner.put_view(repo_id, view_id, view).await
     }
+    async fn put_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &ProtoView,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_view_for_project(repo_id, expected_project_id, view_id, view)
+            .await
+    }
     async fn get_op_heads(
         &self,
         repo_id: &str,
@@ -761,6 +799,24 @@ impl MetadataStore for FaultyCommitMeta {
     ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
         self.inner.update_op_heads(repo_id, old_ids, new_id).await
     }
+    async fn update_op_heads_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        old_head_ids: &[Vec<u8>],
+        new_head_id: &[u8],
+        require_op_exists: bool,
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .update_op_heads_for_project(
+                repo_id,
+                expected_project_id,
+                old_head_ids,
+                new_head_id,
+                require_op_exists,
+            )
+            .await
+    }
     async fn publish_operation_atomic(
         &self,
         repo_id: &str,
@@ -774,6 +830,31 @@ impl MetadataStore for FaultyCommitMeta {
             .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
             .await
     }
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &ProtoView,
+        op_id: &[u8],
+        op: &ProtoOperation,
+        old_op_head_ids: &[Vec<u8>],
+        require_dependencies_exist: bool,
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .publish_operation_for_project(
+                repo_id,
+                expected_project_id,
+                view_id,
+                view,
+                op_id,
+                op,
+                old_op_head_ids,
+                require_dependencies_exist,
+            )
+            .await
+    }
     async fn compare_and_swap_op_heads(
         &self,
         repo_id: &str,
@@ -782,6 +863,24 @@ impl MetadataStore for FaultyCommitMeta {
     ) -> crate::store::StoreResult<()> {
         self.inner
             .compare_and_swap_op_heads(repo_id, expected_old_ids, new_id)
+            .await
+    }
+    async fn update_op_heads_cas_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        expected_exact_heads: &[Vec<u8>],
+        new_head_id: &[u8],
+        require_op_exists: bool,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .update_op_heads_cas_for_project(
+                repo_id,
+                expected_project_id,
+                expected_exact_heads,
+                new_head_id,
+                require_op_exists,
+            )
             .await
     }
     async fn get_workspace(
@@ -798,6 +897,22 @@ impl MetadataStore for FaultyCommitMeta {
     ) -> crate::store::StoreResult<()> {
         self.inner
             .put_workspace_cas(workspace, expected_operation_id)
+            .await
+    }
+    async fn put_workspace_cas_for_project(
+        &self,
+        expected_project_id: &str,
+        workspace: &cc_common::workspace::WorkspaceState,
+        expected_operation_id: Option<&[u8]>,
+        require_operation_exists: bool,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_workspace_cas_for_project(
+                expected_project_id,
+                workspace,
+                expected_operation_id,
+                require_operation_exists,
+            )
             .await
     }
     async fn list_workspaces(
@@ -971,7 +1086,6 @@ async fn test_server_backend_symlink_nul_rejection() {
         other => panic!("expected BackendError::Other(Corruption), got {other:?}"),
     }
 }
-
 #[tokio::test]
 async fn test_server_index_is_ancestor_heads_and_common_ancestors_walk_budgets() {
     let meta = Arc::new(MemoryMetadataStore::new());
@@ -1154,4 +1268,215 @@ async fn test_server_backend_with_project_uses_pinned_project_directly() {
         .await
         .unwrap();
     assert_eq!(read_back, b"pinned project blob");
+}
+
+#[tokio::test]
+async fn test_server_op_store_per_request_cache_isolated_across_delete_and_project_rebind() {
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let store = Arc::new(CompositeStore::with_config(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            registered_projects_cache_capacity: 16,
+            ..Default::default()
+        },
+    ));
+    store.register_project("proj-a", None).await.unwrap();
+    store.register_project("proj-b", None).await.unwrap();
+    store
+        .register_repo_in_project("cache-del-repo", Some("proj-a"), None)
+        .await
+        .unwrap();
+
+    let op_proto = ProtoOperation {
+        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        metadata: None,
+        commit_predecessors: Vec::new(),
+        commit_predecessors_set: true,
+    };
+    let op_id_bytes = hash_operation(&op_proto).unwrap();
+    let jj_op_id = OperationId::from_bytes(&op_id_bytes);
+    let root_op_id = OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
+    store
+        .put_operation("cache-del-repo", &op_id_bytes, &op_proto)
+        .await
+        .unwrap();
+
+    // Pre-delete request populates its own per-request operation cache.
+    let pre_unpinned = ServerOpStore::new(store.clone(), "cache-del-repo".to_string());
+    let pre_pinned_a = ServerOpStore::with_project_id(
+        store.clone(),
+        "cache-del-repo".to_string(),
+        "proj-a".to_string(),
+    );
+    pre_unpinned.read_operation(&jj_op_id).await.unwrap();
+    pre_unpinned.read_operation(&root_op_id).await.unwrap();
+    pre_pinned_a.read_operation(&jj_op_id).await.unwrap();
+
+    // A rejected DeleteRepository (mismatched project_id -> FailedPrecondition) must leave
+    // the repository intact and readable by subsequent requests.
+    assert!(matches!(
+        store
+            .delete_repository("cache-del-repo", Some("proj-b"))
+            .await,
+        Err(StoreError::FailedPrecondition(_))
+    ));
+    assert_eq!(
+        store
+            .resolve_repo_project("cache-del-repo", "check")
+            .await
+            .unwrap(),
+        "proj-a"
+    );
+    ServerOpStore::new(store.clone(), "cache-del-repo".to_string())
+        .read_operation(&jj_op_id)
+        .await
+        .unwrap();
+
+    // After DeleteRepository, fresh per-request ServerOpStore instances (both unpinned and
+    // pinned) never serve deleted operations or synthesized root ops, and the opt-in
+    // `repo_projects` cache is invalidated.
+    assert!(
+        store
+            .delete_repository("cache-del-repo", Some("proj-a"))
+            .await
+            .unwrap()
+    );
+    let post_unpinned = ServerOpStore::new(store.clone(), "cache-del-repo".to_string());
+    let post_pinned_a = ServerOpStore::with_project_id(
+        store.clone(),
+        "cache-del-repo".to_string(),
+        "proj-a".to_string(),
+    );
+    for (label, res) in [
+        ("unpinned op", post_unpinned.read_operation(&jj_op_id).await),
+        (
+            "unpinned root",
+            post_unpinned.read_operation(&root_op_id).await,
+        ),
+        ("pinned op", post_pinned_a.read_operation(&jj_op_id).await),
+        (
+            "pinned root",
+            post_pinned_a.read_operation(&root_op_id).await,
+        ),
+    ] {
+        let err = res.expect_err(&format!("{label} must fail after DeleteRepository"));
+        match err {
+            OpStoreError::Other(source) => {
+                assert!(
+                    matches!(
+                        source.downcast_ref::<StoreError>(),
+                        Some(StoreError::RepoNotFound { .. })
+                    ),
+                    "{label}: expected RepoNotFound, got {source:?}"
+                );
+            }
+            other => {
+                panic!("{label}: expected OpStoreError::Other(RepoNotFound), got {other:?}")
+            }
+        }
+    }
+
+    // Re-registering under the same project must NOT serve any deleted operation.
+    store
+        .register_repo_in_project("cache-del-repo", Some("proj-a"), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        ServerOpStore::new(store.clone(), "cache-del-repo".to_string())
+            .read_operation(&jj_op_id)
+            .await,
+        Err(OpStoreError::ObjectNotFound { .. })
+    ));
+    assert!(matches!(
+        ServerOpStore::with_project_id(
+            store.clone(),
+            "cache-del-repo".to_string(),
+            "proj-a".to_string(),
+        )
+        .read_operation(&jj_op_id)
+        .await,
+        Err(OpStoreError::ObjectNotFound { .. })
+    ));
+
+    // Even if another replica deletes directly in MetadataStore and re-registers under proj-b,
+    // fresh per-request adapters never leak proj-a's operations into proj-b, and a proj-a
+    // pinned adapter fails closed with FailedPrecondition.
+    store
+        .put_operation("cache-del-repo", &op_id_bytes, &op_proto)
+        .await
+        .unwrap();
+    ServerOpStore::new(store.clone(), "cache-del-repo".to_string())
+        .read_operation(&jj_op_id)
+        .await
+        .unwrap();
+
+    assert!(
+        meta.delete_repository("cache-del-repo", Some("proj-a"))
+            .await
+            .unwrap()
+    );
+    meta.register_repo_in_project("cache-del-repo", "proj-b", None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        ServerOpStore::new(store.clone(), "cache-del-repo".to_string())
+            .read_operation(&jj_op_id)
+            .await,
+        Err(OpStoreError::ObjectNotFound { .. })
+    ));
+    let pinned_b = ServerOpStore::with_project_id(
+        store.clone(),
+        "cache-del-repo".to_string(),
+        "proj-b".to_string(),
+    );
+    assert!(matches!(
+        pinned_b.read_operation(&jj_op_id).await,
+        Err(OpStoreError::ObjectNotFound { .. })
+    ));
+    let stale_pinned_a = ServerOpStore::with_project_id(
+        store.clone(),
+        "cache-del-repo".to_string(),
+        "proj-a".to_string(),
+    );
+    match stale_pinned_a.read_operation(&jj_op_id).await.unwrap_err() {
+        OpStoreError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::FailedPrecondition(_))
+                ),
+                "expected FailedPrecondition for stale pinned project, got {source:?}"
+            );
+        }
+        other => panic!("expected OpStoreError::Other(FailedPrecondition), got {other:?}"),
+    }
+
+    // ServerBackend::with_project stays strictly pinned to proj-a even after
+    // cache-del-repo is re-bound to proj-b, never writing proj-a's objects into proj-b.
+    let pinned_backend = ServerBackend::with_project(
+        store.clone(),
+        "cache-del-repo".to_string(),
+        "proj-a".to_string(),
+    );
+    let mut content = futures::io::Cursor::new(b"pinned proj-a payload".to_vec());
+    let file_id = pinned_backend
+        .write_file(RepoPath::root(), &mut content)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_file_range("proj-a", file_id.as_bytes(), 0, None)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"pinned proj-a payload"
+    );
+    assert!(matches!(
+        store
+            .get_file_range("proj-b", file_id.as_bytes(), 0, None)
+            .await,
+        Err(StoreError::ObjectNotFound { .. })
+    ));
 }

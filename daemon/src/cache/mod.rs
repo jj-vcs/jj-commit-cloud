@@ -16,21 +16,21 @@
 //! with `(upstream_url, namespace_id, caller_auth_fingerprint)` scoping and singleflight.
 //!
 //! # Authority and Crash-Safety Ordering
-//! When L2 disk CAS is enabled, shared `Tree`, `Symlink`, and `File` payloads
-//! (`objects/<upstream_hex>/...`) and scoped `Commit`, `View`, and `Operation` files
-//! (`scopes/<scope_hex>/...`) validate before caching, skip redundant rewrites only for
-//! `<= MAX_L1_OBJECT_BYTES` entries with matching bytes, write to a temp file (`fchmod(0600)`),
-//! and rename into place (calling `sync_all` on `> MAX_L1_OBJECT_BYTES` / staged blobs not
-//! re-hashed on read). Disk auth markers (`0600` under `0700` dirs) write only when L2 holds an
-//! entry; [`TwoTierCache::new_ram_only`] performs zero filesystem I/O. Reads discard invalid L2
-//! entries.
+//! When L2 is enabled, shared `Tree`/`Symlink`/`File` (`objects/<upstream_hex>/...`) and scoped
+//! `Commit`/`View`/`Operation` (`scopes/<namespace_hex>/<scope_hex>/...`) validate before
+//! caching, skip rewrites only for `<= MAX_L1_OBJECT_BYTES` entries with matching bytes, write
+//! to a unique temp file (`fchmod(0600)`), and rename (`sync_all` on `> MAX_L1_OBJECT_BYTES` /
+//! staged blobs not re-hashed on read). Auth markers (`0600` under `0700` dirs) write only when
+//! L2 holds an entry; [`TwoTierCache::new_ram_only`] does zero disk I/O. Reads discard invalid
+//! or empty L2 entries.
 //!
 //! # Concurrency and Merge Invariants
-//! `Commit`, `View`, and `Operation` objects are scope-partitioned (`WriteCommit` skips
-//! write-through so `ReadCommit` caches the authoritative server commit). Concurrent misses
-//! coalesce via [`SingleflightGuard`]. Locks follow `scope_io_lock -> l1 -> authorized`.
-//! Background L2 LRU eviction never holds L1 or `authorized` mutexes across filesystem I/O
-//! and is a no-op in RAM-only mode. Async helpers offload blocking disk I/O.
+//! `Commit`/`View`/`Operation` are scope-partitioned (`WriteCommit` skips write-through so
+//! `ReadCommit` caches authoritative commits). Misses coalesce via [`SingleflightGuard`]. Locks
+//! follow `scope_io_lock -> l1 -> authorized -> pending_purges` (`scope_io_lock` is
+//! non-re-entrant); `purge_namespace` bumps `purge_epoch` under `scope_io_lock.write()`. L2 LRU
+//! eviction never holds L1/`authorized` across disk I/O (no-op in RAM-only mode); async helpers
+//! offload blocking disk I/O.
 //!
 //! # Cross-Process and RPC Boundaries
 //! File blobs up to [`MAX_L1_OBJECT_BYTES`] (`4 MiB`) stay in L1 RAM as zero-copy [`Bytes`]
@@ -38,13 +38,14 @@
 //! up to `max_l2_object_bytes` (or stream pass-through in RAM-only mode) and serve in 64 KiB
 //! chunks via `read_cached_file_range`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -60,11 +61,11 @@ mod spool;
 #[cfg(test)]
 mod tests;
 
-pub use eviction::EvictionStats;
+pub use eviction::{EvictionStats, PendingPurgeGuard};
 pub(crate) use l1::clone_status;
 pub use spool::BlobSpooler;
 
-use eviction::cleanup_stale_staging_files;
+use eviction::{cleanup_stale_staging_files, prune_legacy_flat_scope_dirs};
 use l1::{
     AuthKey, ByteBoundedLru, Flight, FlightOutcome, InflightKey, InflightMap,
     MAX_AUTHORIZED_CACHE_ENTRIES, SingleflightGuard,
@@ -138,8 +139,8 @@ impl ObjectKind {
         }
     }
 
-    /// Returns `true` for kinds stored under `scopes/<scope_hex>/...` and keyed by `scope_hex`
-    /// in L1 rather than shared across scopes under `objects/<upstream_hex>/...`.
+    /// Returns `true` for kinds stored under `scopes/<namespace_hex>/<scope_hex>/...` and keyed
+    /// by scope in L1 rather than shared across scopes under `objects/<upstream_hex>/...`.
     ///
     /// `Commit` payloads include unhashed per-project metadata (`predecessors` and
     /// `external_ids`), while `View` and `Operation` are repository-scoped.
@@ -181,12 +182,33 @@ impl From<std::io::Error> for CacheRangeError {
     }
 }
 
+fn normalize_cache_upstream_url(upstream_url: &str) -> String {
+    crate::upstream::normalize_origin(upstream_url).unwrap_or_else(|_| {
+        upstream_url
+            .trim()
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    })
+}
+
+fn namespace_scope_hex(normalized_url: &str, namespace_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((normalized_url.len() as u64).to_be_bytes());
+    hasher.update(normalized_url.as_bytes());
+    hasher.update((namespace_id.len() as u64).to_be_bytes());
+    hasher.update(namespace_id.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 /// Logical `(upstream_url, namespace_id, caller_auth_fingerprint)` isolation boundary
 /// for cached lookups.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheScope {
     upstream_url: String,
     namespace_id: String,
+    /// Partition for `(upstream_url, namespace_id)` independent of caller credentials, so
+    /// purging a deleted repository clears all credential variants on disk and in memory.
+    namespace_hex: String,
     scope_hex: String,
     /// Partition of the shared CAS for `upstream_url`, so bytes cached for one server are
     /// never served to scopes of another server.
@@ -203,16 +225,10 @@ impl CacheScope {
         namespace_id: impl AsRef<str>,
         auth_header: Option<&str>,
     ) -> Self {
-        let normalized_url = crate::upstream::normalize_origin(upstream_url.as_ref())
-            .unwrap_or_else(|_| {
-                upstream_url
-                    .as_ref()
-                    .trim()
-                    .trim_end_matches('/')
-                    .to_ascii_lowercase()
-            });
+        let normalized_url = normalize_cache_upstream_url(upstream_url.as_ref());
         let namespace = namespace_id.as_ref().to_string();
         let auth_fingerprint = fingerprint_auth_header(auth_header);
+        let namespace_hex = namespace_scope_hex(&normalized_url, &namespace);
 
         let mut scope_hasher = Sha256::new();
         scope_hasher.update((normalized_url.len() as u64).to_be_bytes());
@@ -225,6 +241,7 @@ impl CacheScope {
         Self {
             upstream_url: normalized_url,
             namespace_id: namespace,
+            namespace_hex,
             scope_hex,
             upstream_hex,
         }
@@ -236,6 +253,15 @@ impl CacheScope {
 
     pub fn namespace_id(&self) -> &str {
         &self.namespace_id
+    }
+
+    pub fn namespace_hex(&self) -> &str {
+        &self.namespace_hex
+    }
+
+    pub fn namespace_hex_for(upstream_url: &str, namespace_id: &str) -> String {
+        let normalized_url = normalize_cache_upstream_url(upstream_url);
+        namespace_scope_hex(&normalized_url, namespace_id)
     }
 
     pub fn scope_hex(&self) -> &str {
@@ -277,13 +303,26 @@ struct CacheInner {
     /// creation, zero L2/staging/scope-marker file I/O, and no background L2 eviction).
     l2_dir: Option<PathBuf>,
     max_l2_object_bytes: u64,
-    /// Coordinates L2/L1 writes, promotions, and auth-marker checks (`read`) against background
-    /// orphan auth-marker and empty-directory pruning (`write`). Lock order: `scope_io_lock -> l1 -> authorized`.
-    scope_io_lock: RwLock<()>,
+    // Coordinates L2/L1 writes, promotions, and auth-marker checks (`read`) against background
+    // orphan auth-marker pruning, empty-directory pruning, and `purge_namespace` (`write`).
+    // Lock order: `scope_io_lock` -> `l1` -> `authorized` -> `pending_purges` (`inflight` is
+    // never nested with these, `l1`/`authorized`/`pending_purges` are never nested with each
+    // other, and `scope_io_lock` is non-re-entrant: `*_locked` helpers rely on the caller's guard).
+    // `purge_namespace` acquires `scope_io_lock.write()` and bumps `purge_epoch` so L2 promotions,
+    // disk writes, and in-flight RPC write-backs cannot resurrect purged namespace state or race
+    // with `remove_dir_all`.
+    scope_io_lock: std::sync::RwLock<()>,
+    purge_epoch: AtomicU64,
+    pending_purges: Mutex<HashMap<String, usize>>,
+    /// Names of `<cache_dir>/staging/.trash.<pid>.<seq>` directories currently being staged or
+    /// unlinked by same-process `purge_namespace_blocking` calls so concurrent
+    /// `sweep_and_measure_staging_dir` sweeps never race with them. Leaf mutex (never nested with
+    /// `l1`/`authorized`/`pending_purges`).
+    pub(super) active_trash_dirs: Mutex<HashSet<OsString>>,
     l1: Mutex<ByteBoundedLru>,
-    /// Tracks scopes authorized for shared CAS entries. The boolean value records whether a
-    /// corresponding on-disk scope marker has been persisted in L2 (`false` in RAM-only mode or
-    /// when L2 did not persist the object).
+    /// Tracks scopes authorized for shared CAS entries in disk-backed mode (`uses_l1_coupled_auth`
+    /// false; unused in RAM-only / L2-disabled mode, where authorizations live on L1 entries). The
+    /// boolean value records whether an on-disk scope marker has been persisted in L2.
     authorized: Mutex<LruCache<AuthKey, bool>>,
     inflight: InflightMap,
     l1_hits: AtomicU64,
@@ -360,6 +399,7 @@ impl TwoTierCache {
         let staging_dir = cache_dir.join("staging");
         ensure_private_dir_within(&cache_dir, &objects_dir)?;
         ensure_private_dir_within(&cache_dir, &scopes_dir)?;
+        prune_legacy_flat_scope_dirs(&scopes_dir);
         ensure_private_dir_within(&cache_dir, &staging_dir)?;
         cleanup_stale_staging_files(&staging_dir);
         Ok(Self {
@@ -374,6 +414,14 @@ impl TwoTierCache {
     /// Returns `true` when this cache runs in true RAM-only mode with L2 disk CAS disabled.
     pub fn is_ram_only(&self) -> bool {
         self.inner.l2_dir.is_none()
+    }
+
+    pub fn purge_epoch(&self) -> u64 {
+        self.inner.purge_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn is_pending_purge_hex(&self, namespace_hex: &str) -> bool {
+        self.inner.is_pending_purge(namespace_hex)
     }
 
     pub fn cache_dir(&self) -> Option<&Path> {
@@ -456,11 +504,6 @@ impl TwoTierCache {
     /// persisting a lightweight marker on disk when L2 disk caching is enabled so warm L2 hits
     /// survive daemon restarts.
     pub fn authorize_scope(&self, scope: &CacheScope, kind: ObjectKind, id_bytes: &[u8]) {
-        let _scope_guard = self
-            .inner
-            .scope_io_lock
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
         self.inner.authorize_scope(scope, kind, id_bytes);
     }
 
@@ -521,7 +564,7 @@ impl TwoTierCache {
         payload: Bytes,
     ) {
         self.inner
-            .put_write_through_inner(scope, kind, id_bytes, &payload);
+            .put_write_through_inner(scope, kind, id_bytes, &payload, None);
     }
 
     /// Async wrapper around [`Self::put_write_through`] that runs blocking disk I/O inside a
@@ -533,13 +576,27 @@ impl TwoTierCache {
         id_bytes: Vec<u8>,
         payload: Bytes,
     ) -> bool {
+        self.put_write_through_if_epoch_async(scope, kind, id_bytes, payload, None)
+            .await
+    }
+
+    /// Like [`Self::put_write_through_async`], skipping all cache writes if `purge_epoch`
+    /// advanced since `expected_epoch`.
+    pub async fn put_write_through_if_epoch_async(
+        &self,
+        scope: CacheScope,
+        kind: ObjectKind,
+        id_bytes: Vec<u8>,
+        payload: Bytes,
+        expected_epoch: Option<u64>,
+    ) -> bool {
         self.touch_activity();
         if !is_valid_object_id(&id_bytes) {
             return false;
         }
         let inner = Arc::clone(&self.inner);
         match tokio::task::spawn_blocking(move || {
-            inner.put_write_through_inner(&scope, kind, &id_bytes, &payload)
+            inner.put_write_through_inner(&scope, kind, &id_bytes, &payload, expected_epoch)
         })
         .await
         {
@@ -628,10 +685,11 @@ impl TwoTierCache {
             return Ok(hit);
         }
 
-        let inflight_key = (scope.scope_hex.clone(), kind, id_bytes.to_vec());
-        let guard = loop {
+        let (guard, epoch) = loop {
+            let epoch = self.purge_epoch();
+            let inflight_key = (epoch, scope.scope_hex.clone(), kind, id_bytes.to_vec());
             let mut waiter = match self.join_flight(&inflight_key) {
-                Flight::Leader(guard) => break guard,
+                Flight::Leader(guard) => break (guard, epoch),
                 Flight::Waiter(receiver) => receiver,
             };
             self.inner
@@ -673,7 +731,13 @@ impl TwoTierCache {
         let id_vec = id_bytes.to_vec();
         let payload_cloned = fetched.clone();
         if let Err(err) = tokio::task::spawn_blocking(move || {
-            inner.insert_verified(&scope_cloned, kind, &id_vec, &payload_cloned);
+            inner.insert_verified_with_epoch(
+                &scope_cloned,
+                kind,
+                &id_vec,
+                &payload_cloned,
+                Some(epoch),
+            );
         })
         .await
         {
@@ -699,7 +763,10 @@ impl CacheInner {
         Self {
             l2_dir,
             max_l2_object_bytes: effective_cap,
-            scope_io_lock: RwLock::new(()),
+            scope_io_lock: std::sync::RwLock::new(()),
+            purge_epoch: AtomicU64::new(0),
+            pending_purges: Mutex::new(HashMap::new()),
+            active_trash_dirs: Mutex::new(HashSet::new()),
             l1: Mutex::new(ByteBoundedLru::new(memory_cache_bytes)),
             authorized: Mutex::new(authorized),
             inflight: Mutex::new(HashMap::new()),
@@ -743,6 +810,12 @@ impl CacheInner {
         self.effective_l2_object_cap() == 0
     }
 
+    pub(super) fn is_pending_purge(&self, namespace_hex: &str) -> bool {
+        self.pending_purges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(namespace_hex)
+    }
     fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }

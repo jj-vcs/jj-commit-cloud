@@ -284,7 +284,7 @@ impl ServerIndex {
         }
     }
 
-    pub(crate) fn with_budget_and_project(
+    pub fn with_budget_and_project(
         store: Arc<CompositeStore>,
         repo_id: String,
         project_id: String,
@@ -303,6 +303,14 @@ impl ServerIndex {
         }
     }
 
+    pub fn with_project_id(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
+    ) -> Self {
+        Self::with_budget_and_project(store, repo_id, project_id, IndexWalkBudget::default())
+    }
+
     pub fn walk_budget(&self) -> &IndexWalkBudget {
         &self.budget
     }
@@ -312,7 +320,6 @@ impl ServerIndex {
             .record_walk_visit(walk_visits)
             .map_err(|e| IndexError::Other(Box::new(e)))
     }
-
     async fn resolve_project_id(&self) -> IndexResult<&str> {
         if let Some(pid) = self.project_id.get() {
             return Ok(pid.as_str());
@@ -743,6 +750,7 @@ impl Debug for ServerIndexStore {
         f.debug_struct("ServerIndexStore")
             .field("repo_id", &self.index.repo_id)
             .field("limits", &self.index.budget.limits())
+            .field("pinned_project_id", &self.index.project_id.get())
             .finish()
     }
 }
@@ -759,6 +767,25 @@ impl ServerIndexStore {
     ) -> Self {
         Self {
             index: ServerIndex::with_budget(store, repo_id, budget),
+        }
+    }
+
+    pub fn with_project_id(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
+    ) -> Self {
+        Self::with_project_id_and_budget(store, repo_id, project_id, IndexWalkBudget::default())
+    }
+
+    pub fn with_project_id_and_budget(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
+        budget: IndexWalkBudget,
+    ) -> Self {
+        Self {
+            index: ServerIndex::with_budget_and_project(store, repo_id, project_id, budget),
         }
     }
 

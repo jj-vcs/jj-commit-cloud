@@ -39,8 +39,12 @@ package commit_cloud.backend;
 // - `NOT_FOUND`: `project_id` is unregistered, or the requested object digest
 //   does not exist.
 // - `FAILED_PRECONDITION`: A `WriteTree` or `WriteCommit` references missing
-//   dependencies, or `ResolveChangePrefix` specifies a `repo_id` bound to a
-//   different `project_id`.
+//   dependencies, `RegisterRepository` targets a `repo_id` whose multi-batch
+//   `DeleteRepository` is still draining (retry `DeleteRepository` to finish
+//   draining before re-registering), `ResolveChangePrefix` specifies a
+//   `repo_id` bound to a different `project_id`, or `DeleteRepository`
+//   supplies a `project_id` that does not match the repository's registered
+//   `project_id`.
 // - `INVALID_ARGUMENT`: Malformed identifier, canonical repository `path`, or
 //   digest length, hash mismatch, duplicate or invalid tree entry name,
 //   unsupported `File.copy_id`, invalid symlink target, missing payload,
@@ -52,6 +56,9 @@ package commit_cloud.backend;
 // - `RESOURCE_EXHAUSTED`: `WriteFileStream` upload exceeds the server's maximum
 //   blob size (512 MiB).
 // - `DATA_LOSS`: Stored symlink bytes are not valid UTF-8 or contain NUL bytes.
+// - `UNAVAILABLE`: Transient storage or backend unavailability (including
+//   `DeleteRepository` exceeding its per-call batch cap under sustained
+//   concurrent writes); callers may safely retry idempotent RPCs.
 // - `UNIMPLEMENTED`: Requested option or repository `HashAlgorithm` is not yet
 //   enabled on this server.
 service BackendService {
@@ -62,8 +69,45 @@ service BackendService {
 
   // Allocates or registers a `repo_id` (isolated operation log and view state)
   // bound to `project_id` (defaults to `repo_id` when `project_id` is empty).
+  // Fails with `FAILED_PRECONDITION` if a previous multi-batch
+  // `DeleteRepository` on `repo_id` is still draining; retry `DeleteRepository`
+  // to finish draining before re-registering.
   rpc RegisterRepository(RegisterRepositoryRequest)
       returns (RegisterRepositoryResponse);
+
+  // Deletes a registered `repo_id` and all repository-scoped state (`Views`,
+  // `Operations`, `OpHeads`, and `Workspaces`) while preserving shared project
+  // objects (`Commits`, `Trees`, `Symlinks`, `Blobs`, and `ProjectBlobs`) for
+  // sibling repositories.
+  //
+  // Idempotency & Isolation Contract:
+  // - Idempotent: returns `existed = false` when `repo_id` is already absent
+  //   (or when a concurrent caller completes draining and replaces `repo_id`
+  //   after batch 0 already tombstoned the original repository).
+  // - When `project_id` is supplied and does not match the registered
+  //   `project_id` of `repo_id` on batch 0, fails with `FAILED_PRECONDITION`
+  //   without deleting the repository.
+  // - Executes in a single serializable transaction whenever repository-scoped
+  //   child rows fit within backend mutation limits. Repositories exceeding the
+  //   single-transaction mutation cap (5,000 child rows on Cloud Spanner, which
+  //   active repositories reach after a few thousand jj commands since each
+  //   command writes an operation and view) fall back to draining child rows in
+  //   bounded serializable batches while atomically tombstoning the repository
+  //   (`OpHeads = []`) on batch 0 and every subsequent drain batch before
+  //   deleting the repository row and remaining children together, returning
+  //   `UNAVAILABLE` for idempotent retry if the per-call batch cap interrupts
+  //   convergence.
+  // - Tombstone isolation during multi-batch drain: once batch 0 commits
+  //   `OpHeads = []`, all live read, operation, and workspace RPCs treat the
+  //   draining repository as not found (`NOT_FOUND`, never exposing partial
+  //   child rows), `RegisterRepository` returns `FAILED_PRECONDITION` until a
+  //   retried `DeleteRepository` finishes draining and removes the repository
+  //   row, and subsequent drain batches abort cleanly with `existed = false` if
+  //   another caller finishes draining and re-registers `repo_id` (under the
+  //   same or a different `project_id`), so recreated repositories are never
+  //   deleted.
+  rpc DeleteRepository(DeleteRepositoryRequest)
+      returns (DeleteRepositoryResponse);
 
   // Reads a commit header by `commit_id`, synthesizing the virtual all-zero
   // `ROOT_COMMIT_ID` when no physical root commit row is stored.
@@ -184,6 +228,19 @@ message RegisterRepositoryRequest {
 message RegisterRepositoryResponse {
   string repo_id = 1;
   string project_id = 2;
+}
+
+message DeleteRepositoryRequest {
+  string repo_id = 1;
+  // Optional guard: when set, the server verifies `repo_id` is registered under
+  // this `project_id` before deleting it, returning `FAILED_PRECONDITION` on
+  // mismatch (`Some("")` or invalid identifier returns `INVALID_ARGUMENT`).
+  optional string project_id = 2;
+}
+
+message DeleteRepositoryResponse {
+  // True if `repo_id` existed and was deleted; false if it was already absent.
+  bool existed = 1;
 }
 
 message Timestamp {

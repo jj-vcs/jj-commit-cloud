@@ -22,14 +22,13 @@
 //! [`ServerOpHeadsStore::update_op_heads`] advances the operation head set.
 //!
 //! # Concurrency and Merge Invariants
-//! [`ServerOpHeadsStore::with_expected_heads`] pins a validated head snapshot and swaps
-//! it atomically via [`CompositeStore::compare_and_swap_op_heads`]; unpinned instances
-//! delegate to additive [`CompositeStore::update_op_heads`]. [`ServerIndex`] prunes
-//! `is_ancestor`, `heads`, and `common_ancestors` walks using commit generation numbers,
-//! enforces per-walk and aggregate visit budgets, caches commit graph nodes per request,
-//! and surfaces missing or malformed rows as [`StoreError::Corruption`]. [`ServerOpStore`]
-//! validates persisted digests, enforces [`OpWalkBudget`] on every read (including cache
-//! hits), and caches operations per request.
+//! [`ServerOpHeadsStore::with_expected_heads_for_project`] pins a validated head snapshot
+//! and `project_id` and swaps it atomically via [`CompositeStore::compare_and_swap_op_heads_for_project`].
+//! [`ServerIndex`] prunes `is_ancestor`, `heads`, and `common_ancestors` walks using commit
+//! generation numbers, enforces per-walk and aggregate visit budgets, caches commit graph
+//! nodes per request, and surfaces missing or malformed rows as [`StoreError::Corruption`].
+//! [`ServerOpStore`] validates persisted digests, pins writes to `project_id`, enforces
+//! [`OpWalkBudget`] on every read (including cache hits), and caches operations per request.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Executes in-process inside jj-cc-server with zero loopback gRPC serialization.

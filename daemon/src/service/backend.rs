@@ -18,9 +18,13 @@
 //! # Authority and Crash-Safety Ordering
 //! `WriteCommit` forwards without write-through so `ReadCommit` always caches the server's
 //! authoritative commit record, while `WriteSymlink` writes through only after upstream
-//! succeeds. Mutable and listing RPCs (`RegisterProject`, `RegisterRepository`, `ListCommits`,
-//! `ResolveCommitPrefix`, and `ResolveChangePrefix`) forward directly to upstream without
-//! local caching.
+//! succeeds. `DeleteRepository` purges local namespace cache state, `giant_trees`, and tracked
+//! repo-project bindings on success, ambiguous/partial failures, and task cancellation via
+//! `DeletePurgeGuard` (keeping cache intact only on definitive non-mutating rejections).
+//! `RegisterRepository` preserves warm cache when the returned `project_id` matches the daemon's
+//! last-seen binding for `(upstream, repo_id)`, and purges stale namespace cache state when the
+//! binding changed or an explicit `repo_id` has no previously confirmed binding; other mutable
+//! and listing RPCs forward directly without caching.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Paginated tree and streaming file handlers live in sibling modules `backend_tree` and
@@ -35,7 +39,7 @@ use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::{DaemonProxy, backend_client, validate_optional_path};
-use crate::cache::ObjectKind;
+use crate::cache::{CacheScope, ObjectKind};
 
 pub(super) fn decode_symlink_target(raw: &[u8]) -> Result<String, Status> {
     if raw.contains(&0) {
@@ -43,6 +47,59 @@ pub(super) fn decode_symlink_target(raw: &[u8]) -> Result<String, Status> {
     }
     String::from_utf8(raw.to_vec())
         .map_err(|e| Status::data_loss(format!("symlink target is not valid UTF-8: {e}")))
+}
+
+struct DeletePurgeGuard {
+    proxy: DaemonProxy,
+    target_url: String,
+    repo_id: String,
+    armed: bool,
+}
+
+impl DeletePurgeGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DeletePurgeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Mark the namespace as pending purge, advance `purge_epoch`, and clear in-memory L1/auth
+        // and `giant_trees` immediately so no L1 or L2 read can serve stale deleted data before
+        // full disk cleanup completes.
+        let pending_guard = self
+            .proxy
+            .inner
+            .cache
+            .begin_pending_purge(&self.target_url, &self.repo_id);
+        self.proxy
+            .purge_giant_trees_for_namespace(&self.target_url, &self.repo_id);
+        self.proxy
+            .clear_repo_project_for_namespace(&self.target_url, &self.repo_id);
+        let proxy = self.proxy.clone();
+        let target_url = self.target_url.clone();
+        let repo_id = self.repo_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                proxy
+                    .purge_namespace_state_with_guard(&target_url, &repo_id, pending_guard)
+                    .await;
+            });
+        } else {
+            self.proxy.inner.cache.purge_namespace_blocking_with_guard(
+                &self.target_url,
+                &self.repo_id,
+                pending_guard,
+            );
+            self.proxy
+                .purge_giant_trees_for_namespace(&self.target_url, &self.repo_id);
+            self.proxy
+                .clear_repo_project_for_namespace(&self.target_url, &self.repo_id);
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -71,16 +128,100 @@ impl BackendService for DaemonProxy {
     ) -> Result<Response<RegisterRepositoryResponse>, Status> {
         let _active = self.begin_rpc(request.metadata())?;
         let meta = request.metadata().clone();
-        let out = self
-            .inner
-            .upstream
-            .prepare_outbound(&meta, request.into_inner())?;
+        let req = request.into_inner();
+        let explicit_repo_id = req.repo_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let out = self.inner.upstream.prepare_outbound(&meta, req)?;
+        let target_url = self.inner.upstream.resolve_target_url(&meta)?;
         let channel = self.inner.upstream.channel_for(&meta).await?;
+        let start_epoch = self.inner.cache.purge_epoch();
         self.inner.cache.record_upstream_rpc();
         let mut client = backend_client(channel);
         let res = client.register_repository(out).await?.into_inner();
+        if !res.repo_id.is_empty() {
+            let namespace_hex = CacheScope::namespace_hex_for(&target_url, &res.repo_id);
+            let last_seen = self.last_seen_repo_project(&namespace_hex);
+            let binding_unchanged = !res.project_id.is_empty()
+                && last_seen.as_deref() == Some(res.project_id.as_str())
+                && !self.inner.cache.is_pending_purge_hex(&namespace_hex);
+            if binding_unchanged {
+                // Idempotent `RegisterRepository` check (`clone --project-id`, `import-git`,
+                // `export-git`) returned the same project binding: preserve the warm cache.
+            } else if last_seen.is_none() && !explicit_repo_id {
+                // Fresh server-allocated UUID cannot collide with pre-existing cached state; skip
+                // purging to avoid unnecessary global epoch bumps and record the new binding.
+                if !res.project_id.is_empty() {
+                    self.record_repo_project(namespace_hex, res.project_id.clone(), start_epoch);
+                }
+            } else {
+                // Binding changed or this is the first explicit-`repo_id` registration observed by
+                // this daemon (where warm L1/L2 entries may belong to an older project after an
+                // out-of-band delete+rebind or daemon restart): purge once and record the binding.
+                self.purge_namespace_state(&target_url, &res.repo_id).await;
+                if !res.project_id.is_empty() {
+                    self.record_repo_project(
+                        namespace_hex,
+                        res.project_id.clone(),
+                        start_epoch.wrapping_add(1),
+                    );
+                }
+            }
+        }
         self.maybe_flush_stats();
         Ok(Response::new(res))
+    }
+
+    async fn delete_repository(
+        &self,
+        request: Request<DeleteRepositoryRequest>,
+    ) -> Result<Response<DeleteRepositoryResponse>, Status> {
+        let _active = self.begin_rpc(request.metadata())?;
+        let meta = request.metadata().clone();
+        let req = request.into_inner();
+        let repo_id = req.repo_id.clone();
+        let out = self.inner.upstream.prepare_outbound(&meta, req)?;
+        let target_url = self.inner.upstream.resolve_target_url(&meta)?;
+        let channel = self.inner.upstream.channel_for(&meta).await?;
+        self.inner.cache.record_upstream_rpc();
+        let mut client = backend_client(channel);
+        let mut purge_guard = DeletePurgeGuard {
+            proxy: self.clone(),
+            target_url: target_url.clone(),
+            repo_id: repo_id.clone(),
+            armed: true,
+        };
+        match client.delete_repository(out).await {
+            Ok(resp) => {
+                // Purge all locally cached scoped objects, authorization markers, and giant-tree
+                // entries for `repo_id` unconditionally on success (even if `existed == false`,
+                // e.g. deleted by another client or on an earlier attempt) so read-after-delete
+                // and delete+re-register never serve stale views, operations, commits, or
+                // cross-project authorized objects.
+                self.purge_namespace_state(&target_url, &repo_id).await;
+                purge_guard.disarm();
+                self.maybe_flush_stats();
+                Ok(Response::new(resp.into_inner()))
+            }
+            Err(status) => {
+                // Keep cached state intact on definitive non-mutating rejections, but purge on
+                // ambiguous/partial-drain errors (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `CANCELLED`,
+                // etc.) where upstream may have already deleted some or all repository rows.
+                if matches!(
+                    status.code(),
+                    tonic::Code::InvalidArgument
+                        | tonic::Code::FailedPrecondition
+                        | tonic::Code::Unauthenticated
+                        | tonic::Code::PermissionDenied
+                        | tonic::Code::Unimplemented
+                ) {
+                    purge_guard.disarm();
+                } else {
+                    self.purge_namespace_state(&target_url, &repo_id).await;
+                    purge_guard.disarm();
+                }
+                self.maybe_flush_stats();
+                Err(status)
+            }
+        }
     }
 
     async fn read_commit(
@@ -272,6 +413,7 @@ impl BackendService for DaemonProxy {
         let req = request.into_inner();
         let scope = self.scope_for(&meta, &req.project_id)?;
         validate_optional_path(&req.path)?;
+        let cache_epoch = self.inner.cache.purge_epoch();
         let target_bytes = Bytes::from(req.target.clone().into_bytes());
         let out = self.inner.upstream.prepare_outbound(&meta, req)?;
         let channel = self.inner.upstream.channel_for(&meta).await?;
@@ -280,11 +422,12 @@ impl BackendService for DaemonProxy {
         let res = client.write_symlink(out).await?.into_inner();
         self.inner
             .cache
-            .put_write_through_async(
+            .put_write_through_if_epoch_async(
                 scope,
                 ObjectKind::Symlink,
                 res.symlink_id.clone(),
                 target_bytes,
+                Some(cache_epoch),
             )
             .await;
         self.maybe_flush_stats();
