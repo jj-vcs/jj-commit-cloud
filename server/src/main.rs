@@ -864,26 +864,34 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Resolves on SIGINT (Ctrl-C) or SIGTERM. `docker stop`, Kubernetes, and systemd
+/// send SIGTERM; as PID 1 in a container the server would otherwise ignore it and be
+/// killed after the grace period with exit code 137.
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("installing SIGTERM handler should succeed");
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("Failed to install SIGTERM handler: {e}; only SIGINT will stop the server");
+                let _ = tokio::signal::ctrl_c().await;
+                info!("SIGINT received, shutting down gracefully...");
+                return;
+            }
+        };
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                info!("SIGINT received, shutting down...");
-            }
-            _ = sigterm.recv() => {
-                info!("SIGTERM received, shutting down...");
-            }
+            r = tokio::signal::ctrl_c() => match r {
+                Ok(()) => info!("SIGINT received, shutting down gracefully..."),
+                Err(e) => warn!("Failed to listen for SIGINT: {e}, shutting down..."),
+            },
+            _ = sigterm.recv() => info!("SIGTERM received, shutting down gracefully..."),
         }
     }
     #[cfg(not(unix))]
     {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => info!("Shutdown signal received, shutting down..."),
-            Err(e) => tracing::warn!("Failed to listen for shutdown signal: {e}, shutting down..."),
-        }
+        let _ = tokio::signal::ctrl_c().await;
+        info!("Shutdown signal received, shutting down gracefully...");
     }
 }
 

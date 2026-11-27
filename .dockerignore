@@ -1,0 +1,16 @@
+# Build context = repository root. Keep it to what cargo needs, so source-only
+# edits elsewhere (docs, CI, agent config) do not invalidate the build cache.
+target/
+**/target/
+.git/
+.git
+.jj/
+.jj
+.github/
+.claude/
+docs/
+**/*.rs.bk
+*.pdb
+Dockerfile
+*.Dockerfile
+.dockerignore

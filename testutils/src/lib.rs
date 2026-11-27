@@ -43,6 +43,25 @@ impl ServerGuard {
     pub fn daemon_socket_dir(&self) -> &std::path::Path {
         self.daemons.path()
     }
+
+    /// Sends SIGTERM, as `docker stop` does, and waits up to `timeout` for the
+    /// server to exit. Panics if it is still running after `timeout`.
+    #[cfg(unix)]
+    pub async fn sigterm_and_wait(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let pid = self
+            .child
+            .id()
+            .expect("the server process should still be running before SIGTERM");
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("kill should have run");
+        assert!(status.success(), "kill -TERM {pid} failed: {status}");
+        tokio::time::timeout(timeout, self.child.wait())
+            .await
+            .unwrap_or_else(|_| panic!("the server should exit within {timeout:?} of SIGTERM"))
+            .expect("waiting for the server process should succeed")
+    }
 }
 
 /// Must match `cc_lib::client::DAEMON_SOCKET_DIR_ENV`.
