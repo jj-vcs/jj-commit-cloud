@@ -76,9 +76,9 @@ const HISTOGRAM_BUCKET_COUNT: usize = HISTOGRAM_BOUNDS_SECS.len() + 1;
 ///   `cloudjj_cas_mirror_dropped_total` in `/metrics`; remains `0` until async CAS mirror drop
 ///   tracking is wired.
 /// - `db_tx_retries_total`: cumulative metadata database transaction retries for
-///   Spanner metadata stores (SQLite relies on `PRAGMA busy_timeout` internally
-///   and reports `0`); exported as `cloudjj_sql_tx_retries_total` in Prometheus
-///   for dashboard/scraper compatibility.
+///   Spanner and PostgreSQL metadata stores (SQLite relies on `PRAGMA busy_timeout`
+///   internally and reports `0`); exported as `cloudjj_sql_tx_retries_total` in
+///   Prometheus for dashboard/scraper compatibility.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct StatzSnapshot {
     pub total_commits: i64,
@@ -258,7 +258,7 @@ impl ServerMetrics {
     }
 
     /// Returns a shared handle to the database transaction retry counter so Spanner
-    /// metadata stores can increment it directly (SQLite relies on
+    /// and PostgreSQL metadata stores can increment it directly (SQLite relies on
     /// `PRAGMA busy_timeout` internally and reports `0`).
     pub fn db_tx_retries_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.inner.db_tx_retries_total)
@@ -457,7 +457,7 @@ impl ServerMetrics {
     /// Metric names retain `cloudjj_cas_mirror_dropped_total` (reserved compatibility counter,
     /// currently `0` until async CAS mirror drop tracking is wired) and
     /// `cloudjj_sql_tx_retries_total` (retained for dashboard/scraper compatibility;
-    /// counts Spanner metadata transaction retries, while SQLite relies on
+    /// counts Spanner and PostgreSQL metadata transaction retries, while SQLite relies on
     /// `PRAGMA busy_timeout` internally and reports `0`). Streaming RPC durations in
     /// `cloudjj_rpc_duration_seconds` measure time-to-response-headers.
     pub fn render_prometheus(&self) -> String {
@@ -521,7 +521,7 @@ impl ServerMetrics {
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_sql_tx_retries_total Total number of Spanner metadata transaction retries (SQLite relies on PRAGMA busy_timeout internally and reports 0; metric name retained for dashboard compatibility)."
+            "# HELP cloudjj_sql_tx_retries_total Total number of Spanner and PostgreSQL metadata transaction retries (SQLite relies on PRAGMA busy_timeout internally and reports 0; metric name retained for dashboard compatibility)."
         );
         let _ = writeln!(out, "# TYPE cloudjj_sql_tx_retries_total counter");
         let _ = writeln!(out, "cloudjj_sql_tx_retries_total {db_tx_retries}");
@@ -989,7 +989,7 @@ mod tests {
         }
         assert!(
             prom.contains(
-                "# HELP cloudjj_sql_tx_retries_total Total number of Spanner metadata transaction retries (SQLite relies on PRAGMA busy_timeout internally and reports 0; metric name retained for dashboard compatibility).\n"
+                "# HELP cloudjj_sql_tx_retries_total Total number of Spanner and PostgreSQL metadata transaction retries (SQLite relies on PRAGMA busy_timeout internally and reports 0; metric name retained for dashboard compatibility).\n"
             ),
             "unexpected db_tx_retries HELP text in:\n{prom}"
         );

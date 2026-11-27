@@ -1075,3 +1075,600 @@ async fn test_server_oidc_and_k8s_auth_flags_validation_and_non_loopback_bind() 
         tonic_health::pb::health_check_response::ServingStatus::Serving
     );
 }
+
+#[test]
+fn test_server_postgres_and_s3_startup_guards_and_secret_hiding() {
+    // --store-type=postgres without URL fails fast.
+    let no_url = run_server_cli(&[], &["--port=0", "--store-type=postgres"]);
+    assert!(!no_url.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_url.stderr).contains("--postgres-url"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&no_url.stderr)
+    );
+
+    // --store-type=postgres with DATABASE_URL but without explicit blob store fails fast.
+    let no_blob = run_server_cli(
+        &[("DATABASE_URL", "postgres://user:secret@127.0.0.1:5432/db")],
+        &["--port=0", "--store-type=postgres"],
+    );
+    assert!(!no_blob.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_blob.stderr).contains("requires an explicit blob store"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&no_blob.stderr)
+    );
+
+    // --blob-store=s3 without --s3-bucket fails fast.
+    let no_s3_bucket = run_server_cli(&[], &["--port=0", "--blob-store=s3"]);
+    assert!(!no_s3_bucket.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_s3_bucket.stderr).contains("--s3-bucket"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&no_s3_bucket.stderr)
+    );
+
+    // Setting both --gcs-bucket and --s3-bucket without --blob-store fails closed.
+    let ambiguous = run_server_cli(
+        &[],
+        &[
+            "--port=0",
+            "--gcs-bucket=valid-gcs-bucket",
+            "--s3-bucket=valid-s3-bucket",
+        ],
+    );
+    assert!(!ambiguous.status.success());
+    assert!(
+        String::from_utf8_lossy(&ambiguous.stderr).contains("specify")
+            || String::from_utf8_lossy(&ambiguous.stderr).contains("--blob-store"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&ambiguous.stderr)
+    );
+
+    // `--s3-secret-key` and `--s3-session-token` are not exposed as CLI flags to avoid leaking
+    // secrets in process listings; only env vars (`S3_SECRET_ACCESS_KEY` / `S3_SESSION_TOKEN`)
+    // are accepted.
+    for forbidden_flag in ["--s3-secret-key=TOPSECRET", "--s3-session-token=TOPSECRET"] {
+        let out = run_server_cli(&[], &["--port=0", forbidden_flag]);
+        assert!(
+            !out.status.success(),
+            "{forbidden_flag} must be rejected as an unknown CLI flag"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unexpected argument"),
+            "expected clap unexpected argument for {forbidden_flag}, got: {stderr}"
+        );
+    }
+
+    // Passing `--postgres-url` with an embedded password on CLI argv emits a startup warning
+    // advising `POSTGRES_URL` / `DATABASE_URL` without echoing the password.
+    let pg_argv_warn = run_server_cli(
+        &[],
+        &[
+            "--port=0",
+            "--store-type=postgres",
+            "--postgres-url=postgres://alice:PG_ARGV_SECRET@127.0.0.1:5432/jj",
+        ],
+    );
+    assert!(!pg_argv_warn.status.success());
+    let pg_warn_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pg_argv_warn.stdout),
+        String::from_utf8_lossy(&pg_argv_warn.stderr)
+    );
+    assert!(
+        pg_warn_out.contains("POSTGRES_URL") && pg_warn_out.contains("DATABASE_URL"),
+        "expected startup warning advising POSTGRES_URL / DATABASE_URL, got:\n{pg_warn_out}"
+    );
+    assert!(
+        !pg_warn_out.contains("PG_ARGV_SECRET"),
+        "startup output must not leak password from --postgres-url:\n{pg_warn_out}"
+    );
+
+    // Secrets in POSTGRES_URL / S3_SECRET_ACCESS_KEY never leak into --help output.
+    let help = run_server_cli(
+        &[
+            ("POSTGRES_URL", "postgres://u:pg-super-secret@localhost/db"),
+            ("S3_ACCESS_KEY_ID", "ak-super-secret"),
+            ("S3_SECRET_ACCESS_KEY", "sk-super-secret"),
+            ("S3_SESSION_TOKEN", "st-super-secret"),
+        ],
+        &["--help"],
+    );
+    assert!(help.status.success());
+    let help_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&help.stdout),
+        String::from_utf8_lossy(&help.stderr)
+    );
+    for secret in [
+        "pg-super-secret",
+        "ak-super-secret",
+        "sk-super-secret",
+        "st-super-secret",
+    ] {
+        assert!(
+            !help_out.contains(secret),
+            "--help leaked secret {secret:?}"
+        );
+    }
+
+    // Blank --postgres-ca-cert / POSTGRES_CA_CERT fails closed.
+    let blank_pg_ca = run_server_cli(&[("POSTGRES_CA_CERT", "   ")], &["--port=0"]);
+    assert!(!blank_pg_ca.status.success());
+
+    // --postgres-ca-cert with contradictory sslmode=disable or sslmode=prefer fails closed
+    // before dialing and without leaking credentials.
+    for bad_mode in ["disable", "prefer"] {
+        let pg_url = format!("postgres://u:pg-super-secret@127.0.0.1:5432/db?sslmode={bad_mode}");
+        let out = run_server_cli(
+            &[("POSTGRES_URL", &pg_url)],
+            &[
+                "--port=0",
+                "--store-type=postgres",
+                "--blob-store=memory",
+                "--postgres-ca-cert=/nonexistent/ca.pem",
+            ],
+        );
+        assert!(
+            !out.status.success(),
+            "--postgres-ca-cert with sslmode={bad_mode} must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--postgres-ca-cert") && stderr.contains(bad_mode),
+            "unexpected stderr for sslmode={bad_mode}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("pg-super-secret"),
+            "stderr leaked password for sslmode={bad_mode}: {stderr}"
+        );
+    }
+
+    // --postgres-ca-cert help text documents fail-closed TLS behavior.
+    let pg_ca_help_section = help_out
+        .split("--postgres-ca-cert")
+        .nth(1)
+        .expect("--help should document --postgres-ca-cert")
+        .split("--blob-path")
+        .next()
+        .unwrap_or("");
+    assert!(
+        pg_ca_help_section.contains("verify-full")
+            && pg_ca_help_section.contains("sslmode=disable"),
+        "--postgres-ca-cert help text should document verify-full default and rejected modes: {pg_ca_help_section}"
+    );
+
+    // --s3-location-id and --s3-endpoint help text document explicit override and multi-site
+    // endpoint uniqueness requirement when omitted.
+    assert!(
+        help_out.contains("--s3-location-id")
+            && help_out.contains("S3_LOCATION_ID")
+            && help_out.contains("globally unique"),
+        "--help should document --s3-location-id, S3_LOCATION_ID, and globally unique endpoint requirement: {help_out}"
+    );
+
+    // Invalid --s3-location-id / S3_LOCATION_ID values fail fast without leaking secrets or
+    // control characters.
+    for bad_loc in [
+        "s3://site a/jj-blobs",
+        "s3://site-a\r\n/jj-blobs",
+        "s3://ak:TOPSECRET@site-a/jj-blobs",
+        "s3://site-a/jj-blobs?token=TOPSECRET",
+    ] {
+        let out = run_server_cli(
+            &[
+                ("S3_BUCKET", "valid-s3-bucket"),
+                ("S3_LOCATION_ID", bad_loc),
+            ],
+            &["--port=0", "--blob-store=s3"],
+        );
+        assert!(
+            !out.status.success(),
+            "invalid S3_LOCATION_ID={bad_loc:?} must fail at startup"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("S3 location_id"),
+            "unexpected stderr for S3_LOCATION_ID={bad_loc:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("TOPSECRET") && !stderr.contains('\r'),
+            "stderr leaked secret or control char for S3_LOCATION_ID={bad_loc:?}: {stderr:?}"
+        );
+    }
+
+    // Partial explicit S3_* credentials must NOT mix with ambient AWS_* credentials.
+    let mixed_creds = run_server_cli(
+        &[
+            ("S3_BUCKET", "valid-s3-bucket"),
+            ("S3_ACCESS_KEY_ID", "explicit-ak"),
+            ("AWS_SECRET_ACCESS_KEY", "ambient-sk"),
+            ("AWS_SESSION_TOKEN", "ambient-st"),
+        ],
+        &["--port=0", "--blob-store=s3"],
+    );
+    assert!(!mixed_creds.status.success());
+    let mixed_stderr = String::from_utf8_lossy(&mixed_creds.stderr);
+    assert!(
+        mixed_stderr.contains("both access_key and secret_key"),
+        "expected missing secret_key error without falling back to ambient AWS_SECRET_ACCESS_KEY, got: {mixed_stderr}"
+    );
+
+    // Control characters in S3_BUCKET / S3_REGION / credentials are preserved and rejected.
+    let bad_bucket_ctrl = run_server_cli(
+        &[("S3_BUCKET", "valid-s3-bucket\n")],
+        &["--port=0", "--blob-store=s3"],
+    );
+    assert!(!bad_bucket_ctrl.status.success());
+
+    let bad_region_ctrl = run_server_cli(
+        &[
+            ("S3_BUCKET", "valid-s3-bucket"),
+            ("AWS_REGION", "us-west-2\r\n"),
+        ],
+        &["--port=0", "--blob-store=s3"],
+    );
+    assert!(!bad_region_ctrl.status.success());
+    let bad_region_ctrl_stderr = String::from_utf8_lossy(&bad_region_ctrl.stderr);
+    assert!(
+        bad_region_ctrl_stderr.contains("control characters"),
+        "unexpected stderr for control-char region: {bad_region_ctrl_stderr}"
+    );
+    assert!(
+        !bad_region_ctrl_stderr.contains('\r'),
+        "startup stderr echoed raw carriage return for AWS_REGION: {bad_region_ctrl_stderr:?}"
+    );
+
+    // Invalid AWS_DEFAULT_REGION is picked up by the region fallback chain and rejected.
+    let bad_default_region = run_server_cli(
+        &[
+            ("S3_BUCKET", "valid-s3-bucket"),
+            ("AWS_DEFAULT_REGION", "INVALID_REGION"),
+        ],
+        &["--port=0", "--blob-store=s3"],
+    );
+    assert!(!bad_default_region.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_default_region.stderr).contains("invalid S3 region"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_default_region.stderr)
+    );
+
+    // Invalid `--s3-peer-buckets` entries must never echo query strings, fragments, userinfo,
+    // or raw control characters to stderr.
+    for bad_peer in [
+        "peer-a=https://s3.example.com?X-Amz-Signature=TOPSECRET",
+        "peer-a:eu-west-1=https://s3.example.com?X-Amz-Signature=TOPSECRET",
+        "peer-a=https://s3.example.com#TOPSECRET",
+        "peer-a=http://ak:TOPSECRET@s3.example.com",
+        "peer-a:eu-west-1=http://ak:TOPSECRET@s3.example.com",
+        "peer-a=https://s3.example.com?email=a@b&X-Amz-Signature=TOPSECRET",
+        "http://ak:TOPSECRET=1@s3.example.com",
+        "alice:my-secret-pw=1@s3.example.com",
+        "peer-a=https://s3.example.com\r\n?X-Amz-Signature=TOPSECRET",
+    ] {
+        let arg = format!("--s3-peer-buckets={bad_peer}");
+        let out = run_server_cli(&[], &["--port=0", &arg]);
+        assert!(
+            !out.status.success(),
+            "invalid --s3-peer-buckets={bad_peer:?} must fail at startup"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalid --s3-peer-buckets entry"),
+            "unexpected stderr for {bad_peer:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("TOPSECRET") && !stderr.contains("my-secret-pw"),
+            "startup stderr leaked secret for --s3-peer-buckets={bad_peer:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains('\r'),
+            "startup stderr echoed raw carriage return for {bad_peer:?}: {stderr:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_server_explicit_s3_credentials_do_not_inherit_ambient_aws_session_token() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let saw_session_token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_region_ap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_session_c = saw_session_token.clone();
+    let saw_region_c = saw_region_ap.clone();
+    let mock_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let saw_tok = saw_session_c.clone();
+            let saw_reg = saw_region_c.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        let lower = trimmed.to_ascii_lowercase();
+                        if lower.starts_with("x-amz-security-token:") {
+                            saw_tok.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if lower.starts_with("authorization:")
+                            && trimmed.contains("/ap-northeast-1/s3/")
+                        {
+                            saw_reg.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let endpoint = format!("http://{addr}");
+    let _server = testutils::spawn_server_with_env(
+        &[
+            ("S3_BUCKET", "explicit-cred-bucket"),
+            ("S3_ENDPOINT", &endpoint),
+            ("S3_ACCESS_KEY_ID", "explicit-ak"),
+            ("S3_SECRET_ACCESS_KEY", "explicit-sk"),
+            ("AWS_SESSION_TOKEN", "stale-ambient-session-token"),
+            ("AWS_REGION", "ap-northeast-1"),
+        ],
+        &["--blob-store=s3"],
+    )
+    .await;
+
+    assert!(
+        !saw_session_token.load(std::sync::atomic::Ordering::Relaxed),
+        "explicit S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY must not inherit ambient AWS_SESSION_TOKEN"
+    );
+    assert!(
+        saw_region_ap.load(std::sync::atomic::Ordering::Relaxed),
+        "S3 region should fall back to AWS_REGION=ap-northeast-1 when S3_REGION is unset"
+    );
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn test_server_s3_startup_verifies_bucket_access_when_auto_create_disabled() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let return_403 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let return_403_c = return_403.clone();
+    let mock_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let deny = return_403_c.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let resp = if deny.load(std::sync::atomic::Ordering::Relaxed) {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                    };
+                    if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let endpoint = format!("http://{addr}");
+    let endpoint_for_blocking = endpoint.clone();
+    let denied = tokio::task::spawn_blocking(move || {
+        run_server_cli(
+            &[
+                ("S3_BUCKET", "startup-verify-bucket"),
+                ("S3_ENDPOINT", &endpoint_for_blocking),
+            ],
+            &[
+                "--port=0",
+                "--blob-store=s3",
+                "--s3-auto-create-bucket=false",
+            ],
+        )
+    })
+    .await
+    .expect("spawn_blocking should succeed");
+    assert!(
+        !denied.status.success(),
+        "S3 startup with --s3-auto-create-bucket=false must fail fast on 403 HEAD bucket"
+    );
+    let denied_stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        denied_stderr.contains("s3:ListBucket") && denied_stderr.contains("403"),
+        "expected s3:ListBucket startup error on 403, got: {denied_stderr}"
+    );
+
+    return_403.store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ok_server = testutils::spawn_server_with_env(
+        &[
+            ("S3_BUCKET", "startup-verify-bucket"),
+            ("S3_ENDPOINT", &endpoint),
+        ],
+        &["--blob-store=s3", "--s3-auto-create-bucket=false"],
+    )
+    .await;
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn test_server_s3_peer_bucket_verify_failure_warns_without_blocking_primary_startup() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Primary mock returns 200 OK; peer mock returns 403 Forbidden.
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let primary_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = primary_listener.accept().await {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer_listener.local_addr().unwrap();
+    let peer_probed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let peer_probed_c = peer_probed.clone();
+    let peer_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = peer_listener.accept().await {
+            let probed = peer_probed_c.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    probed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+                    if reader.get_mut().write_all(resp.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // Also reserve and immediately drop a second local port so a second peer is unreachable.
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    // A third peer accepts the TCP connection and holds it open without ever replying,
+    // proving background peer probing does not stall primary startup.
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    let stall_accepted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stall_accepted_c = stall_accepted.clone();
+    let stall_task = tokio::spawn(async move {
+        let mut held_streams = Vec::new();
+        while let Ok((stream, _)) = stall_listener.accept().await {
+            stall_accepted_c.store(true, std::sync::atomic::Ordering::Relaxed);
+            held_streams.push(stream);
+        }
+    });
+
+    let primary_endpoint = format!("http://{primary_addr}");
+    let peer_specs = format!(
+        "peer-denied=http://{peer_addr},peer-down=http://{closed_addr},peer-stalled=http://{stall_addr}"
+    );
+    let startup_start = std::time::Instant::now();
+    let server = testutils::spawn_server_with_env(
+        &[
+            ("S3_BUCKET", "primary-healthy-bucket"),
+            ("S3_ENDPOINT", &primary_endpoint),
+            ("S3_PEER_BUCKETS", &peer_specs),
+        ],
+        &["--blob-store=s3", "--s3-auto-create-bucket=false"],
+    )
+    .await;
+
+    let channel = tonic::transport::Endpoint::from_shared(server.url().to_string())
+        .expect("valid server URL")
+        .connect()
+        .await
+        .expect("primary server must still start when peer S3 buckets fail or stall");
+    let mut health = HealthClient::new(channel);
+    let res = health
+        .check(HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .expect("health check should succeed despite failing or stalled S3 peers");
+    assert_eq!(
+        res.into_inner().status(),
+        tonic_health::pb::health_check_response::ServingStatus::Serving
+    );
+    let elapsed = startup_start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "primary startup + health check must not block on stalled S3 peers (took {elapsed:?})"
+    );
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if peer_probed.load(std::sync::atomic::Ordering::Relaxed)
+            && stall_accepted.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        peer_probed.load(std::sync::atomic::Ordering::Relaxed),
+        "403 peer S3 bucket should still be probed in the background during startup"
+    );
+    assert!(
+        stall_accepted.load(std::sync::atomic::Ordering::Relaxed),
+        "stalled peer S3 bucket should still be probed in the background during startup"
+    );
+
+    primary_task.abort();
+    peer_task.abort();
+    stall_task.abort();
+}

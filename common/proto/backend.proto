@@ -132,7 +132,11 @@ service BackendService {
   // never missed by subsequent `since_token` calls. On an incremental scan
   // (`since_token` non-empty), pages advance in watermark order and
   // `sync_token` tracks the high-water mark of the returned commits (or stays
-  // at `since_token` when no new commits exist).
+  // at `since_token` when no new commits exist). Incremental `since_token`
+  // delivery is at-least-once: backends such as PostgreSQL anchor watermarks to
+  // MVCC `pg_snapshot_xmin()`, so concurrent or long-running transactions can
+  // cause commits already seen in a prior poll to be re-emitted and callers
+  // must tolerate and deduplicate repeated `commit_id`s.
   rpc ListCommits(ListCommitsRequest) returns (ListCommitsResponse);
 
   // Resolves a hex `commit_id` prefix within `project_id` via primary-key range
@@ -340,8 +344,11 @@ message ListCommitsRequest {
   // 5,000; servers clamp large values to a configured maximum).
   uint32 page_size = 3;
   // Optional opaque watermark token from a prior
-  // `ListCommitsResponse.sync_token`; when set, returns only commits inserted
-  // into `project_id` after that watermark.
+  // `ListCommitsResponse.sync_token`; when set, returns commits inserted into
+  // `project_id` at or after that watermark with at-least-once delivery
+  // semantics (callers must tolerate and deduplicate commits already seen in a
+  // prior poll, for example under PostgreSQL MVCC `pg_snapshot_xmin()`
+  // watermarks when concurrent writes overlap).
   bytes since_token = 4;
 }
 
@@ -354,7 +361,9 @@ message ListCommitsResponse {
   // tracking is not enabled). On a full scan (`since_token` empty), snapshotted
   // at page 1 and carried across pages; on an incremental scan (`since_token`
   // non-empty), advances to the high-water mark of the returned commits (or
-  // remains at `since_token` when empty).
+  // remains at `since_token` when empty). Incremental delivery across polls is
+  // at-least-once (for example under PostgreSQL MVCC `pg_snapshot_xmin()`), so
+  // callers must tolerate duplicate `commit_id`s already seen in a prior poll.
   bytes sync_token = 3;
 }
 
