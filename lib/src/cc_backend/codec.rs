@@ -444,12 +444,17 @@ fn validate_external_ids(
 ) -> BackendResult<()> {
     const MAX_EXTERNAL_IDS: usize = 16;
     const MAX_EXTERNAL_ID_KEY_LEN: usize = 64;
+    const MAX_ACTOR_EXTERNAL_ID_LEN: usize = 256;
 
-    if external_ids.len() > MAX_EXTERNAL_IDS {
+    // Server-stamped `actor-sub` and `actor-uid` are added alongside up to 16 client keys.
+    let non_actor_count = external_ids
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "actor-sub" | "actor-uid"))
+        .count();
+    if non_actor_count > MAX_EXTERNAL_IDS {
         return Err(BackendError::Other(
             format!(
-                "ReadCommit external_ids count ({}) exceeds maximum ({MAX_EXTERNAL_IDS})",
-                external_ids.len()
+                "ReadCommit external_ids count ({non_actor_count}) exceeds maximum ({MAX_EXTERNAL_IDS})"
             )
             .into(),
         ));
@@ -470,35 +475,68 @@ fn validate_external_ids(
                 .into(),
             ));
         }
-        if value.is_empty() || value.len() > 64 {
-            return Err(BackendError::Other(
-                format!(
-                    "ReadCommit external_ids[{key:?}] must be 1..=64 bytes (got {} bytes)",
-                    value.len()
-                )
-                .into(),
-            ));
-        }
         match key.as_str() {
-            "git-sha1" if value.len() != 20 => {
-                return Err(BackendError::Other(
-                    format!(
-                        "ReadCommit external_ids['git-sha1'] must be 20 bytes (got {} bytes)",
-                        value.len()
-                    )
-                    .into(),
-                ));
+            "git-sha1" => {
+                if value.len() != 20 {
+                    return Err(BackendError::Other(
+                        format!(
+                            "ReadCommit external_ids['git-sha1'] must be 20 bytes (got {} bytes)",
+                            value.len()
+                        )
+                        .into(),
+                    ));
+                }
             }
-            "git-sha256" if value.len() != 32 => {
-                return Err(BackendError::Other(
-                    format!(
-                        "ReadCommit external_ids['git-sha256'] must be 32 bytes (got {} bytes)",
-                        value.len()
-                    )
-                    .into(),
-                ));
+            "git-sha256" => {
+                if value.len() != 32 {
+                    return Err(BackendError::Other(
+                        format!(
+                            "ReadCommit external_ids['git-sha256'] must be 32 bytes (got {} bytes)",
+                            value.len()
+                        )
+                        .into(),
+                    ));
+                }
             }
-            _ => {}
+            // Rollout ordering: older clients enforce the generic 64-byte `external_ids` cap
+            // across all keys, so clients must pick up this codec change before servers enable
+            // OIDC or Kubernetes identities whose `actor-sub` or `actor-uid` exceeds 64 bytes
+            // (matching `MAX_ACTOR_EXTERNAL_ID_LEN` on the server).
+            "actor-sub" | "actor-uid" => {
+                if value.is_empty() || value.len() > MAX_ACTOR_EXTERNAL_ID_LEN {
+                    return Err(BackendError::Other(
+                        format!(
+                            "ReadCommit external_ids[{key:?}] must be 1..={MAX_ACTOR_EXTERNAL_ID_LEN} bytes (got {} bytes)",
+                            value.len()
+                        )
+                        .into(),
+                    ));
+                }
+                let text = std::str::from_utf8(value).map_err(|_| {
+                    BackendError::Other(
+                        format!("ReadCommit external_ids[{key:?}] must be valid UTF-8").into(),
+                    )
+                })?;
+                if text.trim().is_empty() || text.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(BackendError::Other(
+                        format!(
+                            "ReadCommit external_ids[{key:?}] must not be blank or contain ASCII control characters"
+                        )
+                        .into(),
+                    ));
+                }
+            }
+            _ => {
+                if value.is_empty() || value.len() > 64 {
+                    return Err(BackendError::Other(
+                        format!(
+                            "ReadCommit external_ids[{key:?}] must be 1..=64 bytes (got {} bytes)",
+                            value.len()
+                        )
+                        .into(),
+                    ));
+                }
+            }
         }
     }
     Ok(())

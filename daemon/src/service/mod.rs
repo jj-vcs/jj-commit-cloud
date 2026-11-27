@@ -28,11 +28,11 @@
 //! workspace RPCs forward straight through to jj-cc-server.
 //!
 //! # Cross-Process and RPC Boundaries
-//! Outbound upstream clients match `cc_common::MAX_GRPC_MESSAGE_BYTES` (`64 MiB`). Every RPC
-//! enforces CLI-daemon wire-version validation (`x-jj-cc-daemon-wire-version`). `ReadFile`
-//! and `WriteFileStream` stream directly with bounded RAM (`<= 4 MiB`), spilling to disk
-//! staging up to `max_l2_object_bytes` with no hard size cap; ranged cold `ReadFile` misses
-//! and giant paginated `ReadTree` requests forward directly to upstream.
+//! Outbound clients match `cc_common::MAX_GRPC_MESSAGE_BYTES` (`64 MiB`). Every RPC enforces
+//! `x-jj-cc-daemon-wire-version`. Authenticated callers resolve through a RAM-only `<= 30s`
+//! positive map (`SHA256(auth) -> x-jj-cc-caller-key` from upstream response metadata only,
+//! falling back to auth fingerprints and evicting on `UNAUTHENTICATED`). `ReadFile` and
+//! `WriteFileStream` stream with `<= 4 MiB` RAM, spilling to staging up to `max_l2_object_bytes`.
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -47,7 +47,10 @@ use tonic::Status;
 use tonic::metadata::MetadataMap;
 use tonic::transport::Channel;
 
-use crate::cache::{CacheScope, CacheStatsSnapshot, PendingPurgeGuard, TwoTierCache};
+use crate::cache::{
+    CacheScope, CacheStatsSnapshot, PendingPurgeGuard, TwoTierCache, fingerprint_auth_header,
+    normalize_cache_upstream_url,
+};
 use crate::upstream::{UpstreamPool, extract_auth_header};
 
 mod backend;
@@ -73,6 +76,9 @@ const MAX_GIANT_TREES: usize = 1024;
 /// Maximum normalized upstream origins remembered as rejecting paginated `ReadTree`.
 const MAX_UNPAGINATED_TREE_ORIGINS: usize = 64;
 
+/// Maximum in-memory verified `(upstream_url, auth_header_fingerprint) -> caller_key` entries.
+const MAX_VERIFIED_CALLERS: usize = 1024;
+
 /// Negative capability TTL for origins that rejected paginated `ReadTree` with `UNIMPLEMENTED`,
 /// so upgraded servers automatically resume paginated fetching.
 const UNPAGINATED_TREE_ORIGIN_TTL: Duration = Duration::from_secs(300);
@@ -86,6 +92,127 @@ static STATS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Key for [`DaemonProxyInner::giant_trees`]: `(namespace_hex, scope_hex, tree_id)`.
 type GiantTreeKey = (String, String, Vec<u8>);
+
+/// Key for [`DaemonProxyInner::verified_callers`]: `(normalized_upstream_url, auth_fingerprint)`.
+type VerifiedCallerKey = (String, [u8; 32]);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CallerIsolation {
+    /// Server-verified 64-char lowercase hex SHA-256 caller key from `x-jj-cc-caller-key`.
+    Verified(String),
+    /// Upstream server did not emit `x-jj-cc-caller-key` (static Bearer auth or older server);
+    /// fall back to keying the scope by the normalized `Authorization`-header fingerprint.
+    RawAuthFallback,
+}
+
+#[derive(Clone, Debug)]
+struct VerifiedCallerEntry {
+    isolation: CallerIsolation,
+    expires_at: Instant,
+}
+
+/// Bounded RAM-only state for verified caller-identity scoping and revocation tracking.
+struct VerifiedCallersState {
+    entries: LruCache<VerifiedCallerKey, VerifiedCallerEntry>,
+    /// Per-key monotonic revocation generation recorded whenever upstream returns
+    /// `UNAUTHENTICATED`. Bounded to `MAX_VERIFIED_CALLERS`; if an entry is evicted from
+    /// `revoked_epochs`, `evicted_revocation_floor` advances so late-arriving responses can
+    /// never resurrect a revoked credential.
+    revoked_epochs: LruCache<VerifiedCallerKey, u64>,
+    revocation_epoch: u64,
+    evicted_revocation_floor: u64,
+}
+
+impl VerifiedCallersState {
+    fn new(cap: NonZeroUsize) -> Self {
+        Self {
+            entries: LruCache::new(cap),
+            revoked_epochs: LruCache::new(cap),
+            revocation_epoch: 0,
+            evicted_revocation_floor: 0,
+        }
+    }
+
+    fn key_revoked_since(&self, key: &VerifiedCallerKey, epoch: u64) -> bool {
+        let latest = self
+            .revoked_epochs
+            .peek(key)
+            .copied()
+            .unwrap_or(self.evicted_revocation_floor);
+        latest > epoch
+    }
+
+    fn record_revocation(&mut self, key: VerifiedCallerKey) {
+        self.entries.pop(&key);
+        self.revocation_epoch = self.revocation_epoch.saturating_add(1);
+        let epoch = self.revocation_epoch;
+        if self.revoked_epochs.len() >= self.revoked_epochs.cap().get()
+            && !self.revoked_epochs.contains(&key)
+            && let Some((_, evicted_epoch)) = self.revoked_epochs.pop_lru()
+        {
+            self.evicted_revocation_floor = self.evicted_revocation_floor.max(evicted_epoch);
+        }
+        self.revoked_epochs.put(key, epoch);
+    }
+}
+
+/// Monotonic start time and revocation generation captured immediately before dialing upstream,
+/// preventing RPC latency from inflating verified caller TTLs and preventing slow in-flight
+/// responses from resurrecting tokens evicted by a concurrent `UNAUTHENTICATED` rejection.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UpstreamAuthSnapshot {
+    started_at: Instant,
+    revocation_epoch: u64,
+}
+
+enum ParsedCallerHeaders<'a> {
+    Absent,
+    Verified { key_hex: &'a str, ttl_secs: u64 },
+    Invalid,
+}
+
+pub(super) enum ResolvedScope {
+    /// Unauthenticated caller or token verified in RAM within its bounded TTL window.
+    Verified {
+        scope: CacheScope,
+        target_url: String,
+        auth_header: Option<String>,
+    },
+    /// Authenticated caller whose token has not yet been verified against `target_url` within
+    /// the current TTL window. Must bypass local cache reads and verify once against upstream.
+    NeedsVerification {
+        target_url: String,
+        auth_header: String,
+        namespace_id: String,
+    },
+}
+
+fn parse_upstream_caller_headers(meta: &MetadataMap) -> ParsedCallerHeaders<'_> {
+    let mut keys = meta.get_all(cc_common::CALLER_KEY_HEADER).iter();
+    let mut ttls = meta.get_all(cc_common::CALLER_TTL_SECS_HEADER).iter();
+    match (keys.next(), keys.next(), ttls.next(), ttls.next()) {
+        (None, _, None, _) => ParsedCallerHeaders::Absent,
+        (Some(key_val), None, Some(ttl_val), None) => {
+            let (Ok(key_str), Ok(ttl_str)) = (key_val.to_str(), ttl_val.to_str()) else {
+                return ParsedCallerHeaders::Invalid;
+            };
+            if !cc_common::is_valid_caller_key_hex(key_str)
+                || ttl_str.is_empty()
+                || !ttl_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return ParsedCallerHeaders::Invalid;
+            }
+            let Ok(ttl_secs) = ttl_str.parse::<u64>() else {
+                return ParsedCallerHeaders::Invalid;
+            };
+            ParsedCallerHeaders::Verified {
+                key_hex: key_str,
+                ttl_secs: ttl_secs.min(cc_common::MAX_CALLER_IDENTITY_TTL_SECS),
+            }
+        }
+        _ => ParsedCallerHeaders::Invalid,
+    }
+}
 
 #[derive(Clone)]
 pub struct DaemonProxy {
@@ -114,6 +241,11 @@ struct DaemonProxyInner {
     /// Per-normalized-origin negative capability cache of servers that rejected `page_size > 0`
     /// `ReadTree` with `UNIMPLEMENTED`, avoiding two sequential RPCs per cold unpaginated tree.
     unpaginated_tree_origins: Mutex<LruCache<String, Instant>>,
+    /// RAM-only positive cache mapping `(normalized_upstream_url, SHA256(auth_header))` to a
+    /// server-verified stable caller key (or raw-auth fallback) with a bounded `<= 30s` TTL,
+    /// plus monotonic revocation epochs. Never persisted to disk and never caches negative
+    /// authentication denials.
+    verified_callers: Mutex<VerifiedCallersState>,
 }
 
 struct ActiveRpcGuard {
@@ -227,6 +359,9 @@ impl DaemonProxy {
                 giant_trees: Mutex::new(LruCache::new(NonZeroUsize::new(MAX_GIANT_TREES).unwrap())),
                 unpaginated_tree_origins: Mutex::new(LruCache::new(
                     NonZeroUsize::new(MAX_UNPAGINATED_TREE_ORIGINS).unwrap(),
+                )),
+                verified_callers: Mutex::new(VerifiedCallersState::new(
+                    NonZeroUsize::new(MAX_VERIFIED_CALLERS).unwrap(),
                 )),
             }),
         }
@@ -360,14 +495,300 @@ impl DaemonProxy {
         }
     }
 
-    fn scope_for(&self, meta: &MetadataMap, repo_id: &str) -> Result<CacheScope, Status> {
-        let target_url = self.inner.upstream.resolve_target_url(meta)?;
+    fn scope_for_isolation(
+        target_url: &str,
+        namespace_id: &str,
+        auth_header: Option<&str>,
+        isolation: &CallerIsolation,
+    ) -> CacheScope {
+        match isolation {
+            CallerIsolation::Verified(key_hex) => {
+                CacheScope::new_with_verified_caller(target_url, namespace_id, key_hex)
+            }
+            CallerIsolation::RawAuthFallback => {
+                CacheScope::new_with_auth(target_url, namespace_id, auth_header)
+            }
+        }
+    }
+
+    /// Resolves the cache scope for an inbound read RPC. Unauthenticated requests resolve
+    /// immediately; authenticated requests resolve from the RAM-only `verified_callers` cache
+    /// when a fresh (`<= 30s`) server-verified entry exists, and otherwise return
+    /// [`ResolvedScope::NeedsVerification`] so the handler verifies once against upstream before
+    /// reading from L1/L2 cache.
+    pub(super) fn resolve_scope_for(
+        &self,
+        meta: &MetadataMap,
+        namespace_id: &str,
+    ) -> Result<ResolvedScope, Status> {
+        let target_url = self.inner.upstream.resolve_target_url(meta)?.to_string();
         let auth_header = extract_auth_header(meta)?;
-        Ok(CacheScope::new_with_auth(
-            target_url,
-            repo_id,
-            auth_header.as_deref(),
-        ))
+        let Some(auth) = auth_header else {
+            return Ok(ResolvedScope::Verified {
+                scope: CacheScope::new_with_auth(&target_url, namespace_id, None),
+                target_url,
+                auth_header: None,
+            });
+        };
+        let key = (
+            normalize_cache_upstream_url(&target_url),
+            fingerprint_auth_header(Some(&auth)),
+        );
+        let now = Instant::now();
+        let cached = {
+            let mut state = self
+                .inner
+                .verified_callers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = state.entries.get(&key) {
+                if entry.expires_at > now {
+                    Some(entry.isolation.clone())
+                } else {
+                    state.entries.pop(&key);
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        match cached {
+            Some(isolation) => Ok(ResolvedScope::Verified {
+                scope: Self::scope_for_isolation(
+                    &target_url,
+                    namespace_id,
+                    Some(&auth),
+                    &isolation,
+                ),
+                target_url,
+                auth_header: Some(auth),
+            }),
+            None => Ok(ResolvedScope::NeedsVerification {
+                target_url,
+                auth_header: auth,
+                namespace_id: namespace_id.to_string(),
+            }),
+        }
+    }
+
+    /// Captures the monotonic RPC start time and revocation generation immediately before dialing
+    /// upstream so responses cannot inflate TTLs by RPC latency or resurrect credentials evicted
+    /// while the request was in flight.
+    pub(super) fn capture_auth_snapshot(&self) -> UpstreamAuthSnapshot {
+        let state = self
+            .inner
+            .verified_callers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        UpstreamAuthSnapshot {
+            started_at: Instant::now(),
+            revocation_epoch: state.revocation_epoch,
+        }
+    }
+
+    /// Records the server's verified caller identity (from upstream response metadata only, never
+    /// from inbound client headers) into the RAM-only `verified_callers` map and returns the
+    /// resulting [`CacheScope`] for `namespace_id`.
+    pub(super) fn record_upstream_caller_scope(
+        &self,
+        target_url: &str,
+        namespace_id: &str,
+        auth_header: Option<&str>,
+        resp_meta: &MetadataMap,
+        auth_snap: UpstreamAuthSnapshot,
+    ) -> CacheScope {
+        let Some(auth) = auth_header else {
+            return CacheScope::new_with_auth(target_url, namespace_id, None);
+        };
+        let key = (
+            normalize_cache_upstream_url(target_url),
+            fingerprint_auth_header(Some(auth)),
+        );
+        let now = Instant::now();
+        let insert_if_fresh =
+            |state: &mut VerifiedCallersState, isolation: CallerIsolation, ttl_secs: u64| {
+                if state.key_revoked_since(&key, auth_snap.revocation_epoch) {
+                    return;
+                }
+                if ttl_secs == 0 {
+                    // `ttl_secs == 0`: valid for this response only (expiring leeway token or
+                    // server-side caching disabled); do not retain in RAM.
+                    state.entries.pop(&key);
+                    return;
+                }
+                let Some(expires_at) = auth_snap
+                    .started_at
+                    .checked_add(Duration::from_secs(ttl_secs))
+                    .filter(|&exp| exp > now)
+                else {
+                    return;
+                };
+                let effective_expires_at = match state.entries.peek(&key) {
+                    Some(existing)
+                        if existing.isolation == isolation && existing.expires_at > expires_at =>
+                    {
+                        existing.expires_at
+                    }
+                    _ => expires_at,
+                };
+                state.entries.put(
+                    key.clone(),
+                    VerifiedCallerEntry {
+                        isolation,
+                        expires_at: effective_expires_at,
+                    },
+                );
+            };
+
+        match parse_upstream_caller_headers(resp_meta) {
+            ParsedCallerHeaders::Verified { key_hex, ttl_secs } => {
+                let mut state = self
+                    .inner
+                    .verified_callers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                insert_if_fresh(
+                    &mut state,
+                    CallerIsolation::Verified(key_hex.to_string()),
+                    ttl_secs,
+                );
+                CacheScope::new_with_verified_caller(target_url, namespace_id, key_hex)
+            }
+            ParsedCallerHeaders::Absent => {
+                let mut state = self
+                    .inner
+                    .verified_callers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                insert_if_fresh(
+                    &mut state,
+                    CallerIsolation::RawAuthFallback,
+                    cc_common::MAX_CALLER_IDENTITY_TTL_SECS,
+                );
+                CacheScope::new_with_auth(target_url, namespace_id, Some(auth))
+            }
+            ParsedCallerHeaders::Invalid => {
+                // Fail closed on malformed/duplicate caller headers: evict any prior RAM entry
+                // (unless already superseded by a revocation) and fall back to raw auth-header
+                // isolation without caching the mapping.
+                let mut state = self
+                    .inner
+                    .verified_callers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !state.key_revoked_since(&key, auth_snap.revocation_epoch) {
+                    state.entries.pop(&key);
+                }
+                CacheScope::new_with_auth(target_url, namespace_id, Some(auth))
+            }
+        }
+    }
+
+    pub(super) fn record_upstream_caller(
+        &self,
+        target_url: &str,
+        auth_header: Option<&str>,
+        resp_meta: &MetadataMap,
+        auth_snap: UpstreamAuthSnapshot,
+    ) {
+        if auth_header.is_some() {
+            let _ = self.record_upstream_caller_scope(
+                target_url,
+                "",
+                auth_header,
+                resp_meta,
+                auth_snap,
+            );
+        }
+    }
+
+    pub(super) fn record_upstream_caller_from_meta(
+        &self,
+        req_meta: &MetadataMap,
+        resp_meta: &MetadataMap,
+        auth_snap: UpstreamAuthSnapshot,
+    ) {
+        if let Ok(target_url) = self.inner.upstream.resolve_target_url(req_meta)
+            && let Ok(Some(auth)) = extract_auth_header(req_meta)
+        {
+            self.record_upstream_caller(&target_url, Some(&auth), resp_meta, auth_snap);
+        }
+    }
+
+    /// Immediately evicts any cached RAM `token -> caller_key` mapping when upstream rejects
+    /// the credential with `UNAUTHENTICATED` and advances the key's revocation epoch so slower
+    /// in-flight RPCs cannot resurrect it.
+    pub(super) fn evict_caller_on_unauthenticated(
+        &self,
+        target_url: &str,
+        auth_header: Option<&str>,
+        status: &Status,
+    ) {
+        if status.code() != tonic::Code::Unauthenticated {
+            return;
+        }
+        let Some(auth) = auth_header else {
+            return;
+        };
+        let key = (
+            normalize_cache_upstream_url(target_url),
+            fingerprint_auth_header(Some(auth)),
+        );
+        let mut state = self
+            .inner
+            .verified_callers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.record_revocation(key);
+    }
+
+    pub(super) fn evict_caller_on_unauthenticated_from_meta(
+        &self,
+        req_meta: &MetadataMap,
+        status: &Status,
+    ) {
+        if status.code() != tonic::Code::Unauthenticated {
+            return;
+        }
+        if let Ok(target_url) = self.inner.upstream.resolve_target_url(req_meta)
+            && let Ok(Some(auth)) = extract_auth_header(req_meta)
+        {
+            self.evict_caller_on_unauthenticated(&target_url, Some(&auth), status);
+        }
+    }
+
+    /// Captures an [`UpstreamAuthSnapshot`] immediately before polling `rpc`, then updates or
+    /// evicts `verified_callers` based on the upstream result.
+    pub(super) async fn call_upstream<T, F>(
+        &self,
+        req_meta: &MetadataMap,
+        rpc: F,
+    ) -> Result<T, Status>
+    where
+        F: std::future::Future<Output = Result<tonic::Response<T>, Status>>,
+    {
+        let auth_snap = self.capture_auth_snapshot();
+        self.finish_upstream_response(req_meta, auth_snap, rpc.await)
+    }
+
+    /// Helper for uncached pass-through upstream calls whose future was started earlier: updates
+    /// `verified_callers` on `Ok` (anchored to `auth_snap`) and evicts on `UNAUTHENTICATED`.
+    pub(super) fn finish_upstream_response<T>(
+        &self,
+        req_meta: &MetadataMap,
+        auth_snap: UpstreamAuthSnapshot,
+        res: Result<tonic::Response<T>, Status>,
+    ) -> Result<T, Status> {
+        match res {
+            Ok(resp) => {
+                self.record_upstream_caller_from_meta(req_meta, resp.metadata(), auth_snap);
+                Ok(resp.into_inner())
+            }
+            Err(status) => {
+                self.evict_caller_on_unauthenticated_from_meta(req_meta, &status);
+                Err(status)
+            }
+        }
     }
 
     fn is_giant_tree(&self, key: &GiantTreeKey) -> bool {

@@ -1556,3 +1556,157 @@ async fn write_tree_skips_write_through_for_invalid_or_duplicate_entry_names() {
         assert_eq!(cache.stats().write_through_objects, 0);
     }
 }
+
+#[tokio::test]
+async fn read_tree_empty_tree_enforces_caller_verification_before_synthetic_fast_path() {
+    use cc_common::op_store::GetOpHeadsRequest;
+    use cc_common::op_store::op_store_service_server::OpStoreService;
+
+    use crate::cache::{fingerprint_auth_header, normalize_cache_upstream_url};
+
+    let caller_key = "a".repeat(64);
+    let mock = MockUpstream::default();
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.enforce_caller_headers_auth = true;
+        st.caller_headers.insert(
+            "Bearer valid-tree-jwt".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), caller_key),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+    }
+
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+
+    let empty_req = |auth: Option<&str>| {
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-empty".to_string(),
+                path: String::new(),
+                tree_id: EMPTY_TREE_ID_BYTES.to_vec(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            auth,
+        )
+    };
+
+    // 1. Invalid bearer token hits `NeedsVerification`, forwards upstream, returns UNAUTHENTICATED,
+    //    and records revocation.
+    let err = BackendService::read_tree(&proxy, empty_req(Some("Bearer invalid-tree-jwt")))
+        .await
+        .expect_err("invalid bearer token must not get synthetic empty-tree OK");
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    assert_eq!(cache.stats().upstream_rpcs, 1);
+    let revoked_key = (
+        normalize_cache_upstream_url(&url),
+        fingerprint_auth_header(Some("Bearer invalid-tree-jwt")),
+    );
+    assert!(
+        proxy
+            .inner
+            .verified_callers
+            .lock()
+            .unwrap()
+            .revoked_epochs
+            .peek(&revoked_key)
+            .is_some(),
+        "UNAUTHENTICATED on synthetic empty-tree verification must record revocation"
+    );
+
+    // 2. Valid bearer token verifies upstream on the first call, then returns synthetically on
+    //    the second call with zero additional upstream RPCs.
+    let first = BackendService::read_tree(&proxy, empty_req(Some("Bearer valid-tree-jwt")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first.tree_id, EMPTY_TREE_ID_BYTES);
+    assert!(first.entries.is_empty());
+    assert_eq!(mock.state.lock().unwrap().read_tree_calls, 1);
+    assert_eq!(cache.stats().upstream_rpcs, 2);
+
+    let l1_before = cache.stats().l1_hits;
+    let second = BackendService::read_tree(&proxy, empty_req(Some("Bearer valid-tree-jwt")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(second.tree_id, EMPTY_TREE_ID_BYTES);
+    assert!(second.entries.is_empty());
+    assert_eq!(
+        mock.state.lock().unwrap().read_tree_calls,
+        1,
+        "verified caller must hit synthetic fast path with zero additional upstream calls"
+    );
+    assert_eq!(cache.stats().upstream_rpcs, 2);
+    assert_eq!(cache.stats().l1_hits, l1_before + 1);
+
+    // Revoking the previously verified token evicts it so subsequent empty-tree reads fail closed.
+    mock.state
+        .lock()
+        .unwrap()
+        .caller_headers
+        .remove("Bearer valid-tree-jwt");
+    let revoke_err = OpStoreService::get_op_heads(
+        &proxy,
+        req_with_upstream(
+            GetOpHeadsRequest {
+                repo_id: "repo-empty".to_string(),
+            },
+            &url,
+            Some("Bearer valid-tree-jwt"),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(revoke_err.code(), tonic::Code::Unauthenticated);
+
+    let rpcs_before_revoked = cache.stats().upstream_rpcs;
+    let post_revoke = BackendService::read_tree(&proxy, empty_req(Some("Bearer valid-tree-jwt")))
+        .await
+        .expect_err("revoked token must not hit synthetic empty-tree fast path");
+    assert_eq!(post_revoke.code(), tonic::Code::Unauthenticated);
+    assert_eq!(cache.stats().upstream_rpcs, rpcs_before_revoked + 1);
+
+    // 3. Unauthenticated (NoAuth) requests still bypass upstream immediately.
+    let no_auth_mock = MockUpstream::default();
+    let no_auth_url = spawn_mock_upstream(no_auth_mock.clone()).await;
+    let no_auth_dir = tempfile::tempdir().unwrap();
+    let no_auth_cache =
+        Arc::new(TwoTierCache::new(no_auth_dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let no_auth_proxy = DaemonProxy::new(
+        Arc::clone(&no_auth_cache),
+        Arc::new(UpstreamPool::new(None)),
+        None,
+    );
+    let no_auth_resp = BackendService::read_tree(
+        &no_auth_proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-no-auth".to_string(),
+                path: String::new(),
+                tree_id: EMPTY_TREE_ID_BYTES.to_vec(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &no_auth_url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(no_auth_resp.tree_id, EMPTY_TREE_ID_BYTES);
+    assert!(no_auth_resp.entries.is_empty());
+    assert_eq!(no_auth_mock.state.lock().unwrap().read_tree_calls, 0);
+    assert_eq!(no_auth_cache.stats().upstream_rpcs, 0);
+    assert_eq!(no_auth_cache.stats().l1_hits, 1);
+}

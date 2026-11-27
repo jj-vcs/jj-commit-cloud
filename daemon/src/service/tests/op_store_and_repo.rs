@@ -1800,3 +1800,262 @@ async fn cancelled_delete_repository_purges_local_cache_and_giant_trees() {
     .unwrap_err();
     assert_eq!(view_after_cancel.code(), tonic::Code::NotFound);
 }
+
+#[tokio::test]
+async fn read_root_operation_and_root_view_enforce_caller_verification_before_synthetic_fast_path()
+{
+    use cc_common::ROOT_VIEW_ID_BYTES;
+
+    use crate::cache::{fingerprint_auth_header, normalize_cache_upstream_url};
+
+    let op_caller_key = "1".repeat(64);
+    let view_caller_key = "2".repeat(64);
+    let mock = MockUpstream::default();
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.enforce_caller_headers_auth = true;
+        st.caller_headers.insert(
+            "Bearer valid-op-jwt".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), op_caller_key),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+        st.caller_headers.insert(
+            "Bearer valid-view-jwt".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), view_caller_key),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+    }
+
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+
+    let root_op_req = |auth: Option<&str>| {
+        req_with_upstream(
+            ReadOperationRequest {
+                repo_id: "repo-root".to_string(),
+                operation_id: ROOT_OPERATION_ID_BYTES.to_vec(),
+            },
+            &url,
+            auth,
+        )
+    };
+    let root_view_req = |auth: Option<&str>| {
+        req_with_upstream(
+            ReadViewRequest {
+                repo_id: "repo-root".to_string(),
+                view_id: ROOT_VIEW_ID_BYTES.to_vec(),
+            },
+            &url,
+            auth,
+        )
+    };
+
+    // 1. Invalid bearer tokens hit `NeedsVerification`, forward upstream, return UNAUTHENTICATED,
+    //    and record revocation for both `ReadOperation(root_op)` and `ReadView(root_view)`.
+    let bad_op = OpStoreService::read_operation(&proxy, root_op_req(Some("Bearer bad-op-jwt")))
+        .await
+        .expect_err("invalid token must not receive synthetic root operation");
+    assert_eq!(bad_op.code(), tonic::Code::Unauthenticated);
+    assert_eq!(cache.stats().upstream_rpcs, 1);
+    let bad_op_key = (
+        normalize_cache_upstream_url(&url),
+        fingerprint_auth_header(Some("Bearer bad-op-jwt")),
+    );
+    assert!(
+        proxy
+            .inner
+            .verified_callers
+            .lock()
+            .unwrap()
+            .revoked_epochs
+            .peek(&bad_op_key)
+            .is_some(),
+        "UNAUTHENTICATED on root operation verification must record revocation"
+    );
+
+    let bad_view = OpStoreService::read_view(&proxy, root_view_req(Some("Bearer bad-view-jwt")))
+        .await
+        .expect_err("invalid token must not receive synthetic root view");
+    assert_eq!(bad_view.code(), tonic::Code::Unauthenticated);
+    assert_eq!(cache.stats().upstream_rpcs, 2);
+    let bad_view_key = (
+        normalize_cache_upstream_url(&url),
+        fingerprint_auth_header(Some("Bearer bad-view-jwt")),
+    );
+    assert!(
+        proxy
+            .inner
+            .verified_callers
+            .lock()
+            .unwrap()
+            .revoked_epochs
+            .peek(&bad_view_key)
+            .is_some(),
+        "UNAUTHENTICATED on root view verification must record revocation"
+    );
+
+    // 2. Valid bearer tokens verify upstream on the first call, then return synthetically on
+    //    the second call with zero additional upstream RPCs.
+    let op_first = OpStoreService::read_operation(&proxy, root_op_req(Some("Bearer valid-op-jwt")))
+        .await
+        .unwrap()
+        .into_inner()
+        .operation
+        .unwrap();
+    assert_eq!(op_first.view_id, ROOT_VIEW_ID_BYTES);
+    assert_eq!(mock.state.lock().unwrap().read_op_calls, 1);
+    assert_eq!(cache.stats().upstream_rpcs, 3);
+
+    let l1_before_op = cache.stats().l1_hits;
+    let op_second =
+        OpStoreService::read_operation(&proxy, root_op_req(Some("Bearer valid-op-jwt")))
+            .await
+            .unwrap()
+            .into_inner()
+            .operation
+            .unwrap();
+    assert_eq!(op_second.view_id, ROOT_VIEW_ID_BYTES);
+    assert_eq!(
+        mock.state.lock().unwrap().read_op_calls,
+        1,
+        "verified caller must hit synthetic root operation fast path"
+    );
+    assert_eq!(cache.stats().upstream_rpcs, 3);
+    assert_eq!(cache.stats().l1_hits, l1_before_op + 1);
+
+    let view_first =
+        OpStoreService::read_view(&proxy, root_view_req(Some("Bearer valid-view-jwt")))
+            .await
+            .unwrap()
+            .into_inner();
+    assert_eq!(view_first.view_id, ROOT_VIEW_ID_BYTES);
+    assert_eq!(
+        view_first.view.unwrap().head_ids,
+        vec![ROOT_COMMIT_ID_BYTES.to_vec()]
+    );
+    assert_eq!(mock.state.lock().unwrap().read_view_calls, 1);
+    assert_eq!(cache.stats().upstream_rpcs, 4);
+
+    let l1_before_view = cache.stats().l1_hits;
+    let view_second =
+        OpStoreService::read_view(&proxy, root_view_req(Some("Bearer valid-view-jwt")))
+            .await
+            .unwrap()
+            .into_inner();
+    assert_eq!(view_second.view_id, ROOT_VIEW_ID_BYTES);
+    assert_eq!(
+        view_second.view.unwrap().head_ids,
+        vec![ROOT_COMMIT_ID_BYTES.to_vec()]
+    );
+    assert_eq!(
+        mock.state.lock().unwrap().read_view_calls,
+        1,
+        "verified caller must hit synthetic root view fast path"
+    );
+    assert_eq!(cache.stats().upstream_rpcs, 4);
+    assert_eq!(cache.stats().l1_hits, l1_before_view + 1);
+
+    // Revoking both tokens evicts them so subsequent synthetic root reads fail closed.
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.caller_headers.remove("Bearer valid-op-jwt");
+        st.caller_headers.remove("Bearer valid-view-jwt");
+    }
+    for tok in ["Bearer valid-op-jwt", "Bearer valid-view-jwt"] {
+        let err = OpStoreService::get_op_heads(
+            &proxy,
+            req_with_upstream(
+                GetOpHeadsRequest {
+                    repo_id: "repo-root".to_string(),
+                },
+                &url,
+                Some(tok),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+    let rpcs_before_revoked = cache.stats().upstream_rpcs;
+    assert_eq!(
+        OpStoreService::read_operation(&proxy, root_op_req(Some("Bearer valid-op-jwt")))
+            .await
+            .expect_err("revoked token must not hit synthetic root operation fast path")
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    assert_eq!(cache.stats().upstream_rpcs, rpcs_before_revoked + 1);
+    assert_eq!(
+        OpStoreService::read_view(&proxy, root_view_req(Some("Bearer valid-view-jwt")))
+            .await
+            .expect_err("revoked token must not hit synthetic root view fast path")
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    assert_eq!(cache.stats().upstream_rpcs, rpcs_before_revoked + 2);
+
+    // 3. Unauthenticated (NoAuth) requests still bypass upstream immediately.
+    let no_auth_mock = MockUpstream::default();
+    let no_auth_url = spawn_mock_upstream(no_auth_mock.clone()).await;
+    let no_auth_dir = tempfile::tempdir().unwrap();
+    let no_auth_cache =
+        Arc::new(TwoTierCache::new(no_auth_dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let no_auth_proxy = DaemonProxy::new(
+        Arc::clone(&no_auth_cache),
+        Arc::new(UpstreamPool::new(None)),
+        None,
+    );
+    let no_auth_op = OpStoreService::read_operation(
+        &no_auth_proxy,
+        req_with_upstream(
+            ReadOperationRequest {
+                repo_id: "repo-no-auth".to_string(),
+                operation_id: ROOT_OPERATION_ID_BYTES.to_vec(),
+            },
+            &no_auth_url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .operation
+    .unwrap();
+    assert_eq!(no_auth_op.view_id, ROOT_VIEW_ID_BYTES);
+
+    let no_auth_view = OpStoreService::read_view(
+        &no_auth_proxy,
+        req_with_upstream(
+            ReadViewRequest {
+                repo_id: "repo-no-auth".to_string(),
+                view_id: ROOT_VIEW_ID_BYTES.to_vec(),
+            },
+            &no_auth_url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(no_auth_view.view_id, ROOT_VIEW_ID_BYTES);
+    assert_eq!(
+        no_auth_view.view.unwrap().head_ids,
+        vec![ROOT_COMMIT_ID_BYTES.to_vec()]
+    );
+    assert_eq!(no_auth_mock.state.lock().unwrap().read_op_calls, 0);
+    assert_eq!(no_auth_mock.state.lock().unwrap().read_view_calls, 0);
+    assert_eq!(no_auth_cache.stats().upstream_rpcs, 0);
+    assert_eq!(no_auth_cache.stats().l1_hits, 2);
+}

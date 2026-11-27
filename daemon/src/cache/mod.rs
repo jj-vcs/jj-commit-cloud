@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Two-tier (L1 byte-bounded memory LRU + optional L2 local disk CAS) immutable object cache
-//! with `(upstream_url, namespace_id, caller_auth_fingerprint)` scoping and singleflight.
+//! with `(upstream_url, namespace_id, caller_isolation_key)` scoping and singleflight.
 //!
 //! # Authority and Crash-Safety Ordering
 //! When L2 disk CAS is enabled, shared `Tree`, `Symlink`, and `File` payloads
@@ -182,13 +182,17 @@ impl From<std::io::Error> for CacheRangeError {
     }
 }
 
-fn normalize_cache_upstream_url(upstream_url: &str) -> String {
+pub(crate) fn normalize_cache_upstream_url(upstream_url: &str) -> String {
     crate::upstream::normalize_origin(upstream_url).unwrap_or_else(|_| {
         upstream_url
             .trim()
             .trim_end_matches('/')
             .to_ascii_lowercase()
     })
+}
+
+pub(crate) fn is_valid_id(id_bytes: &[u8]) -> bool {
+    is_valid_object_id(id_bytes)
 }
 
 fn namespace_scope_hex(normalized_url: &str, namespace_id: &str) -> String {
@@ -200,7 +204,7 @@ fn namespace_scope_hex(normalized_url: &str, namespace_id: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Logical `(upstream_url, namespace_id, caller_auth_fingerprint)` isolation boundary
+/// Logical `(upstream_url, namespace_id, caller_isolation_key)` isolation boundary
 /// for cached lookups.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheScope {
@@ -225,9 +229,33 @@ impl CacheScope {
         namespace_id: impl AsRef<str>,
         auth_header: Option<&str>,
     ) -> Self {
+        let auth_fingerprint = fingerprint_auth_header(auth_header);
+        Self::from_caller_digest(upstream_url, namespace_id, auth_fingerprint)
+    }
+
+    /// Builds a [`CacheScope`] isolated by a server-verified stable caller key (64-char
+    /// lowercase hex SHA-256 from `x-jj-cc-caller-key`), domain-separated from raw
+    /// `Authorization`-header fingerprints so rotating OIDC / Kubernetes tokens for the same
+    /// verified principal share warm L1/L2 entries and authorization markers.
+    pub fn new_with_verified_caller(
+        upstream_url: impl AsRef<str>,
+        namespace_id: impl AsRef<str>,
+        verified_caller_key_hex: &str,
+    ) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"verified-caller-v1:");
+        hasher.update(verified_caller_key_hex.as_bytes());
+        let caller_digest: [u8; 32] = hasher.finalize().into();
+        Self::from_caller_digest(upstream_url, namespace_id, caller_digest)
+    }
+
+    fn from_caller_digest(
+        upstream_url: impl AsRef<str>,
+        namespace_id: impl AsRef<str>,
+        caller_digest: [u8; 32],
+    ) -> Self {
         let normalized_url = normalize_cache_upstream_url(upstream_url.as_ref());
         let namespace = namespace_id.as_ref().to_string();
-        let auth_fingerprint = fingerprint_auth_header(auth_header);
         let namespace_hex = namespace_scope_hex(&normalized_url, &namespace);
 
         let mut scope_hasher = Sha256::new();
@@ -235,7 +263,7 @@ impl CacheScope {
         scope_hasher.update(normalized_url.as_bytes());
         scope_hasher.update((namespace.len() as u64).to_be_bytes());
         scope_hasher.update(namespace.as_bytes());
-        scope_hasher.update(auth_fingerprint);
+        scope_hasher.update(caller_digest);
         let scope_hex = hex::encode(scope_hasher.finalize());
         let upstream_hex = hex::encode(sha256_bytes(normalized_url.as_bytes()));
         Self {
@@ -341,10 +369,10 @@ pub struct TwoTierCache {
     inner: Arc<CacheInner>,
 }
 
-fn fingerprint_auth_header(auth_header: Option<&str>) -> [u8; 32] {
+pub(crate) fn fingerprint_auth_header(auth_header: Option<&str>) -> [u8; 32] {
     match auth_header.map(str::trim).filter(|s| !s.is_empty()) {
         Some(trimmed) => {
-            // Match `server/src/auth.rs`: split strictly on ASCII space `' '` and normalize
+            // Match `server/src/auth/bearer.rs`: split strictly on ASCII space `' '` and normalize
             // scheme casing and extra spaces only for the `Bearer` scheme so rejected headers
             // such as `"Bearer\t<token>"` never collide with `"Bearer <token>"`.
             let normalized = match trimmed.split_once(' ') {
@@ -606,6 +634,31 @@ impl TwoTierCache {
         }
     }
 
+    /// Persists an upstream-fetched payload into L2/L1 (without incrementing
+    /// `write_through_objects`), skipping all writes if `purge_epoch` advanced since
+    /// `expected_epoch`.
+    pub async fn put_fetched_if_epoch_async(
+        &self,
+        scope: CacheScope,
+        kind: ObjectKind,
+        id_bytes: Vec<u8>,
+        payload: Bytes,
+        expected_epoch: Option<u64>,
+    ) {
+        self.touch_activity();
+        if !is_valid_object_id(&id_bytes) {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            inner.insert_verified_with_epoch(&scope, kind, &id_bytes, &payload, expected_epoch);
+        })
+        .await
+        {
+            tracing::warn!("cache fetched write task failed: {err}");
+        }
+    }
+
     pub fn lookup_cached(
         &self,
         scope: &CacheScope,
@@ -720,7 +773,15 @@ impl TwoTierCache {
         let fetched = match fetch_fn().await {
             Ok(fetched) => fetched,
             Err(err) => {
-                guard.publish_err(&err);
+                if err.code() == tonic::Code::Unauthenticated {
+                    // Do not broadcast `UNAUTHENTICATED` to coalesced waiters: a sibling waiter
+                    // may hold a newly rotated valid token mapping to the same verified caller
+                    // key. Dropping `guard` without publishing lets waiters promote and retry
+                    // upstream with their own credential.
+                    drop(guard);
+                } else {
+                    guard.publish_err(&err);
+                }
                 return Err(err);
             }
         };

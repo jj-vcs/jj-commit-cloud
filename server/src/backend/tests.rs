@@ -303,7 +303,8 @@ async fn test_shared_project_object_rpcs_accept_both_project_id_and_repo_id() {
 
 #[tokio::test]
 async fn test_backend_validates_identifiers_digests_copy_id_and_symlink_nul() {
-    let svc = make_service();
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = CommitCloudBackendService::new(store.clone());
     svc.register_project(Request::new(RegisterProjectRequest {
         project_id: Some("valid-proj".to_string()),
         name: None,
@@ -345,7 +346,7 @@ async fn test_backend_validates_identifiers_digests_copy_id_and_symlink_nul() {
     assert_eq!(nul_write.code(), tonic::Code::InvalidArgument);
 
     let corrupted_id = vec![0x99; 20];
-    svc.store
+    store
         .metadata()
         .put_symlink("valid-proj", &corrupted_id, "bad\0target")
         .await
@@ -1124,7 +1125,8 @@ async fn spawn_backend_client(
 
 #[tokio::test]
 async fn test_write_file_stream_uploads_validation_and_empty_chunk_guards() {
-    let svc = make_service();
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = CommitCloudBackendService::new(store.clone());
     svc.register_project(Request::new(RegisterProjectRequest {
         project_id: Some("proj-stream".to_string()),
         name: None,
@@ -1165,8 +1167,7 @@ async fn test_write_file_stream_uploads_validation_and_empty_chunk_guards() {
         .unwrap()
         .into_inner();
     assert_eq!(ok_resp.file_id, expected_hash);
-    let stored = svc
-        .store
+    let stored = store
         .get_file_range("proj-stream", &expected_hash, 0, None)
         .await
         .unwrap();
@@ -1361,7 +1362,8 @@ async fn test_write_file_stream_uploads_validation_and_empty_chunk_guards() {
 
 #[tokio::test]
 async fn test_resolve_commit_prefix_rpc_outcomes_and_validation() {
-    let svc = make_service();
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = CommitCloudBackendService::new(store.clone());
     svc.register_project(Request::new(RegisterProjectRequest {
         project_id: Some("proj-cid-prefix".to_string()),
         name: None,
@@ -1378,7 +1380,7 @@ async fn test_resolve_commit_prefix_rpc_outcomes_and_validation() {
     for cid in [&c1, &c2] {
         let mut commit = base_commit();
         commit.commit_id = cid.clone();
-        svc.store
+        store
             .put_commit("proj-cid-prefix", cid, &commit)
             .await
             .unwrap();
