@@ -56,8 +56,13 @@ package commit_cloud.workspace;
 //   `existed = false` when `(repo_id, workspace_name)` or `repo_id` is absent.
 //
 // Status Codes:
-// - `UNAUTHENTICATED`: Server requires Bearer authentication and request
-//   metadata lacks a valid `authorization: Bearer <token>` header.
+// - `UNAUTHENTICATED`: Server requires authentication (static Bearer token,
+//   OIDC JWT, or Kubernetes `TokenReview`) and request metadata lacks a valid
+//   `authorization: Bearer <token>` credential.
+// - `PERMISSION_DENIED`: Authenticated caller is not permitted to invoke the
+//   method (for example a `worker-for-actor` credential calling a mutating
+//   RPC, or an OIDC actor targeting a disallowed `repo_id` when actor suffix
+//   enforcement is enabled).
 // - `NOT_FOUND`: `repo_id` is unregistered on `GetWorkspace`, `UpdateWorkspace`,
 //   `ListWorkspaces`, or `CheckWorkingCopyChanges`, or `CheckWorkingCopyChanges`
 //   targets an unknown workspace or commit. `GetWorkspace` returns `OK` with
@@ -90,6 +95,9 @@ package commit_cloud.workspace;
 // - `ABORTED`: `UpdateWorkspace` specified `expected_operation_id`, and the
 //   persisted workspace record neither matched `expected_operation_id` nor
 //   equaled the normalized target `WorkspaceState` (including `user`).
+// - `UNAVAILABLE`: Transient storage or authentication backend (OIDC
+//   discovery/JWKS or Kubernetes `TokenReview`) unavailability; callers may
+//   safely retry idempotent RPCs.
 service WorkspaceService {
   // Reads persisted workspace checkout metadata for `(repo_id, workspace_name)`.
   // Returns `OK` with `workspace = None` when absent.

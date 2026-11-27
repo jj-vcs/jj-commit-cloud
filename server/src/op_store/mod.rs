@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! gRPC `OpStoreService` implementation backed by [`CompositeStore`].
+//! gRPC `OpStoreService` implementation backed by [`CompositeStore`] via [`AuthorizedStoreFactory`].
 //!
 //! # Authority and Crash-Safety Ordering
-//! Clients write `View` objects (`WriteView`) before referencing them in `Operation`
-//! nodes (`WriteOperation`), and persist `Operation` nodes before advancing repository
-//! heads via `UpdateOpHeads`. `CompositeStore` enforces these dependencies before
-//! exposing new operation heads to readers.
+//! Every RPC handler obtains a request-scoped [`AuthorizedStore`](crate::auth::AuthorizedStore)
+//! from [`AuthorizedStoreFactory`] before touching storage, enforcing OIDC actor repository-suffix
+//! policy on all repository-scoped mutations. Clients write `View` objects (`WriteView`) before
+//! referencing them in `Operation` nodes (`WriteOperation`), and persist `Operation` nodes before
+//! advancing repository heads via `UpdateOpHeads`. `CompositeStore` enforces these dependencies
+//! before exposing new operation heads to readers.
 //!
 //! # Concurrency and Merge Invariants
 //! `UpdateOpHeads` delegates to `MetadataStore::update_op_heads` in an atomic
@@ -37,10 +39,10 @@ use tracing::info;
 use cc_common::op_store::op_store_service_server::OpStoreService;
 use cc_common::op_store::*;
 
+use crate::auth::AuthorizedStoreFactory;
 use crate::backend::{validate_digest_len, validate_identifier};
 use crate::hash_utils::{hash_operation, hash_view};
 use crate::metrics::ServerMetrics;
-use crate::reconcile_op_heads::reconcile_repo_op_heads_proto_with_metrics;
 use crate::store::{CompositeStore, IdPrefixResolution};
 
 fn validate_ref_target(
@@ -169,7 +171,7 @@ fn validate_operation(op: &Operation) -> Result<(), tonic::Status> {
 
 #[derive(Clone)]
 pub struct CommitCloudOpStoreService {
-    store: Arc<CompositeStore>,
+    authorizer: AuthorizedStoreFactory,
     metrics: ServerMetrics,
 }
 
@@ -179,7 +181,22 @@ impl CommitCloudOpStoreService {
     }
 
     pub fn with_metrics(store: Arc<CompositeStore>, metrics: ServerMetrics) -> Self {
-        Self { store, metrics }
+        Self::with_authorized_store(AuthorizedStoreFactory::new(store), metrics)
+    }
+
+    pub fn with_authorized_store(
+        authorizer: AuthorizedStoreFactory,
+        metrics: ServerMetrics,
+    ) -> Self {
+        Self {
+            authorizer,
+            metrics,
+        }
+    }
+
+    pub fn with_actor_repo_suffix_enforcement(mut self, enforce: bool) -> Self {
+        self.authorizer = self.authorizer.with_actor_repo_suffix_enforcement(enforce);
+        self
     }
 }
 
@@ -189,6 +206,7 @@ impl OpStoreService for CommitCloudOpStoreService {
         &self,
         request: tonic::Request<ReadOperationRequest>,
     ) -> Result<tonic::Response<ReadOperationResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.repo_id, "repo_id")?;
         validate_digest_len(
@@ -202,11 +220,7 @@ impl OpStoreService for CommitCloudOpStoreService {
             req.repo_id
         );
 
-        if let Some(op) = self
-            .store
-            .get_operation(&req.repo_id, &req.operation_id)
-            .await?
-        {
+        if let Some(op) = store.get_operation(&req.repo_id, &req.operation_id).await? {
             return Ok(tonic::Response::new(ReadOperationResponse {
                 operation: Some(op),
             }));
@@ -245,8 +259,10 @@ impl OpStoreService for CommitCloudOpStoreService {
         &self,
         request: tonic::Request<WriteOperationRequest>,
     ) -> Result<tonic::Response<WriteOperationResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         validate_identifier(&req.repo_id, "repo_id")?;
+        store.ensure_repo_write_authorized(&req.repo_id)?;
         let op = req.operation.ok_or_else(|| {
             tonic::Status::invalid_argument("request should have contained an operation object")
         })?;
@@ -254,7 +270,7 @@ impl OpStoreService for CommitCloudOpStoreService {
 
         info!("Writing operation for repo: {}", req.repo_id);
         let op_id = hash_operation(&op).map_err(tonic::Status::invalid_argument)?;
-        self.store.put_operation(&req.repo_id, &op_id, &op).await?;
+        store.put_operation(&req.repo_id, &op_id, &op).await?;
 
         Ok(tonic::Response::new(WriteOperationResponse {
             operation_id: op_id,
@@ -265,10 +281,10 @@ impl OpStoreService for CommitCloudOpStoreService {
         &self,
         request: tonic::Request<ResolveOperationPrefixRequest>,
     ) -> Result<tonic::Response<ResolveOperationPrefixResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.repo_id, "repo_id")?;
-        let resolution = self
-            .store
+        let resolution = store
             .resolve_operation_prefix(&req.repo_id, &req.hex_prefix)
             .await?;
 
@@ -295,6 +311,7 @@ impl OpStoreService for CommitCloudOpStoreService {
         &self,
         request: tonic::Request<ReadViewRequest>,
     ) -> Result<tonic::Response<ReadViewResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.repo_id, "repo_id")?;
         validate_digest_len(&req.view_id, cc_common::VIEW_ID_LENGTH, "view_id")?;
@@ -304,7 +321,7 @@ impl OpStoreService for CommitCloudOpStoreService {
             req.repo_id
         );
 
-        if let Some(v) = self.store.get_view(&req.repo_id, &req.view_id).await? {
+        if let Some(v) = store.get_view(&req.repo_id, &req.view_id).await? {
             return Ok(tonic::Response::new(ReadViewResponse {
                 view_id: req.view_id,
                 view: Some(v),
@@ -335,8 +352,10 @@ impl OpStoreService for CommitCloudOpStoreService {
         &self,
         request: tonic::Request<WriteViewRequest>,
     ) -> Result<tonic::Response<WriteViewResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         validate_identifier(&req.repo_id, "repo_id")?;
+        store.ensure_repo_write_authorized(&req.repo_id)?;
         let view = req.view.ok_or_else(|| {
             tonic::Status::invalid_argument("request should have contained a view object")
         })?;
@@ -344,7 +363,7 @@ impl OpStoreService for CommitCloudOpStoreService {
 
         info!("Writing view for repo: {}", req.repo_id);
         let view_id = hash_view(&view).map_err(tonic::Status::invalid_argument)?;
-        self.store.put_view(&req.repo_id, &view_id, &view).await?;
+        store.put_view(&req.repo_id, &view_id, &view).await?;
 
         Ok(tonic::Response::new(WriteViewResponse { view_id }))
     }
@@ -353,10 +372,11 @@ impl OpStoreService for CommitCloudOpStoreService {
         &self,
         request: tonic::Request<GetOpHeadsRequest>,
     ) -> Result<tonic::Response<GetOpHeadsResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.repo_id, "repo_id")?;
         info!("Get op heads for repo: {}", req.repo_id);
-        let heads = self.store.get_op_heads(&req.repo_id).await?;
+        let heads = store.get_op_heads(&req.repo_id).await?;
         Ok(tonic::Response::new(GetOpHeadsResponse {
             op_head_ids: heads,
         }))
@@ -366,8 +386,10 @@ impl OpStoreService for CommitCloudOpStoreService {
         &self,
         request: tonic::Request<UpdateOpHeadsRequest>,
     ) -> Result<tonic::Response<UpdateOpHeadsResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         validate_identifier(&req.repo_id, "repo_id")?;
+        store.ensure_repo_write_authorized(&req.repo_id)?;
         validate_digest_len(
             &req.new_op_head_id,
             cc_common::OPERATION_ID_LENGTH,
@@ -382,8 +404,7 @@ impl OpStoreService for CommitCloudOpStoreService {
             validate_digest_len(old_id, cc_common::OPERATION_ID_LENGTH, "old_op_head_ids")?;
         }
         info!("Update op heads for repo: {}", req.repo_id);
-        let current_heads = self
-            .store
+        let current_heads = store
             .update_op_heads(&req.repo_id, &req.old_op_head_ids, &req.new_op_head_id)
             .await?;
 
@@ -396,15 +417,13 @@ impl OpStoreService for CommitCloudOpStoreService {
         &self,
         request: tonic::Request<ReconcileOpHeadsRequest>,
     ) -> Result<tonic::Response<ReconcileOpHeadsResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         validate_identifier(&req.repo_id, "repo_id")?;
         info!("Reconcile op heads for repo: {}", req.repo_id);
-        let response = reconcile_repo_op_heads_proto_with_metrics(
-            self.store.clone(),
-            &req.repo_id,
-            Some(&self.metrics),
-        )
-        .await?;
+        let response = store
+            .reconcile_op_heads(&req.repo_id, Some(&self.metrics))
+            .await?;
         Ok(tonic::Response::new(response))
     }
 
@@ -412,8 +431,10 @@ impl OpStoreService for CommitCloudOpStoreService {
         &self,
         request: tonic::Request<PublishOperationRequest>,
     ) -> Result<tonic::Response<PublishOperationResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         validate_identifier(&req.repo_id, "repo_id")?;
+        store.ensure_repo_write_authorized(&req.repo_id)?;
         for old_id in &req.old_op_head_ids {
             validate_digest_len(old_id, cc_common::OPERATION_ID_LENGTH, "old_op_head_ids")?;
         }
@@ -436,8 +457,7 @@ impl OpStoreService for CommitCloudOpStoreService {
         validate_operation(&operation)?;
 
         let operation_id = hash_operation(&operation).map_err(tonic::Status::invalid_argument)?;
-        let current_op_head_ids = self
-            .store
+        let current_op_head_ids = store
             .publish_operation(
                 &req.repo_id,
                 &view_id,

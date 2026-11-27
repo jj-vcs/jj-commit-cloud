@@ -32,8 +32,13 @@ package commit_cloud.backend;
 //   before `WriteCommit`.
 //
 // Status Codes:
-// - `UNAUTHENTICATED`: Server requires Bearer authentication and request
-//   metadata lacks a valid `authorization: Bearer <token>` header.
+// - `UNAUTHENTICATED`: Server requires authentication (static Bearer token,
+//   OIDC JWT, or Kubernetes `TokenReview`) and request metadata lacks a valid
+//   `authorization: Bearer <token>` credential.
+// - `PERMISSION_DENIED`: Authenticated caller is not permitted to invoke the
+//   method (for example a `worker-for-actor` credential calling a mutating
+//   RPC, or an OIDC actor targeting a disallowed `repo_id` when actor suffix
+//   enforcement is enabled).
 // - `ALREADY_EXISTS`: `RegisterRepository` specifies a `repo_id` that is
 //   already registered under a different `project_id`.
 // - `NOT_FOUND`: `project_id` is unregistered, or the requested object digest
@@ -56,7 +61,8 @@ package commit_cloud.backend;
 // - `RESOURCE_EXHAUSTED`: `WriteFileStream` upload exceeds the server's maximum
 //   blob size (512 MiB).
 // - `DATA_LOSS`: Stored symlink bytes are not valid UTF-8 or contain NUL bytes.
-// - `UNAVAILABLE`: Transient storage or backend unavailability (including
+// - `UNAVAILABLE`: Transient storage, authentication backend (OIDC discovery/
+//   JWKS or Kubernetes `TokenReview`), or backend unavailability (including
 //   `DeleteRepository` exceeding its per-call batch cap under sustained
 //   concurrent writes); callers may safely retry idempotent RPCs.
 // - `UNIMPLEMENTED`: Requested option or repository `HashAlgorithm` is not yet
@@ -215,8 +221,10 @@ message RegisterRepositoryRequest {
   // `repo_id` when empty so standalone repositories remain isolated.
   string project_id = 1;
   // Optional explicit repository ID; if omitted (`None`), the server allocates
-  // a new UUIDv4. Setting `Some("")` or whitespace-only returns
-  // `INVALID_ARGUMENT`.
+  // a new UUIDv4 (except when actor repository suffix enforcement is enabled
+  // for an OIDC actor caller, which requires an explicit `repo_id` and returns
+  // `INVALID_ARGUMENT` when omitted). Setting `Some("")` or whitespace-only
+  // returns `INVALID_ARGUMENT`.
   optional string repo_id = 2;
   // Optional human-readable repository alias.
   optional string name = 3;
@@ -292,7 +300,15 @@ message Commit {
   // per commit) and values are 1 to 64 bytes (20 bytes for `git-sha1`, 32
   // bytes for `git-sha256`). Servers enforce key and digest format validation,
   // while secondary-index cross-commit uniqueness across
-  // `(project_id, key, external_id)` is planned for post-M1.
+  // `(project_id, key, external_id)` is planned for post-M1. The keys
+  // `actor-sub` and `actor-uid` are server-managed provenance fields (UTF-8,
+  // 1..=256 bytes, no ASCII control characters) stamped from verified OIDC or
+  // Kubernetes `TokenReview` identities on `WriteCommit` and stripped or
+  // overwritten regardless of client input. Because commits are immutable
+  // content-addressed inserts, `actor-sub` and `actor-uid` record the first
+  // uploader (when authenticated via OIDC or Kubernetes `TokenReview`; later
+  // duplicate uploads of identical commit bytes keep the existing stored copy,
+  // and static-token or unauthenticated first uploads omit attribution).
   map<string, bytes> external_ids = 12;
 }
 

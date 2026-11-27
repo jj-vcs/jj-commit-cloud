@@ -16,14 +16,16 @@ use tonic::{Code, Request};
 
 use super::*;
 
-fn make_service() -> CommitCloudOpStoreService {
-    CommitCloudOpStoreService::new(Arc::new(CompositeStore::in_memory()))
+fn make_service_with_store() -> (Arc<CompositeStore>, CommitCloudOpStoreService) {
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = CommitCloudOpStoreService::new(store.clone());
+    (store, svc)
 }
 
 #[tokio::test]
 async fn test_op_store_validates_identifiers_digests_views_and_operations() {
-    let svc = make_service();
-    svc.store
+    let (store, svc) = make_service_with_store();
+    store
         .register_repo_in_project("op-repo", Some("op-proj"), None)
         .await
         .unwrap();
@@ -333,15 +335,15 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
 
 #[tokio::test]
 async fn test_op_store_dependency_checks_reject_missing_commits_parents_and_views() {
-    let svc = make_service();
-    svc.store
+    let (store, svc) = make_service_with_store();
+    store
         .register_repo_in_project("dep-repo", Some("dep-proj"), None)
         .await
         .unwrap();
 
     let missing_commit = vec![0xab; cc_common::COMMIT_ID_LENGTH];
     let existing_commit = vec![0x11; cc_common::COMMIT_ID_LENGTH];
-    svc.store
+    store
         .put_commit(
             "dep-proj",
             &existing_commit,
@@ -656,8 +658,8 @@ async fn test_publish_operation_superseded_retry_does_not_resurrect_old_head() {
 
 #[tokio::test]
 async fn test_resolve_operation_prefix_rpc_outcomes_and_validation() {
-    let svc = make_service();
-    svc.store
+    let (store, svc) = make_service_with_store();
+    store
         .register_repo_in_project("op-prefix-repo", Some("op-prefix-proj"), None)
         .await
         .unwrap();
@@ -678,11 +680,11 @@ async fn test_resolve_operation_prefix_rpc_outcomes_and_validation() {
     let mut op_b = vec![0x00; cc_common::OPERATION_ID_LENGTH];
     op_b[0] = 0xab;
     op_b[1] = 0x20;
-    svc.store
+    store
         .put_operation("op-prefix-repo", &op_a, &make_op("op-a"))
         .await
         .unwrap();
-    svc.store
+    store
         .put_operation("op-prefix-repo", &op_b, &make_op("op-b"))
         .await
         .unwrap();
@@ -763,8 +765,8 @@ async fn test_resolve_operation_prefix_rpc_outcomes_and_validation() {
 
 #[tokio::test]
 async fn test_update_op_heads_rejects_root_operation_id_as_new_head() {
-    let svc = make_service();
-    svc.store
+    let (store, svc) = make_service_with_store();
+    store
         .register_repo_in_project("root-guard-repo", Some("root-guard-proj"), None)
         .await
         .unwrap();

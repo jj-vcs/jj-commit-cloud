@@ -35,9 +35,10 @@ use futures::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
 use super::{
-    ActiveRpcGuard, DaemonProxy, STREAM_CHANNEL_CAPACITY, backend_client, validate_optional_path,
+    ActiveRpcGuard, DaemonProxy, ResolvedScope, STREAM_CHANNEL_CAPACITY, backend_client,
+    validate_optional_path,
 };
-use crate::cache::{CacheRangeError, CacheScope, ObjectKind};
+use crate::cache::{CacheRangeError, ObjectKind};
 use crate::upstream::extract_auth_header;
 
 pub(super) type DaemonReadFileStream =
@@ -78,7 +79,12 @@ impl Stream for WriteFileChunkStream {
 enum ReadFileStreamSource {
     Cached(tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>),
     Upstream(tokio::sync::mpsc::Receiver<Result<ReadFileResponse, Status>>),
-    UpstreamPassthrough(Box<Streaming<ReadFileResponse>>),
+    UpstreamPassthrough {
+        stream: Box<Streaming<ReadFileResponse>>,
+        proxy: DaemonProxy,
+        target_url: String,
+        auth_header: Option<String>,
+    },
 }
 
 struct TrackedReadFileStream {
@@ -112,17 +118,27 @@ impl Stream for TrackedReadFileStream {
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             },
-            ReadFileStreamSource::UpstreamPassthrough(stream) => {
-                match Pin::new(stream.as_mut()).poll_next(cx) {
-                    Poll::Ready(Some(Ok(resp))) => {
-                        this.active.cache.touch_activity();
-                        Poll::Ready(Some(Ok(resp)))
-                    }
-                    Poll::Ready(Some(Err(status))) => Poll::Ready(Some(Err(status))),
-                    Poll::Ready(None) => Poll::Ready(None),
-                    Poll::Pending => Poll::Pending,
+            ReadFileStreamSource::UpstreamPassthrough {
+                stream,
+                proxy,
+                target_url,
+                auth_header,
+            } => match Pin::new(stream.as_mut()).poll_next(cx) {
+                Poll::Ready(Some(Ok(resp))) => {
+                    this.active.cache.touch_activity();
+                    Poll::Ready(Some(Ok(resp)))
                 }
-            }
+                Poll::Ready(Some(Err(status))) => {
+                    proxy.evict_caller_on_unauthenticated(
+                        target_url,
+                        auth_header.as_deref(),
+                        &status,
+                    );
+                    Poll::Ready(Some(Err(status)))
+                }
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
         }
     }
 }
@@ -135,29 +151,46 @@ impl DaemonProxy {
         let active = self.begin_rpc(request.metadata())?;
         let meta = request.metadata().clone();
         let req = request.into_inner();
-        let scope = self.scope_for(&meta, &req.project_id)?;
+        let resolved = self.resolve_scope_for(&meta, &req.project_id)?;
         validate_optional_path(&req.path)?;
         let offset = req.offset;
         let max_bytes = req.max_bytes;
 
-        if let Some(rx) = self
-            .inner
-            .cache
-            .read_cached_file_range(&scope, &req.file_id, offset, max_bytes)
-            .await
-            .map_err(|e| match e {
-                CacheRangeError::OffsetOutOfRange { .. } => Status::out_of_range(e.to_string()),
-                CacheRangeError::Io(io_err) => {
-                    Status::internal(format!("local L2 cache read error: {io_err}"))
+        let (target_url, auth_header) = match resolved {
+            ResolvedScope::Verified {
+                scope,
+                target_url,
+                auth_header,
+                ..
+            } => {
+                if let Some(rx) = self
+                    .inner
+                    .cache
+                    .read_cached_file_range(&scope, &req.file_id, offset, max_bytes)
+                    .await
+                    .map_err(|e| match e {
+                        CacheRangeError::OffsetOutOfRange { .. } => {
+                            Status::out_of_range(e.to_string())
+                        }
+                        CacheRangeError::Io(io_err) => {
+                            Status::internal(format!("local L2 cache read error: {io_err}"))
+                        }
+                    })?
+                {
+                    self.maybe_flush_stats();
+                    return Ok(Response::new(Box::pin(TrackedReadFileStream {
+                        source: ReadFileStreamSource::Cached(rx),
+                        active,
+                    })));
                 }
-            })?
-        {
-            self.maybe_flush_stats();
-            return Ok(Response::new(Box::pin(TrackedReadFileStream {
-                source: ReadFileStreamSource::Cached(rx),
-                active,
-            })));
-        }
+                (target_url, auth_header)
+            }
+            ResolvedScope::NeedsVerification {
+                target_url,
+                auth_header,
+                ..
+            } => (target_url, Some(auth_header)),
+        };
 
         // Ranged cold miss: forward the caller's exact `(offset, max_bytes)` directly to upstream
         // rather than downloading and buffering the entire file.
@@ -167,10 +200,33 @@ impl DaemonProxy {
             self.inner.cache.record_miss();
             self.inner.cache.record_upstream_rpc();
             let mut client = backend_client(channel);
-            let upstream_stream = client.read_file(out).await?.into_inner();
+            let auth_snap = self.capture_auth_snapshot();
+            let resp = match client.read_file(out).await {
+                Ok(resp) => resp,
+                Err(status) => {
+                    self.evict_caller_on_unauthenticated(
+                        &target_url,
+                        auth_header.as_deref(),
+                        &status,
+                    );
+                    return Err(status);
+                }
+            };
+            self.record_upstream_caller(
+                &target_url,
+                auth_header.as_deref(),
+                resp.metadata(),
+                auth_snap,
+            );
+            let upstream_stream = resp.into_inner();
             self.maybe_flush_stats();
             return Ok(Response::new(Box::pin(TrackedReadFileStream {
-                source: ReadFileStreamSource::UpstreamPassthrough(Box::new(upstream_stream)),
+                source: ReadFileStreamSource::UpstreamPassthrough {
+                    stream: Box::new(upstream_stream),
+                    proxy: self.clone(),
+                    target_url,
+                    auth_header,
+                },
                 active,
             })));
         }
@@ -178,6 +234,7 @@ impl DaemonProxy {
         // Full cold miss: stream chunks straight to the client while teeing into RAM up to
         // `MAX_L1_OBJECT_BYTES`, spilling to L2 disk staging up to `max_l2_object_bytes`, and
         // continuing pass-through with no hard size cap above that.
+        let project_id = req.project_id.clone();
         let file_id = req.file_id.clone();
         // Capture `purge_epoch` before dialing upstream so any `DeleteRepository` purge that
         // completes while `ReadFile` is in flight prevents resurrecting authorization markers.
@@ -187,7 +244,22 @@ impl DaemonProxy {
         self.inner.cache.record_miss();
         self.inner.cache.record_upstream_rpc();
         let mut client = backend_client(channel);
-        let mut upstream_stream = client.read_file(out).await?.into_inner();
+        let auth_snap = self.capture_auth_snapshot();
+        let resp = match client.read_file(out).await {
+            Ok(resp) => resp,
+            Err(status) => {
+                self.evict_caller_on_unauthenticated(&target_url, auth_header.as_deref(), &status);
+                return Err(status);
+            }
+        };
+        let scope = self.record_upstream_caller_scope(
+            &target_url,
+            &project_id,
+            auth_header.as_deref(),
+            resp.metadata(),
+            auth_snap,
+        );
+        let mut upstream_stream = resp.into_inner();
 
         let (tx, rx) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let proxy_for_pump = self.clone();
@@ -208,6 +280,11 @@ impl DaemonProxy {
                         }
                     }
                     Some(Err(status)) => {
+                        proxy_for_pump.evict_caller_on_unauthenticated(
+                            &target_url,
+                            auth_header.as_deref(),
+                            &status,
+                        );
                         spooler.discard().await;
                         let _ = tx.send(Err(status)).await;
                         proxy_for_pump.maybe_flush_stats();
@@ -240,7 +317,9 @@ impl DaemonProxy {
         let _active = self.begin_rpc(request.metadata())?;
         let meta = request.metadata().clone();
         let req = request.into_inner();
-        let scope = self.scope_for(&meta, &req.project_id)?;
+        let target_url = self.inner.upstream.resolve_target_url(&meta)?.to_string();
+        let auth_header = extract_auth_header(&meta)?;
+        let project_id = req.project_id.clone();
         validate_optional_path(&req.path)?;
         let cache_epoch = self.inner.cache.purge_epoch();
         let content_len = req.content.len();
@@ -253,7 +332,22 @@ impl DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = backend_client(channel);
-        let res = client.write_file(out).await?.into_inner();
+        let auth_snap = self.capture_auth_snapshot();
+        let resp = match client.write_file(out).await {
+            Ok(resp) => resp,
+            Err(status) => {
+                self.evict_caller_on_unauthenticated(&target_url, auth_header.as_deref(), &status);
+                return Err(status);
+            }
+        };
+        let scope = self.record_upstream_caller_scope(
+            &target_url,
+            &project_id,
+            auth_header.as_deref(),
+            resp.metadata(),
+            auth_snap,
+        );
+        let res = resp.into_inner();
         if let Some(content_bytes) = content_bytes {
             self.inner
                 .cache
@@ -318,7 +412,6 @@ impl DaemonProxy {
             )));
         }
 
-        let scope = CacheScope::new_with_auth(target_url, &project_id, auth_header.as_deref());
         let channel = self.inner.upstream.channel_for(&meta).await?;
         let mut spooler = self.inner.cache.new_write_blob_spooler(declared_total_size);
         spooler.write_chunk(&first_chunk.chunk).await;
@@ -337,6 +430,7 @@ impl DaemonProxy {
             .prepare_outbound(&meta, outbound_stream)?;
         self.inner.cache.record_upstream_rpc();
         let mut client = backend_client(channel);
+        let auth_snap = self.capture_auth_snapshot();
         let upstream_fut = client.write_file_stream(out);
         tokio::pin!(upstream_fut);
 
@@ -347,7 +441,7 @@ impl DaemonProxy {
             .is_err()
         {
             spooler.discard().await;
-            let res = upstream_fut.await?.into_inner();
+            let res = self.finish_upstream_response(&meta, auth_snap, upstream_fut.await)?;
             self.maybe_flush_stats();
             return Ok(Response::new(res));
         }
@@ -357,13 +451,9 @@ impl DaemonProxy {
                 biased;
                 upstream_res = &mut upstream_fut => {
                     spooler.discard().await;
-                    return match upstream_res {
-                        Err(status) => Err(status),
-                        Ok(resp) => {
-                            self.maybe_flush_stats();
-                            Ok(Response::new(resp.into_inner()))
-                        }
-                    };
+                    let res = self.finish_upstream_response(&meta, auth_snap, upstream_res)?;
+                    self.maybe_flush_stats();
+                    return Ok(Response::new(res));
                 }
                 frame = inbound.next() => frame,
             };
@@ -410,13 +500,9 @@ impl DaemonProxy {
                 biased;
                 upstream_res = &mut upstream_fut => {
                     spooler.discard().await;
-                    return match upstream_res {
-                        Err(status) => Err(status),
-                        Ok(resp) => {
-                            self.maybe_flush_stats();
-                            Ok(Response::new(resp.into_inner()))
-                        }
-                    };
+                    let res = self.finish_upstream_response(&meta, auth_snap, upstream_res)?;
+                    self.maybe_flush_stats();
+                    return Ok(Response::new(res));
                 }
                 res = tx
                     .as_ref()
@@ -425,7 +511,7 @@ impl DaemonProxy {
             };
             if send_res.is_err() {
                 spooler.discard().await;
-                let res = upstream_fut.await?.into_inner();
+                let res = self.finish_upstream_response(&meta, auth_snap, upstream_fut.await)?;
                 self.maybe_flush_stats();
                 return Ok(Response::new(res));
             }
@@ -444,13 +530,9 @@ impl DaemonProxy {
             biased;
             upstream_res = &mut upstream_fut => {
                 spooler.discard().await;
-                return match upstream_res {
-                    Err(status) => Err(status),
-                    Ok(resp) => {
-                        self.maybe_flush_stats();
-                        Ok(Response::new(resp.into_inner()))
-                    }
-                };
+                let res = self.finish_upstream_response(&meta, auth_snap, upstream_res)?;
+                self.maybe_flush_stats();
+                return Ok(Response::new(res));
             }
             res = tx
                 .as_ref()
@@ -460,17 +542,26 @@ impl DaemonProxy {
         drop(tx.take());
         if finish_res.is_err() {
             spooler.discard().await;
-            let res = upstream_fut.await?.into_inner();
+            let res = self.finish_upstream_response(&meta, auth_snap, upstream_fut.await)?;
             self.maybe_flush_stats();
             return Ok(Response::new(res));
         }
-        let res = match upstream_fut.await {
-            Ok(resp) => resp.into_inner(),
+        let resp = match upstream_fut.await {
+            Ok(resp) => resp,
             Err(status) => {
+                self.evict_caller_on_unauthenticated(&target_url, auth_header.as_deref(), &status);
                 spooler.discard().await;
                 return Err(status);
             }
         };
+        let scope = self.record_upstream_caller_scope(
+            &target_url,
+            &project_id,
+            auth_header.as_deref(),
+            resp.metadata(),
+            auth_snap,
+        );
+        let res = resp.into_inner();
         spooler.commit(scope, res.file_id.clone(), true).await;
         self.maybe_flush_stats();
         Ok(Response::new(res))

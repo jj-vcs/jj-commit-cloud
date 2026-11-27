@@ -15,7 +15,7 @@
 //! `OpStoreService` gRPC proxy implementation for views, operations, and operation heads.
 //!
 //! # Authority and Crash-Safety Ordering
-//! Immutable `Operation` and `View` records cache per `(upstream, repo, auth_fingerprint)`
+//! Immutable `Operation` and `View` records cache per `(upstream, repo, caller_isolation_key)`
 //! after protobuf structural validation (non-empty `view_id` / `head_ids` and matching
 //! `view_id` on `ReadView`). `WriteOperation`, `WriteView`, and `PublishOperation` populate
 //! the local cache only after jj-cc-server commits the write.
@@ -36,8 +36,9 @@ use prost::Message;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 
-use super::DaemonProxy;
+use super::{DaemonProxy, ResolvedScope};
 use crate::cache::ObjectKind;
+use crate::upstream::extract_auth_header;
 
 fn op_store_client(channel: Channel) -> OpStoreServiceClient<Channel> {
     OpStoreServiceClient::new(channel)
@@ -54,25 +55,111 @@ impl OpStoreService for DaemonProxy {
         let _active = self.begin_rpc(request.metadata())?;
         let meta = request.metadata().clone();
         let req = request.into_inner();
-        let scope = self.scope_for(&meta, &req.repo_id)?;
+        let resolved = self.resolve_scope_for(&meta, &req.repo_id)?;
         let op_id = req.operation_id.clone();
-        let upstream = Arc::clone(&self.inner.upstream);
-        let cache_for_fetch = Arc::clone(&self.inner.cache);
-        let raw = self
-            .inner
-            .cache
-            .get_or_fetch(&scope, ObjectKind::Operation, &op_id, || async move {
-                let out = upstream.prepare_coalesced_outbound(&meta, req)?;
-                let channel = upstream.channel_for(&meta).await?;
-                cache_for_fetch.record_upstream_rpc();
+        let encode_op = |resp: ReadOperationResponse| -> Result<Bytes, Status> {
+            let op = resp
+                .operation
+                .ok_or_else(|| Status::not_found("upstream returned empty operation"))?;
+            Ok(Bytes::from(op.encode_to_vec()))
+        };
+        let raw = match resolved {
+            ResolvedScope::Verified {
+                scope,
+                target_url,
+                auth_header,
+                auth_fingerprint,
+            } => {
+                let upstream = Arc::clone(&self.inner.upstream);
+                let cache_for_fetch = Arc::clone(&self.inner.cache);
+                let proxy_for_fetch = self.clone();
+                self.inner
+                    .cache
+                    .get_or_fetch_with_auth(
+                        &scope,
+                        auth_fingerprint,
+                        ObjectKind::Operation,
+                        &op_id,
+                        || async move {
+                            let out = upstream.prepare_coalesced_outbound(&meta, req)?;
+                            let channel = upstream.channel_for(&meta).await?;
+                            cache_for_fetch.record_upstream_rpc();
+                            let mut client = op_store_client(channel);
+                            let auth_snap = proxy_for_fetch.capture_auth_snapshot();
+                            let resp = match client.read_operation(out).await {
+                                Ok(resp) => {
+                                    proxy_for_fetch.record_upstream_caller(
+                                        &target_url,
+                                        auth_header.as_deref(),
+                                        resp.metadata(),
+                                        auth_snap,
+                                    );
+                                    resp.into_inner()
+                                }
+                                Err(status) => {
+                                    proxy_for_fetch.evict_caller_on_unauthenticated(
+                                        &target_url,
+                                        auth_header.as_deref(),
+                                        &status,
+                                    );
+                                    return Err(status);
+                                }
+                            };
+                            encode_op(resp)
+                        },
+                    )
+                    .await?
+            }
+            ResolvedScope::NeedsVerification {
+                target_url,
+                auth_header,
+                namespace_id,
+            } => {
+                if !crate::cache::is_valid_id(&op_id) {
+                    return Err(Status::invalid_argument(format!(
+                        "object id length {} is invalid",
+                        op_id.len()
+                    )));
+                }
+                let cache_epoch = self.inner.cache.purge_epoch();
+                let out = self.inner.upstream.prepare_outbound(&meta, req)?;
+                let channel = self.inner.upstream.channel_for(&meta).await?;
+                self.inner.cache.record_miss();
+                self.inner.cache.record_upstream_rpc();
                 let mut client = op_store_client(channel);
-                let resp = client.read_operation(out).await?.into_inner();
-                let op = resp
-                    .operation
-                    .ok_or_else(|| Status::not_found("upstream returned empty operation"))?;
-                Ok(Bytes::from(op.encode_to_vec()))
-            })
-            .await?;
+                let auth_snap = self.capture_auth_snapshot();
+                let resp = match client.read_operation(out).await {
+                    Ok(resp) => resp,
+                    Err(status) => {
+                        self.evict_caller_on_unauthenticated(
+                            &target_url,
+                            Some(&auth_header),
+                            &status,
+                        );
+                        return Err(status);
+                    }
+                };
+                let verified_scope = self.record_upstream_caller_scope(
+                    &target_url,
+                    &namespace_id,
+                    Some(&auth_header),
+                    resp.metadata(),
+                    auth_snap,
+                );
+                let payload = encode_op(resp.into_inner())?;
+                self.inner
+                    .cache
+                    .put_fetched_if_epoch_async(
+                        verified_scope,
+                        ObjectKind::Operation,
+                        op_id,
+                        payload.clone(),
+                        Some(cache_epoch),
+                    )
+                    .await;
+                payload
+            }
+        };
         let decoded = Operation::decode(raw)
             .map_err(|e| Status::internal(format!("cached operation decode failed: {e}")))?;
         self.maybe_flush_stats();
@@ -88,14 +175,31 @@ impl OpStoreService for DaemonProxy {
         let _active = self.begin_rpc(request.metadata())?;
         let meta = request.metadata().clone();
         let req = request.into_inner();
-        let scope = self.scope_for(&meta, &req.repo_id)?;
+        let target_url = self.inner.upstream.resolve_target_url(&meta)?.to_string();
+        let auth_header = extract_auth_header(&meta)?;
+        let repo_id = req.repo_id.clone();
         let cache_epoch = self.inner.cache.purge_epoch();
         let op_clone = req.operation.clone();
         let out = self.inner.upstream.prepare_outbound(&meta, req)?;
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = op_store_client(channel);
-        let res = client.write_operation(out).await?.into_inner();
+        let auth_snap = self.capture_auth_snapshot();
+        let resp = match client.write_operation(out).await {
+            Ok(resp) => resp,
+            Err(status) => {
+                self.evict_caller_on_unauthenticated(&target_url, auth_header.as_deref(), &status);
+                return Err(status);
+            }
+        };
+        let scope = self.record_upstream_caller_scope(
+            &target_url,
+            &repo_id,
+            auth_header.as_deref(),
+            resp.metadata(),
+            auth_snap,
+        );
+        let res = resp.into_inner();
         if let Some(op) = op_clone {
             self.inner
                 .cache
@@ -125,7 +229,9 @@ impl OpStoreService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = op_store_client(channel);
-        let res = client.resolve_operation_prefix(out).await?.into_inner();
+        let res = self
+            .call_upstream(&meta, client.resolve_operation_prefix(out))
+            .await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
@@ -137,33 +243,119 @@ impl OpStoreService for DaemonProxy {
         let _active = self.begin_rpc(request.metadata())?;
         let meta = request.metadata().clone();
         let req = request.into_inner();
-        let scope = self.scope_for(&meta, &req.repo_id)?;
+        let resolved = self.resolve_scope_for(&meta, &req.repo_id)?;
         let view_id = req.view_id.clone();
         let expected_view_id = view_id.clone();
-        let upstream = Arc::clone(&self.inner.upstream);
-        let cache_for_fetch = Arc::clone(&self.inner.cache);
-        let raw = self
-            .inner
-            .cache
-            .get_or_fetch(&scope, ObjectKind::View, &view_id, || async move {
-                let out = upstream.prepare_coalesced_outbound(&meta, req)?;
-                let channel = upstream.channel_for(&meta).await?;
-                cache_for_fetch.record_upstream_rpc();
-                let mut client = op_store_client(channel);
-                let resp = client.read_view(out).await?.into_inner();
-                if !resp.view_id.is_empty() && resp.view_id != expected_view_id {
-                    return Err(Status::internal(format!(
-                        "upstream ReadView returned mismatched view_id {} (expected {})",
-                        hex::encode(&resp.view_id),
-                        hex::encode(&expected_view_id),
+        let encode_view = move |resp: ReadViewResponse| -> Result<Bytes, Status> {
+            if !resp.view_id.is_empty() && resp.view_id != expected_view_id {
+                return Err(Status::internal(format!(
+                    "upstream ReadView returned mismatched view_id {} (expected {})",
+                    hex::encode(&resp.view_id),
+                    hex::encode(&expected_view_id),
+                )));
+            }
+            let view = resp
+                .view
+                .ok_or_else(|| Status::not_found("upstream returned empty view"))?;
+            Ok(Bytes::from(view.encode_to_vec()))
+        };
+        let raw = match resolved {
+            ResolvedScope::Verified {
+                scope,
+                target_url,
+                auth_header,
+                auth_fingerprint,
+            } => {
+                let upstream = Arc::clone(&self.inner.upstream);
+                let cache_for_fetch = Arc::clone(&self.inner.cache);
+                let proxy_for_fetch = self.clone();
+                self.inner
+                    .cache
+                    .get_or_fetch_with_auth(
+                        &scope,
+                        auth_fingerprint,
+                        ObjectKind::View,
+                        &view_id,
+                        || async move {
+                            let out = upstream.prepare_coalesced_outbound(&meta, req)?;
+                            let channel = upstream.channel_for(&meta).await?;
+                            cache_for_fetch.record_upstream_rpc();
+                            let mut client = op_store_client(channel);
+                            let auth_snap = proxy_for_fetch.capture_auth_snapshot();
+                            let resp = match client.read_view(out).await {
+                                Ok(resp) => {
+                                    proxy_for_fetch.record_upstream_caller(
+                                        &target_url,
+                                        auth_header.as_deref(),
+                                        resp.metadata(),
+                                        auth_snap,
+                                    );
+                                    resp.into_inner()
+                                }
+                                Err(status) => {
+                                    proxy_for_fetch.evict_caller_on_unauthenticated(
+                                        &target_url,
+                                        auth_header.as_deref(),
+                                        &status,
+                                    );
+                                    return Err(status);
+                                }
+                            };
+                            encode_view(resp)
+                        },
+                    )
+                    .await?
+            }
+            ResolvedScope::NeedsVerification {
+                target_url,
+                auth_header,
+                namespace_id,
+            } => {
+                if !crate::cache::is_valid_id(&view_id) {
+                    return Err(Status::invalid_argument(format!(
+                        "object id length {} is invalid",
+                        view_id.len()
                     )));
                 }
-                let view = resp
-                    .view
-                    .ok_or_else(|| Status::not_found("upstream returned empty view"))?;
-                Ok(Bytes::from(view.encode_to_vec()))
-            })
-            .await?;
+                let cache_epoch = self.inner.cache.purge_epoch();
+                let out = self.inner.upstream.prepare_outbound(&meta, req)?;
+                let channel = self.inner.upstream.channel_for(&meta).await?;
+                self.inner.cache.record_miss();
+                self.inner.cache.record_upstream_rpc();
+                let mut client = op_store_client(channel);
+                let auth_snap = self.capture_auth_snapshot();
+                let resp = match client.read_view(out).await {
+                    Ok(resp) => resp,
+                    Err(status) => {
+                        self.evict_caller_on_unauthenticated(
+                            &target_url,
+                            Some(&auth_header),
+                            &status,
+                        );
+                        return Err(status);
+                    }
+                };
+                let verified_scope = self.record_upstream_caller_scope(
+                    &target_url,
+                    &namespace_id,
+                    Some(&auth_header),
+                    resp.metadata(),
+                    auth_snap,
+                );
+                let payload = encode_view(resp.into_inner())?;
+                self.inner
+                    .cache
+                    .put_fetched_if_epoch_async(
+                        verified_scope,
+                        ObjectKind::View,
+                        view_id.clone(),
+                        payload.clone(),
+                        Some(cache_epoch),
+                    )
+                    .await;
+                payload
+            }
+        };
         let decoded = View::decode(raw)
             .map_err(|e| Status::internal(format!("cached view decode failed: {e}")))?;
         self.maybe_flush_stats();
@@ -180,14 +372,31 @@ impl OpStoreService for DaemonProxy {
         let _active = self.begin_rpc(request.metadata())?;
         let meta = request.metadata().clone();
         let req = request.into_inner();
-        let scope = self.scope_for(&meta, &req.repo_id)?;
+        let target_url = self.inner.upstream.resolve_target_url(&meta)?.to_string();
+        let auth_header = extract_auth_header(&meta)?;
+        let repo_id = req.repo_id.clone();
         let cache_epoch = self.inner.cache.purge_epoch();
         let view_clone = req.view.clone();
         let out = self.inner.upstream.prepare_outbound(&meta, req)?;
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = op_store_client(channel);
-        let res = client.write_view(out).await?.into_inner();
+        let auth_snap = self.capture_auth_snapshot();
+        let resp = match client.write_view(out).await {
+            Ok(resp) => resp,
+            Err(status) => {
+                self.evict_caller_on_unauthenticated(&target_url, auth_header.as_deref(), &status);
+                return Err(status);
+            }
+        };
+        let scope = self.record_upstream_caller_scope(
+            &target_url,
+            &repo_id,
+            auth_header.as_deref(),
+            resp.metadata(),
+            auth_snap,
+        );
+        let res = resp.into_inner();
         if let Some(v) = view_clone {
             self.inner
                 .cache
@@ -217,7 +426,7 @@ impl OpStoreService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = op_store_client(channel);
-        let res = client.get_op_heads(out).await?.into_inner();
+        let res = self.call_upstream(&meta, client.get_op_heads(out)).await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
@@ -235,7 +444,9 @@ impl OpStoreService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = op_store_client(channel);
-        let res = client.update_op_heads(out).await?.into_inner();
+        let res = self
+            .call_upstream(&meta, client.update_op_heads(out))
+            .await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
@@ -253,7 +464,9 @@ impl OpStoreService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = op_store_client(channel);
-        let res = client.reconcile_op_heads(out).await?.into_inner();
+        let res = self
+            .call_upstream(&meta, client.reconcile_op_heads(out))
+            .await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
@@ -265,7 +478,9 @@ impl OpStoreService for DaemonProxy {
         let _active = self.begin_rpc(request.metadata())?;
         let meta = request.metadata().clone();
         let req = request.into_inner();
-        let scope = self.scope_for(&meta, &req.repo_id)?;
+        let target_url = self.inner.upstream.resolve_target_url(&meta)?.to_string();
+        let auth_header = extract_auth_header(&meta)?;
+        let repo_id = req.repo_id.clone();
         let cache_epoch = self.inner.cache.purge_epoch();
         let view_clone = req.view.clone();
         let op_clone = req.operation.clone();
@@ -273,7 +488,22 @@ impl OpStoreService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = op_store_client(channel);
-        let res = client.publish_operation(out).await?.into_inner();
+        let auth_snap = self.capture_auth_snapshot();
+        let resp = match client.publish_operation(out).await {
+            Ok(resp) => resp,
+            Err(status) => {
+                self.evict_caller_on_unauthenticated(&target_url, auth_header.as_deref(), &status);
+                return Err(status);
+            }
+        };
+        let scope = self.record_upstream_caller_scope(
+            &target_url,
+            &repo_id,
+            auth_header.as_deref(),
+            resp.metadata(),
+            auth_snap,
+        );
+        let res = resp.into_inner();
         if let Some(v) = view_clone {
             self.inner
                 .cache

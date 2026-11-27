@@ -1339,6 +1339,167 @@ async fn grpc_timeout_forwarded_on_uncached_rpcs_and_omitted_on_coalesced_fetche
 }
 
 #[tokio::test]
+async fn write_commit_skips_auth_write_through_and_strips_spoofed_actor_keys() {
+    let mock = MockUpstream::default();
+    mock.state.lock().unwrap().stamp_actor_sub = Some("system:actor:oss-demo:coder-1".to_string());
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+
+    // Authenticated WriteCommit skips commit write-through so ReadCommit observes
+    // server-stamped `actor-sub` and `actor-uid` instead of stale client-supplied bytes.
+    let mut auth_commit = Commit {
+        commit_id: Vec::new(),
+        change_id: vec![0x71; 16],
+        parent_commit_ids: vec![ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![EMPTY_TREE_ID_BYTES.to_vec()],
+        description: "authenticated actor commit".to_string(),
+        ..Default::default()
+    };
+    auth_commit
+        .external_ids
+        .insert("actor-sub".to_string(), b"spoofed-sub".to_vec());
+    auth_commit
+        .external_ids
+        .insert("actor-uid".to_string(), b"spoofed-uid".to_vec());
+
+    let auth_id = BackendService::write_commit(
+        &proxy,
+        req_with_upstream(
+            WriteCommitRequest {
+                project_id: "proj".to_string(),
+                commit: Some(auth_commit),
+            },
+            &url,
+            Some("Bearer actor-jwt"),
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .commit_id;
+
+    let read_auth = BackendService::read_commit(
+        &proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj".to_string(),
+                commit_id: auth_id,
+            },
+            &url,
+            Some("Bearer actor-jwt"),
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .commit
+    .unwrap();
+    assert_eq!(
+        mock.state.lock().unwrap().read_commit_calls,
+        1,
+        "authenticated WriteCommit must not serve pre-attribution commit bytes from cache"
+    );
+    assert_eq!(
+        read_auth.external_ids.get("actor-sub"),
+        Some(&b"system:actor:oss-demo:coder-1".to_vec())
+    );
+    assert_eq!(
+        read_auth.external_ids.get("actor-uid"),
+        Some(&b"uid-server-verified".to_vec())
+    );
+
+    // Unauthenticated WriteCommit also avoids non-authoritative write-through, so the first
+    // ReadCommit fetches the server-sanitized commit (spoofed actor keys stripped) and
+    // caches that authoritative copy for subsequent reads.
+    let mut unauth_commit = Commit {
+        commit_id: Vec::new(),
+        change_id: vec![0x72; 16],
+        parent_commit_ids: vec![ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![EMPTY_TREE_ID_BYTES.to_vec()],
+        description: "unauthenticated spoofed commit".to_string(),
+        ..Default::default()
+    };
+    unauth_commit
+        .external_ids
+        .insert("actor-sub".to_string(), b"spoofed-sub".to_vec());
+    unauth_commit
+        .external_ids
+        .insert("actor-uid".to_string(), b"spoofed-uid".to_vec());
+    unauth_commit
+        .external_ids
+        .insert("perforce-cl".to_string(), b"42".to_vec());
+
+    let unauth_id = BackendService::write_commit(
+        &proxy,
+        req_with_upstream(
+            WriteCommitRequest {
+                project_id: "proj".to_string(),
+                commit: Some(unauth_commit),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .commit_id;
+
+    let read_unauth = BackendService::read_commit(
+        &proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj".to_string(),
+                commit_id: unauth_id.clone(),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .commit
+    .unwrap();
+    assert_eq!(
+        mock.state.lock().unwrap().read_commit_calls,
+        2,
+        "unauthenticated WriteCommit must fetch authoritative server-sanitized commit on first read"
+    );
+    assert!(!read_unauth.external_ids.contains_key("actor-sub"));
+    assert!(!read_unauth.external_ids.contains_key("actor-uid"));
+    assert_eq!(
+        read_unauth.external_ids.get("perforce-cl"),
+        Some(&b"42".to_vec())
+    );
+
+    let cached_unauth = BackendService::read_commit(
+        &proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj".to_string(),
+                commit_id: unauth_id,
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .commit
+    .unwrap();
+    assert_eq!(
+        mock.state.lock().unwrap().read_commit_calls,
+        2,
+        "second ReadCommit should serve the cached authoritative server-sanitized commit"
+    );
+    assert_eq!(cached_unauth, read_unauth);
+}
+
+#[tokio::test]
 async fn daemon_proxy_enforces_wire_version_header_and_allows_unversioned_callers() {
     let mock = MockUpstream::default();
     mock.state.lock().unwrap().trees.insert(
@@ -1454,4 +1615,1203 @@ fn write_stats_file_enforces_strict_0600_mode() {
     write_stats_file(&stats_path, &CacheStatsSnapshot::default());
     let mode = fs::metadata(&stats_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
+}
+
+#[tokio::test]
+async fn rotating_oidc_tokens_share_warm_l1_l2_cache_and_single_scope_dir() {
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use cc_common::backend::File;
+    use futures::StreamExt as _;
+
+    let alice_key = "a".repeat(64);
+    let worker_key = "b".repeat(64);
+
+    let mock = MockUpstream::default();
+    let file_bytes = b"rotating-token-shared-payload".to_vec();
+    let file_id = super::git_blob_id(&file_bytes);
+    let symlink_target = "target/path".to_string();
+    let symlink_id = super::git_blob_id(symlink_target.as_bytes());
+    let commit_id = vec![0x42; 20];
+    let tree_id = vec![0x43; 20];
+    let view_id = vec![0x44; 16];
+    let op_id = vec![0x45; 16];
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.enforce_caller_headers_auth = true;
+        for tok in ["Bearer oidc-jwt-v1", "Bearer oidc-jwt-v2"] {
+            st.caller_headers.insert(
+                tok.to_string(),
+                vec![
+                    (cc_common::CALLER_KEY_HEADER.to_string(), alice_key.clone()),
+                    (
+                        cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                        "30".to_string(),
+                    ),
+                ],
+            );
+        }
+        st.caller_headers.insert(
+            "Bearer worker-jwt-v1".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), worker_key.clone()),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+        st.files
+            .insert(file_id.clone(), Bytes::from(file_bytes.clone()));
+        st.symlinks
+            .insert(symlink_id.clone(), symlink_target.clone());
+        st.commits.insert(
+            ("proj-rot".to_string(), commit_id.clone()),
+            Commit {
+                commit_id: commit_id.clone(),
+                change_id: vec![0x11; 16],
+                root_tree_id: vec![tree_id.clone()],
+                description: "rotated token commit".to_string(),
+                ..Default::default()
+            },
+        );
+        st.trees.insert(
+            tree_id.clone(),
+            vec![ReadTreeResponse {
+                tree_id: tree_id.clone(),
+                entries: vec![TreeEntry {
+                    name: "hello.txt".to_string(),
+                    value: Some(TreeValue {
+                        value: Some(tree_value::Value::File(File {
+                            id: file_id.clone(),
+                            executable: false,
+                            copy_id: Vec::new(),
+                            size_bytes: Some(file_bytes.len() as u64),
+                        })),
+                    }),
+                }],
+                next_page_token: String::new(),
+            }],
+        );
+        st.views.insert(
+            view_id.clone(),
+            View {
+                head_ids: vec![commit_id.clone()],
+                ..Default::default()
+            },
+        );
+        st.ops.insert(
+            op_id.clone(),
+            Operation {
+                view_id: view_id.clone(),
+                parents: Vec::new(),
+                metadata: None,
+                commit_predecessors: Vec::new(),
+                commit_predecessors_set: true,
+            },
+        );
+    }
+
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+
+    // 1. Warm L1 + L2 cache under `oidc-jwt-v1` across every cached object kind.
+    BackendService::read_commit(
+        &proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj-rot".to_string(),
+                commit_id: commit_id.clone(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v1"),
+        ),
+    )
+    .await
+    .unwrap();
+    BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-rot".to_string(),
+                path: String::new(),
+                tree_id: tree_id.clone(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v1"),
+        ),
+    )
+    .await
+    .unwrap();
+    let mut file_stream = BackendService::read_file(
+        &proxy,
+        req_with_upstream(
+            ReadFileRequest {
+                project_id: "proj-rot".to_string(),
+                path: String::new(),
+                file_id: file_id.clone(),
+                offset: 0,
+                max_bytes: 0,
+            },
+            &url,
+            Some("Bearer oidc-jwt-v1"),
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    let mut got_bytes = Vec::new();
+    while let Some(frame) = file_stream.next().await {
+        got_bytes.extend_from_slice(&frame.unwrap().chunk);
+    }
+    assert_eq!(got_bytes, file_bytes);
+    BackendService::read_symlink(
+        &proxy,
+        req_with_upstream(
+            ReadSymlinkRequest {
+                project_id: "proj-rot".to_string(),
+                path: String::new(),
+                symlink_id: symlink_id.clone(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v1"),
+        ),
+    )
+    .await
+    .unwrap();
+    OpStoreService::read_view(
+        &proxy,
+        req_with_upstream(
+            ReadViewRequest {
+                repo_id: "repo-rot".to_string(),
+                view_id: view_id.clone(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v1"),
+        ),
+    )
+    .await
+    .unwrap();
+    OpStoreService::read_operation(
+        &proxy,
+        req_with_upstream(
+            ReadOperationRequest {
+                repo_id: "repo-rot".to_string(),
+                operation_id: op_id.clone(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v1"),
+        ),
+    )
+    .await
+    .unwrap();
+    // Wait briefly for the spawned ReadFile spooler task to finish committing to L1/L2.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 2. Rotate to `oidc-jwt-v2`: an uncached `GetOpHeads` call verifies `oidc-jwt-v2` and warms
+    //    `verified_callers` to `alice_key` for free, so EVERY cached read hits L1/L2 with zero
+    //    additional upstream calls.
+    OpStoreService::get_op_heads(
+        &proxy,
+        req_with_upstream(
+            GetOpHeadsRequest {
+                repo_id: "repo-rot".to_string(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v2"),
+        ),
+    )
+    .await
+    .unwrap();
+
+    BackendService::read_commit(
+        &proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj-rot".to_string(),
+                commit_id: commit_id.clone(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v2"),
+        ),
+    )
+    .await
+    .unwrap();
+    BackendService::read_tree(
+        &proxy,
+        req_with_upstream(
+            ReadTreeRequest {
+                project_id: "proj-rot".to_string(),
+                path: String::new(),
+                tree_id: tree_id.clone(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v2"),
+        ),
+    )
+    .await
+    .unwrap();
+    let mut file_stream_2 = BackendService::read_file(
+        &proxy,
+        req_with_upstream(
+            ReadFileRequest {
+                project_id: "proj-rot".to_string(),
+                path: String::new(),
+                file_id: file_id.clone(),
+                offset: 0,
+                max_bytes: 0,
+            },
+            &url,
+            Some("Bearer oidc-jwt-v2"),
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    let mut got_bytes_2 = Vec::new();
+    while let Some(frame) = file_stream_2.next().await {
+        got_bytes_2.extend_from_slice(&frame.unwrap().chunk);
+    }
+    assert_eq!(got_bytes_2, file_bytes);
+    BackendService::read_symlink(
+        &proxy,
+        req_with_upstream(
+            ReadSymlinkRequest {
+                project_id: "proj-rot".to_string(),
+                path: String::new(),
+                symlink_id: symlink_id.clone(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v2"),
+        ),
+    )
+    .await
+    .unwrap();
+    OpStoreService::read_view(
+        &proxy,
+        req_with_upstream(
+            ReadViewRequest {
+                repo_id: "repo-rot".to_string(),
+                view_id: view_id.clone(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v2"),
+        ),
+    )
+    .await
+    .unwrap();
+    OpStoreService::read_operation(
+        &proxy,
+        req_with_upstream(
+            ReadOperationRequest {
+                repo_id: "repo-rot".to_string(),
+                operation_id: op_id.clone(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v2"),
+        ),
+    )
+    .await
+    .unwrap();
+
+    {
+        let st = mock.state.lock().unwrap();
+        assert_eq!(
+            st.read_commit_calls, 1,
+            "rotated JWT must hit cached commit"
+        );
+        assert_eq!(st.read_tree_calls, 1, "rotated JWT must hit cached tree");
+        assert_eq!(st.read_file_calls, 1, "rotated JWT must hit cached file");
+        assert_eq!(
+            st.read_symlink_calls, 1,
+            "rotated JWT must hit cached symlink"
+        );
+        assert_eq!(st.read_view_calls, 1, "rotated JWT must hit cached view");
+        assert_eq!(st.read_op_calls, 1, "rotated JWT must hit cached op");
+        assert_eq!(st.get_op_heads_calls, 1);
+    }
+
+    // Verify strictly ONE scope directory was created on L2 disk for `proj-rot` (no stale scope
+    // marker accumulation across token rotations).
+    let proj_ns_dir = dir
+        .path()
+        .join("scopes")
+        .join(CacheScope::namespace_hex_for(&url, "proj-rot"));
+    let scope_dirs: Vec<_> = fs::read_dir(&proj_ns_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(
+        scope_dirs.len(),
+        1,
+        "rotating JWTs for the same verified caller must reuse one L2 scope directory"
+    );
+
+    // 3. Reopen a fresh DaemonProxy/TwoTierCache over the same L2 disk dir (simulating daemon
+    //    restart) and verify rotated `oidc-jwt-v2` gets warm L2 hits after `GetOpHeads` verifies.
+    let restarted_cache =
+        Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let restarted_proxy = DaemonProxy::new(
+        Arc::clone(&restarted_cache),
+        Arc::new(UpstreamPool::new(None)),
+        None,
+    );
+    OpStoreService::get_op_heads(
+        &restarted_proxy,
+        req_with_upstream(
+            GetOpHeadsRequest {
+                repo_id: "repo-rot".to_string(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v2"),
+        ),
+    )
+    .await
+    .unwrap();
+    BackendService::read_commit(
+        &restarted_proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj-rot".to_string(),
+                commit_id: commit_id.clone(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v2"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mock.state.lock().unwrap().read_commit_calls,
+        1,
+        "restarted daemon must hit L2 disk cache under rotated verified JWT"
+    );
+
+    // 4. Forged/unknown token carrying a client-spoofed `x-jj-cc-caller-key` header MUST fail
+    //    closed with UNAUTHENTICATED and never read Alice's warm cache.
+    let mut forged_req = req_with_upstream(
+        ReadCommitRequest {
+            project_id: "proj-rot".to_string(),
+            commit_id: commit_id.clone(),
+        },
+        &url,
+        Some("Bearer forged-jwt"),
+    );
+    forged_req
+        .metadata_mut()
+        .insert(cc_common::CALLER_KEY_HEADER, alice_key.parse().unwrap());
+    forged_req
+        .metadata_mut()
+        .insert(cc_common::CALLER_TTL_SECS_HEADER, "30".parse().unwrap());
+    let forged_err = BackendService::read_commit(&restarted_proxy, forged_req)
+        .await
+        .expect_err("forged token with spoofed caller header must fail closed");
+    assert_eq!(forged_err.code(), tonic::Code::Unauthenticated);
+
+    // 5. Distinct verified caller key (`worker-for-actor`) must remain isolated in its own scope
+    //    and cannot reuse Alice's cached commit without its own upstream authorization.
+    BackendService::read_commit(
+        &restarted_proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj-rot".to_string(),
+                commit_id: commit_id.clone(),
+            },
+            &url,
+            Some("Bearer worker-jwt-v1"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mock.state.lock().unwrap().read_commit_calls,
+        2,
+        "distinct verified caller key must miss Alice's scope and verify with upstream"
+    );
+
+    // 6. Revoking `oidc-jwt-v2` on the server causes the next `UNAUTHENTICATED` response (even on
+    //    an uncached RPC like `GetOpHeads`) to immediately evict `oidc-jwt-v2` from RAM so the
+    //    following `ReadCommit` cannot serve from cache.
+    mock.state
+        .lock()
+        .unwrap()
+        .caller_headers
+        .remove("Bearer oidc-jwt-v2");
+    let revoke_err = OpStoreService::get_op_heads(
+        &restarted_proxy,
+        req_with_upstream(
+            GetOpHeadsRequest {
+                repo_id: "repo-rot".to_string(),
+            },
+            &url,
+            Some("Bearer oidc-jwt-v2"),
+        ),
+    )
+    .await
+    .expect_err("revoked token must fail on GetOpHeads");
+    assert_eq!(revoke_err.code(), tonic::Code::Unauthenticated);
+    let post_revoke_err = BackendService::read_commit(
+        &restarted_proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj-rot".to_string(),
+                commit_id,
+            },
+            &url,
+            Some("Bearer oidc-jwt-v2"),
+        ),
+    )
+    .await
+    .expect_err("evicted revoked token must not hit warm cache on subsequent ReadCommit");
+    assert_eq!(post_revoke_err.code(), tonic::Code::Unauthenticated);
+}
+
+#[tokio::test]
+async fn zero_ttl_and_malformed_caller_headers_do_not_cache_token_mapping() {
+    let valid_key = "c".repeat(64);
+    let mock = MockUpstream::default();
+    let commit_id = vec![0x51; 20];
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.enforce_caller_headers_auth = true;
+        st.caller_headers.insert(
+            "Bearer ttl-zero-jwt".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), valid_key.clone()),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "0".to_string(),
+                ),
+            ],
+        );
+        st.caller_headers.insert(
+            "Bearer malformed-hex-jwt".to_string(),
+            vec![
+                (
+                    cc_common::CALLER_KEY_HEADER.to_string(),
+                    "NOT-VALID-HEX".to_string(),
+                ),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+        st.caller_headers.insert(
+            "Bearer duplicate-key-jwt".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), valid_key.clone()),
+                (cc_common::CALLER_KEY_HEADER.to_string(), "d".repeat(64)),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+        st.caller_headers.insert(
+            "Bearer signed-ttl-jwt".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), valid_key),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "+30".to_string(),
+                ),
+            ],
+        );
+        st.commits.insert(
+            ("proj-edge".to_string(), commit_id.clone()),
+            Commit {
+                commit_id: commit_id.clone(),
+                change_id: vec![0x22; 16],
+                root_tree_id: vec![EMPTY_TREE_ID_BYTES.to_vec()],
+                description: "edge header commit".to_string(),
+                ..Default::default()
+            },
+        );
+    }
+
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+
+    // `ttl = 0`, invalid hex, and duplicate headers must all refuse RAM token-map caching, so
+    // two consecutive reads each re-validate against upstream.
+    for (idx, tok) in [
+        "Bearer ttl-zero-jwt",
+        "Bearer malformed-hex-jwt",
+        "Bearer duplicate-key-jwt",
+        "Bearer signed-ttl-jwt",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for _ in 0..2 {
+            BackendService::read_commit(
+                &proxy,
+                req_with_upstream(
+                    ReadCommitRequest {
+                        project_id: "proj-edge".to_string(),
+                        commit_id: commit_id.clone(),
+                    },
+                    &url,
+                    Some(tok),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            mock.state.lock().unwrap().read_commit_calls,
+            (idx + 1) * 2,
+            "token {tok} must not cache verification mapping in RAM"
+        );
+    }
+}
+
+#[tokio::test]
+async fn slow_ok_after_concurrent_unauthenticated_does_not_resurrect_revoked_token() {
+    use std::time::Duration;
+
+    let mock = MockUpstream::default();
+    let caller_key = "e".repeat(64);
+    let commit_warm = vec![0x51; 20];
+    let commit_slow = vec![0x52; 20];
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.enforce_caller_headers_auth = true;
+        st.caller_headers.insert(
+            "Bearer revocable-jwt".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), caller_key.clone()),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+        for cid in [&commit_warm, &commit_slow] {
+            st.commits.insert(
+                ("proj-race".to_string(), cid.clone()),
+                Commit {
+                    commit_id: cid.clone(),
+                    change_id: vec![0x53; 16],
+                    root_tree_id: vec![EMPTY_TREE_ID_BYTES.to_vec()],
+                    description: "race commit".to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+
+    // 1. Warm L1/L2 cache for `commit_warm` under `revocable-jwt`.
+    BackendService::read_commit(
+        &proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj-race".to_string(),
+                commit_id: commit_warm.clone(),
+            },
+            &url,
+            Some("Bearer revocable-jwt"),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // 2. Start slow RPC A (`commit_slow`) that clears server auth before revocation and pauses
+    //    before returning `Ok` with `x-jj-cc-caller-ttl-secs: 30`.
+    mock.state.lock().unwrap().read_commit_gate = Some((
+        "Bearer revocable-jwt".to_string(),
+        false,
+        Arc::clone(&started),
+        release_rx,
+    ));
+    let slow_task = tokio::spawn({
+        let proxy = proxy.clone();
+        let url = url.clone();
+        let cid = commit_slow.clone();
+        async move {
+            BackendService::read_commit(
+                &proxy,
+                req_with_upstream(
+                    ReadCommitRequest {
+                        project_id: "proj-race".to_string(),
+                        commit_id: cid,
+                    },
+                    &url,
+                    Some("Bearer revocable-jwt"),
+                ),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("slow RPC should reach upstream gate");
+
+    // 3. Revoke `revocable-jwt` upstream and trigger fast RPC B (`GetOpHeads`) -> UNAUTHENTICATED
+    //    evicts the token and advances its revocation epoch.
+    mock.state
+        .lock()
+        .unwrap()
+        .caller_headers
+        .remove("Bearer revocable-jwt");
+    let err = OpStoreService::get_op_heads(
+        &proxy,
+        req_with_upstream(
+            GetOpHeadsRequest {
+                repo_id: "repo-race".to_string(),
+            },
+            &url,
+            Some("Bearer revocable-jwt"),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+    // 4. Release slow RPC A so it completes with `Ok` and `ttl=30`. It must NOT resurrect
+    //    `revocable-jwt` into `verified_callers`.
+    let _ = release_tx.send(true);
+    slow_task
+        .await
+        .unwrap()
+        .expect("slow RPC A should finish Ok");
+
+    // 5. Reading the already-cached `commit_warm` under the revoked token must bypass L1/L2 and
+    //    fail upstream with `UNAUTHENTICATED`.
+    let post_err = BackendService::read_commit(
+        &proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj-race".to_string(),
+                commit_id: commit_warm,
+            },
+            &url,
+            Some("Bearer revocable-jwt"),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(post_err.code(), tonic::Code::Unauthenticated);
+}
+
+#[tokio::test]
+async fn singleflight_unauthenticated_leader_does_not_fail_rotated_token_waiter() {
+    use std::time::Duration;
+
+    let mock = MockUpstream::default();
+    let alice_key = "f".repeat(64);
+    let cold_commit = vec![0x61; 20];
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.enforce_caller_headers_auth = true;
+        for tok in ["Bearer rot-old", "Bearer rot-new"] {
+            st.caller_headers.insert(
+                tok.to_string(),
+                vec![
+                    (cc_common::CALLER_KEY_HEADER.to_string(), alice_key.clone()),
+                    (
+                        cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                        "30".to_string(),
+                    ),
+                ],
+            );
+        }
+        st.commits.insert(
+            ("proj-sf".to_string(), cold_commit.clone()),
+            Commit {
+                commit_id: cold_commit.clone(),
+                change_id: vec![0x62; 16],
+                root_tree_id: vec![EMPTY_TREE_ID_BYTES.to_vec()],
+                description: "singleflight rotated commit".to_string(),
+                ..Default::default()
+            },
+        );
+    }
+
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+
+    // Warm `verified_callers` for both tokens so they map to the same verified `scope_hex`.
+    for tok in ["Bearer rot-old", "Bearer rot-new"] {
+        OpStoreService::get_op_heads(
+            &proxy,
+            req_with_upstream(
+                GetOpHeadsRequest {
+                    repo_id: "repo-sf".to_string(),
+                },
+                &url,
+                Some(tok),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Hold `rot-old` at upstream and re-check auth after release so `rot-old` fails with
+    // `UNAUTHENTICATED` while `rot-new` is coalesced on the same singleflight entry.
+    mock.state.lock().unwrap().read_commit_gate = Some((
+        "Bearer rot-old".to_string(),
+        true,
+        Arc::clone(&started),
+        release_rx,
+    ));
+    let leader = tokio::spawn({
+        let proxy = proxy.clone();
+        let url = url.clone();
+        let cid = cold_commit.clone();
+        async move {
+            BackendService::read_commit(
+                &proxy,
+                req_with_upstream(
+                    ReadCommitRequest {
+                        project_id: "proj-sf".to_string(),
+                        commit_id: cid,
+                    },
+                    &url,
+                    Some("Bearer rot-old"),
+                ),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("rot-old leader should reach upstream gate");
+
+    let waiter = tokio::spawn({
+        let proxy = proxy.clone();
+        let url = url.clone();
+        let cid = cold_commit.clone();
+        async move {
+            BackendService::read_commit(
+                &proxy,
+                req_with_upstream(
+                    ReadCommitRequest {
+                        project_id: "proj-sf".to_string(),
+                        commit_id: cid,
+                    },
+                    &url,
+                    Some("Bearer rot-new"),
+                ),
+            )
+            .await
+        }
+    });
+    // Wait until `rot-new` coalesces onto `rot-old`'s flight.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while cache.stats().singleflight_coalesced < 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Revoke `rot-old` and release: `rot-old` fails with `UNAUTHENTICATED`, while `rot-new`
+    // promotes to leader and succeeds with its own valid token.
+    mock.state
+        .lock()
+        .unwrap()
+        .caller_headers
+        .remove("Bearer rot-old");
+    let _ = release_tx.send(true);
+
+    let leader_err = leader.await.unwrap().unwrap_err();
+    assert_eq!(leader_err.code(), tonic::Code::Unauthenticated);
+    let waiter_ok = waiter
+        .await
+        .unwrap()
+        .expect("valid rotated waiter must promote and succeed after leader UNAUTHENTICATED");
+    assert_eq!(
+        waiter_ok.into_inner().commit.unwrap().description,
+        "singleflight rotated commit"
+    );
+}
+
+#[tokio::test]
+async fn ranged_read_file_mid_stream_unauthenticated_evicts_verified_caller() {
+    use super::git_blob_id;
+    use bytes::Bytes;
+    use futures::StreamExt as _;
+
+    let mock = MockUpstream::default();
+    let caller_key = "9".repeat(64);
+    let commit_id = vec![0x71; 20];
+    let file_bytes = b"ranged passthrough payload".to_vec();
+    let file_id = git_blob_id(&file_bytes);
+
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.enforce_caller_headers_auth = true;
+        st.caller_headers.insert(
+            "Bearer ranged-jwt".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), caller_key),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+        st.commits.insert(
+            ("proj-ranged".to_string(), commit_id.clone()),
+            Commit {
+                commit_id: commit_id.clone(),
+                change_id: vec![0x72; 16],
+                root_tree_id: vec![EMPTY_TREE_ID_BYTES.to_vec()],
+                description: "ranged eviction commit".to_string(),
+                ..Default::default()
+            },
+        );
+        st.files.insert(file_id.clone(), Bytes::from(file_bytes));
+    }
+
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+
+    // Warm `verified_callers` + L1 commit cache.
+    BackendService::read_commit(
+        &proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj-ranged".to_string(),
+                commit_id: commit_id.clone(),
+            },
+            &url,
+            Some("Bearer ranged-jwt"),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Inject mid-stream `UNAUTHENTICATED` on ranged cold `ReadFile` passthrough.
+    mock.state.lock().unwrap().read_file_mid_stream_error = Some(tonic::Code::Unauthenticated);
+    let mut stream = BackendService::read_file(
+        &proxy,
+        req_with_upstream(
+            ReadFileRequest {
+                project_id: "proj-ranged".to_string(),
+                path: String::new(),
+                file_id,
+                offset: 1,
+                max_bytes: 8,
+            },
+            &url,
+            Some("Bearer ranged-jwt"),
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    let mut saw_unauth = false;
+    while let Some(item) = stream.next().await {
+        if let Err(st) = item {
+            assert_eq!(st.code(), tonic::Code::Unauthenticated);
+            saw_unauth = true;
+            break;
+        }
+    }
+    assert!(saw_unauth, "expected mid-stream UNAUTHENTICATED");
+
+    // Revoke upstream and confirm cached commit cannot be served after mid-stream eviction.
+    mock.state
+        .lock()
+        .unwrap()
+        .caller_headers
+        .remove("Bearer ranged-jwt");
+    let err = BackendService::read_commit(
+        &proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj-ranged".to_string(),
+                commit_id,
+            },
+            &url,
+            Some("Bearer ranged-jwt"),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unauthenticated);
+}
+
+#[tokio::test]
+async fn unavailable_preserves_verified_caller_and_cached_reads() {
+    use super::super::CallerIsolation;
+    use super::git_blob_id;
+    use crate::cache::{fingerprint_auth_header, normalize_cache_upstream_url};
+    use bytes::Bytes;
+    use futures::StreamExt as _;
+
+    let mock = MockUpstream::default();
+    let caller_key = "8".repeat(64);
+    let token = "Bearer idp-blip-jwt";
+    let commit_id = vec![0x73; 20];
+    let file_bytes = b"idp blip passthrough payload".to_vec();
+    let file_id = git_blob_id(&file_bytes);
+
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.enforce_caller_headers_auth = true;
+        st.caller_headers.insert(
+            token.to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), caller_key.clone()),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+        st.commits.insert(
+            ("proj-unavail".to_string(), commit_id.clone()),
+            Commit {
+                commit_id: commit_id.clone(),
+                change_id: vec![0x74; 16],
+                root_tree_id: vec![EMPTY_TREE_ID_BYTES.to_vec()],
+                description: "idp blip cached commit".to_string(),
+                ..Default::default()
+            },
+        );
+        st.files.insert(file_id.clone(), Bytes::from(file_bytes));
+    }
+
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+    let verified_key = (
+        normalize_cache_upstream_url(&url),
+        fingerprint_auth_header(Some(token)),
+    );
+
+    let assert_caller_intact = |context: &str| {
+        let state = proxy.inner.verified_callers.lock().unwrap();
+        assert_eq!(
+            state.revocation_epoch, 0,
+            "{context}: UNAVAILABLE must not advance revocation_epoch"
+        );
+        assert!(
+            state.revoked_epochs.is_empty(),
+            "{context}: UNAVAILABLE must not populate revoked_epochs"
+        );
+        assert_eq!(
+            state.evicted_revocation_floor, 0,
+            "{context}: UNAVAILABLE must not advance evicted_revocation_floor"
+        );
+        let entry = state
+            .entries
+            .peek(&verified_key)
+            .expect("warm verified_callers entry must remain intact after UNAVAILABLE");
+        assert_eq!(
+            entry.isolation,
+            CallerIsolation::Verified(caller_key.clone()),
+            "{context}: verified caller isolation key must remain unchanged"
+        );
+    };
+
+    // 1. Warm `verified_callers` and L1/L2 commit cache.
+    BackendService::read_commit(
+        &proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj-unavail".to_string(),
+                commit_id: commit_id.clone(),
+            },
+            &url,
+            Some(token),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mock.state.lock().unwrap().read_commit_calls, 1);
+    assert_caller_intact("after warm ReadCommit");
+
+    // 2. Transient `UNAVAILABLE` on an uncached unary RPC (`GetOpHeads`) must preserve the warm
+    //    `verified_callers` entry and leave `revoked_epochs` untouched so cached reads stay local.
+    mock.state.lock().unwrap().get_op_heads_error = Some(tonic::Code::Unavailable);
+    let op_heads_err = OpStoreService::get_op_heads(
+        &proxy,
+        req_with_upstream(
+            GetOpHeadsRequest {
+                repo_id: "repo-unavail".to_string(),
+            },
+            &url,
+            Some(token),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(op_heads_err.code(), tonic::Code::Unavailable);
+    assert_eq!(mock.state.lock().unwrap().get_op_heads_calls, 1);
+    assert_caller_intact("after GetOpHeads UNAVAILABLE");
+
+    let cached_resp = BackendService::read_commit(
+        &proxy,
+        req_with_upstream(
+            ReadCommitRequest {
+                project_id: "proj-unavail".to_string(),
+                commit_id: commit_id.clone(),
+            },
+            &url,
+            Some(token),
+        ),
+    )
+    .await
+    .expect("cached ReadCommit must still succeed after GetOpHeads UNAVAILABLE");
+    assert_eq!(
+        cached_resp.into_inner().commit.unwrap().description,
+        "idp blip cached commit"
+    );
+    assert_eq!(
+        mock.state.lock().unwrap().read_commit_calls,
+        1,
+        "cached ReadCommit must hit L1/L2 with zero additional upstream ReadCommit calls"
+    );
+
+    // 3. Mid-stream `UNAVAILABLE` on both ranged passthrough and full cold `ReadFile` must also
+    //    preserve `verified_callers` and keep `revoked_epochs` untouched.
+    for (label, offset, max_bytes) in [
+        ("after ranged ReadFile mid-stream UNAVAILABLE", 1, 8),
+        ("after full ReadFile mid-stream UNAVAILABLE", 0, 0),
+    ] {
+        mock.state.lock().unwrap().read_file_mid_stream_error = Some(tonic::Code::Unavailable);
+        let mut stream = BackendService::read_file(
+            &proxy,
+            req_with_upstream(
+                ReadFileRequest {
+                    project_id: "proj-unavail".to_string(),
+                    path: String::new(),
+                    file_id: file_id.clone(),
+                    offset,
+                    max_bytes,
+                },
+                &url,
+                Some(token),
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let mut saw_data_chunk = false;
+        let mut saw_unavailable = false;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(resp) if !resp.chunk.is_empty() => {
+                    saw_data_chunk = true;
+                }
+                Ok(_) => {}
+                Err(st) => {
+                    assert_eq!(st.code(), tonic::Code::Unavailable);
+                    saw_unavailable = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_data_chunk,
+            "expected at least one Ok data chunk before mid-stream UNAVAILABLE ({label})"
+        );
+        assert!(saw_unavailable, "expected mid-stream UNAVAILABLE ({label})");
+        assert_caller_intact(label);
+
+        let cached_resp = BackendService::read_commit(
+            &proxy,
+            req_with_upstream(
+                ReadCommitRequest {
+                    project_id: "proj-unavail".to_string(),
+                    commit_id: commit_id.clone(),
+                },
+                &url,
+                Some(token),
+            ),
+        )
+        .await
+        .expect("cached ReadCommit must still succeed after ReadFile mid-stream UNAVAILABLE");
+        assert_eq!(
+            cached_resp.into_inner().commit.unwrap().description,
+            "idp blip cached commit"
+        );
+        assert_eq!(
+            mock.state.lock().unwrap().read_commit_calls,
+            1,
+            "{label}: cached ReadCommit must hit L1/L2 with zero additional upstream calls"
+        );
+    }
+    assert_eq!(
+        mock.state.lock().unwrap().read_file_requests,
+        vec![(1, 8), (0, 0)]
+    );
+}
+
+#[test]
+fn verified_callers_state_advances_evicted_revocation_floor_when_lru_saturates() {
+    use std::num::NonZeroUsize;
+
+    let mut state = super::super::VerifiedCallersState::new(NonZeroUsize::new(2).unwrap());
+    let k1 = ("http://127.0.0.1:50051".to_string(), [1u8; 32]);
+    let k2 = ("http://127.0.0.1:50051".to_string(), [2u8; 32]);
+    let k3 = ("http://127.0.0.1:50051".to_string(), [3u8; 32]);
+    let k4 = ("http://127.0.0.1:50051".to_string(), [4u8; 32]);
+    let k_unrelated = ("http://127.0.0.1:50051".to_string(), [9u8; 32]);
+
+    let snap_0 = state.revocation_epoch;
+    state.record_revocation(k1.clone());
+    assert_eq!(state.revocation_epoch, 1);
+    assert_eq!(state.evicted_revocation_floor, 0);
+    assert!(state.key_revoked_since(&k1, snap_0));
+    assert!(!state.key_revoked_since(&k_unrelated, snap_0));
+
+    let snap_after_k1 = state.revocation_epoch;
+    state.record_revocation(k2.clone());
+    assert_eq!(state.revocation_epoch, 2);
+    assert_eq!(state.evicted_revocation_floor, 0);
+
+    // Revoking a 3rd key overflows cap=2, evicting `k1` (epoch 1) and raising floor to 1.
+    state.record_revocation(k3.clone());
+    assert_eq!(state.revocation_epoch, 3);
+    assert_eq!(state.evicted_revocation_floor, 1);
+    assert!(
+        state.key_revoked_since(&k1, snap_0),
+        "evicted revoked key must still reject pre-revocation snapshots via floor"
+    );
+    assert!(
+        !state.key_revoked_since(&k1, snap_after_k1),
+        "snapshots captured after k1's revocation must not be blocked by k1's floor"
+    );
+
+    // Re-revoking an already-tracked key (`k2`) refreshes it in place without advancing floor.
+    state.record_revocation(k2.clone());
+    assert_eq!(state.revocation_epoch, 4);
+    assert_eq!(state.evicted_revocation_floor, 1);
+    assert!(state.key_revoked_since(&k2, 3));
+
+    // Revoking `k4` evicts `k3` (epoch 3, now LRU since `k2` was refreshed), raising floor to 3.
+    state.record_revocation(k4);
+    assert_eq!(state.revocation_epoch, 5);
+    assert_eq!(state.evicted_revocation_floor, 3);
+    assert!(state.key_revoked_since(&k3, 2));
+    assert!(!state.key_revoked_since(&k3, 3));
 }

@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! gRPC `BackendService` implementation backed by [`CompositeStore`].
+//! gRPC `BackendService` implementation backed by [`CompositeStore`] via [`AuthorizedStoreFactory`].
 //!
 //! # Authority and Crash-Safety Ordering
-//! `WriteFile` and `WriteFileStream` persist file payloads to `BlobStore` before
-//! publishing `BlobRecord` rows in `MetadataStore`. `WriteTree` and `WriteCommit`
-//! delegate batched dependency checks to `CompositeStore` before exposing parent
-//! directory or commit graph records, and `WriteCommit` verifies canonical Git SHA-1
-//! digest parity on any client-supplied `commit_id` or `raw_git_commit`.
+//! Every RPC handler obtains a request-scoped [`AuthorizedStore`] from [`AuthorizedStoreFactory`]
+//! before touching storage, enforcing OIDC actor repository-suffix policy and server-verified
+//! commit attribution unconditionally. `WriteFile` and `WriteFileStream` persist file payloads
+//! to `BlobStore` before publishing `BlobRecord` rows in `MetadataStore`. `WriteTree` and
+//! `WriteCommit` delegate batched dependency checks to `CompositeStore` before exposing parent
+//! directory or commit graph records, and `WriteCommit` verifies canonical Git SHA-1 digest
+//! parity on any client-supplied `commit_id` or `raw_git_commit`.
 //!
 //! # Concurrency and Merge Invariants
 //! All object mutations (`WriteFile`, `WriteFileStream`, `WriteSymlink`, `WriteTree`,
@@ -46,9 +48,8 @@ use tracing::info;
 use cc_common::backend::backend_service_server::BackendService;
 use cc_common::backend::*;
 
-use crate::hash_utils::{
-    compute_git_tree_hash, try_compute_git_blob_hash, verify_or_compute_git_commit_hash,
-};
+use crate::auth::{AuthorizedStore, AuthorizedStoreFactory, ReadAccess, WriteAccess};
+use crate::hash_utils::{compute_git_tree_hash, try_compute_git_blob_hash};
 use crate::jj_lib_adapters::MAX_ANCESTRY_WALK_COMMITS;
 use crate::metrics::ServerMetrics;
 use crate::store::{
@@ -143,7 +144,7 @@ fn validate_optional_path(path: &str) -> Result<(), tonic::Status> {
 
 #[derive(Clone)]
 pub struct CommitCloudBackendService {
-    store: Arc<CompositeStore>,
+    authorizer: AuthorizedStoreFactory,
     write_stream_spill_threshold: usize,
     stream_spill_budget: Arc<tokio::sync::Semaphore>,
     stream_spill_budget_permits: usize,
@@ -157,9 +158,16 @@ impl CommitCloudBackendService {
     }
 
     pub fn with_metrics(store: Arc<CompositeStore>, metrics: ServerMetrics) -> Self {
+        Self::with_authorized_store(AuthorizedStoreFactory::new(store), metrics)
+    }
+
+    pub fn with_authorized_store(
+        authorizer: AuthorizedStoreFactory,
+        metrics: ServerMetrics,
+    ) -> Self {
         let stream_spill_budget_permits = spill_budget_permits(DEFAULT_STREAM_SPILL_BUDGET_BYTES);
         Self {
-            store,
+            authorizer,
             write_stream_spill_threshold: DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
             stream_spill_budget: Arc::new(tokio::sync::Semaphore::new(stream_spill_budget_permits)),
             stream_spill_budget_permits,
@@ -191,6 +199,11 @@ impl CommitCloudBackendService {
         self
     }
 
+    pub fn with_actor_repo_suffix_enforcement(mut self, enforce: bool) -> Self {
+        self.authorizer = self.authorizer.with_actor_repo_suffix_enforcement(enforce);
+        self
+    }
+
     pub fn stream_spill_budget(&self) -> &Arc<tokio::sync::Semaphore> {
         &self.stream_spill_budget
     }
@@ -199,9 +212,9 @@ impl CommitCloudBackendService {
         (self.stream_spill_budget_permits as u64).saturating_mul(STREAM_SPILL_PERMIT_QUANTUM_BYTES)
     }
 
-    fn max_in_memory_stream_bytes(&self) -> u64 {
+    fn max_in_memory_stream_bytes(&self, store: &AuthorizedStore<'_, WriteAccess>) -> u64 {
         self.write_stream_spill_threshold
-            .min(self.store.stream_memory_budget_bytes()) as u64
+            .min(store.stream_memory_budget_bytes()) as u64
     }
 
     fn check_spill_budget_capacity(
@@ -337,8 +350,20 @@ async fn compute_git_blob_hash_from_file(
 }
 
 impl CommitCloudBackendService {
+    #[cfg(test)]
     pub(crate) async fn resolve_change_prefix_with_walk_limit(
         &self,
+        req: ResolveChangePrefixRequest,
+        max_walk_commits: usize,
+    ) -> Result<ResolveChangePrefixResponse, tonic::Status> {
+        let store = self.authorizer.authorize_read_identity(None);
+        self.resolve_change_prefix_with_store_and_walk_limit(&store, req, max_walk_commits)
+            .await
+    }
+
+    async fn resolve_change_prefix_with_store_and_walk_limit(
+        &self,
+        store: &AuthorizedStore<'_, ReadAccess>,
         req: ResolveChangePrefixRequest,
         max_walk_commits: usize,
     ) -> Result<ResolveChangePrefixResponse, tonic::Status> {
@@ -361,18 +386,17 @@ impl CommitCloudBackendService {
             }
             let effective_project_id = if let Some(rid) = req.repo_id {
                 validate_identifier(&rid, "repo_id")?;
-                let repo_project_id = self
-                    .store
+                let repo_project_id = store
                     .resolve_repo_project(&rid, "resolving change prefixes")
                     .await?;
                 if repo_project_id != req.project_id {
-                    self.store
+                    store
                         .verify_repo_project(&rid, &req.project_id, "resolving change prefixes")
                         .await?;
                 }
                 req.project_id.clone()
             } else {
-                self.store
+                store
                     .resolve_project_namespace(&req.project_id, "resolving change prefixes")
                     .await?
             };
@@ -382,8 +406,7 @@ impl CommitCloudBackendService {
                 .repo_id
                 .expect("checked repo_id.is_some() when visible_head_ids is empty");
             validate_identifier(&rid, "repo_id")?;
-            let (repo_project_id, op_heads) =
-                self.store.get_repo_project_and_op_heads(&rid).await?;
+            let (repo_project_id, op_heads) = store.get_repo_project_and_op_heads(&rid).await?;
             if repo_project_id != req.project_id {
                 return Err(tonic::Status::failed_precondition(format!(
                     "repository '{rid}' belongs to project '{repo_project_id}', not '{}'",
@@ -405,8 +428,7 @@ impl CommitCloudBackendService {
                 let view_id = if op_id.as_slice() == cc_common::ROOT_OPERATION_ID_BYTES {
                     cc_common::ROOT_VIEW_ID_BYTES.to_vec()
                 } else {
-                    let op = self
-                        .store
+                    let op = store
                         .get_operation_in_repo(&rid, &op_id)
                         .await?
                         .ok_or_else(|| {
@@ -437,8 +459,7 @@ impl CommitCloudBackendService {
                     roots.push(cc_common::ROOT_COMMIT_ID_BYTES.to_vec());
                     continue;
                 }
-                let view = self
-                    .store
+                let view = store
                     .get_view_in_repo(&rid, &view_id)
                     .await?
                     .ok_or_else(|| {
@@ -519,8 +540,7 @@ impl CommitCloudBackendService {
             {
                 (cc_common::ROOT_CHANGE_ID_BYTES.to_vec(), Vec::new())
             } else {
-                let commit = self
-                    .store
+                let commit = store
                     .get_commit_in_project(&effective_project_id, &commit_id)
                     .await?
                     .ok_or_else(|| {
@@ -623,6 +643,7 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<RegisterProjectRequest>,
     ) -> Result<tonic::Response<RegisterProjectResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         let project_id = match req.project_id {
             Some(raw) => {
@@ -633,7 +654,7 @@ impl BackendService for CommitCloudBackendService {
         };
         let clean_name = normalize_optional_name(req.name.as_deref(), "name")?;
         info!("Registering project: {}", project_id);
-        self.store.register_project(&project_id, clean_name).await?;
+        store.register_project(&project_id, clean_name).await?;
         Ok(tonic::Response::new(RegisterProjectResponse { project_id }))
     }
 
@@ -641,6 +662,7 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<RegisterRepositoryRequest>,
     ) -> Result<tonic::Response<RegisterRepositoryResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         match HashAlgorithm::try_from(req.hash_algorithm) {
             Ok(HashAlgorithm::Unspecified | HashAlgorithm::Sha1) => {}
@@ -656,13 +678,10 @@ impl BackendService for CommitCloudBackendService {
                 )));
             }
         }
-        let repo_id = match req.repo_id {
-            Some(raw) => {
-                validate_identifier(&raw, "repo_id")?;
-                raw
-            }
-            None => uuid::Uuid::new_v4().to_string(),
-        };
+        if let Some(raw) = req.repo_id.as_deref() {
+            validate_identifier(raw, "repo_id")?;
+        }
+        let repo_id = store.resolve_registration_repo_id(req.repo_id)?;
         let requested_project = if req.project_id.is_empty() {
             None
         } else {
@@ -674,8 +693,7 @@ impl BackendService for CommitCloudBackendService {
             "Registering repository: {} (requested project: {:?})",
             repo_id, requested_project
         );
-        let project_id = self
-            .store
+        let project_id = store
             .register_repo_in_project(&repo_id, requested_project, clean_name)
             .await?;
         Ok(tonic::Response::new(RegisterRepositoryResponse {
@@ -688,9 +706,14 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<DeleteRepositoryRequest>,
     ) -> Result<tonic::Response<DeleteRepositoryResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let remote_addr = request
             .remote_addr()
             .map_or_else(|| "unknown".to_string(), |addr| addr.to_string());
+        let caller = store.caller_identity();
+        let caller_kind = caller.map_or("unauthenticated", |c| c.kind.as_str());
+        let caller_subject = caller.map(|c| c.subject.as_str());
+        let caller_uid = caller.and_then(|c| c.actor_uid.as_deref());
         let req = request.into_inner();
         validate_identifier(&req.repo_id, "repo_id")?;
         let expected_project_id = match req.project_id.as_deref() {
@@ -700,20 +723,21 @@ impl BackendService for CommitCloudBackendService {
             }
             None => None,
         };
-        let existed = match self
-            .store
+        let existed = match store
             .delete_repository(&req.repo_id, expected_project_id)
             .await
         {
             Ok(existed) => existed,
-            Err(err) => {
-                let status = tonic::Status::from(err);
+            Err(status) => {
                 tracing::warn!(
                     target: "audit",
                     event = "delete_repository_rejected",
                     repo_id = %req.repo_id,
                     project_id = ?expected_project_id,
                     remote_addr = %remote_addr,
+                    caller_kind = caller_kind,
+                    caller_subject = ?caller_subject,
+                    caller_uid = ?caller_uid,
                     code = ?status.code(),
                     error = %status.message(),
                     "Repository deletion rejected"
@@ -727,6 +751,9 @@ impl BackendService for CommitCloudBackendService {
             repo_id = %req.repo_id,
             project_id = ?expected_project_id,
             remote_addr = %remote_addr,
+            caller_kind = caller_kind,
+            caller_subject = ?caller_subject,
+            caller_uid = ?caller_uid,
             existed = existed,
             "Repository deleted"
         );
@@ -738,10 +765,11 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<ReadCommitRequest>,
     ) -> Result<tonic::Response<ReadCommitResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
         validate_digest_len(&req.commit_id, cc_common::COMMIT_ID_LENGTH, "commit_id")?;
-        let commit = match self.store.get_commit(&req.project_id, &req.commit_id).await {
+        let commit = match store.get_commit(&req.project_id, &req.commit_id).await {
             Ok(commit) => commit,
             Err(StoreError::ObjectNotFound { .. })
                 if req.commit_id.as_slice() == cc_common::ROOT_COMMIT_ID_BYTES =>
@@ -786,6 +814,7 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<WriteCommitRequest>,
     ) -> Result<tonic::Response<WriteCommitResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
         let mut commit = req.commit.ok_or_else(|| {
@@ -802,18 +831,7 @@ impl BackendService for CommitCloudBackendService {
             ));
         }
 
-        let commit_id = verify_or_compute_git_commit_hash(&mut commit)
-            .map_err(tonic::Status::invalid_argument)?;
-        commit.commit_id = commit_id.clone();
-        info!(
-            "Writing commit {} for project {}",
-            hex::encode(&commit_id),
-            req.project_id
-        );
-
-        self.store
-            .put_commit(&req.project_id, &commit_id, &commit)
-            .await?;
+        let commit_id = store.put_commit(&req.project_id, &mut commit).await?;
         self.metrics.record_commit();
         Ok(tonic::Response::new(WriteCommitResponse { commit_id }))
     }
@@ -822,10 +840,10 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<ListCommitsRequest>,
     ) -> Result<tonic::Response<ListCommitsResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
-        let (commit_ids, next_page_token, sync_token) = self
-            .store
+        let (commit_ids, next_page_token, sync_token) = store
             .list_commits_with_sync(
                 &req.project_id,
                 &req.page_token,
@@ -844,10 +862,10 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<ResolveCommitPrefixRequest>,
     ) -> Result<tonic::Response<ResolveCommitPrefixResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
-        let resolution = self
-            .store
+        let resolution = store
             .resolve_commit_prefix(&req.project_id, &req.hex_prefix)
             .await?;
         let (status, matched_commit_id) = match resolution {
@@ -869,8 +887,13 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<ResolveChangePrefixRequest>,
     ) -> Result<tonic::Response<ResolveChangePrefixResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_read(&request);
         let resp = self
-            .resolve_change_prefix_with_walk_limit(request.into_inner(), MAX_ANCESTRY_WALK_COMMITS)
+            .resolve_change_prefix_with_store_and_walk_limit(
+                &store,
+                request.into_inner(),
+                MAX_ANCESTRY_WALK_COMMITS,
+            )
             .await?;
         Ok(tonic::Response::new(resp))
     }
@@ -879,12 +902,12 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<ReadTreeRequest>,
     ) -> Result<tonic::Response<ReadTreeResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
         validate_digest_len(&req.tree_id, cc_common::TREE_ID_LENGTH, "tree_id")?;
         validate_optional_path(&req.path)?;
-        let (entries, next_page_token) = self
-            .store
+        let (entries, next_page_token) = store
             .get_tree_page(
                 &req.project_id,
                 &req.tree_id,
@@ -903,12 +926,13 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<WriteTreeRequest>,
     ) -> Result<tonic::Response<WriteTreeResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
         validate_optional_path(&req.path)?;
         let tree_id =
             compute_git_tree_hash(&req.entries).map_err(tonic::Status::invalid_argument)?;
-        self.store
+        store
             .put_tree(&req.project_id, &tree_id, &req.entries)
             .await?;
         Ok(tonic::Response::new(WriteTreeResponse { tree_id }))
@@ -921,13 +945,13 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<ReadFileRequest>,
     ) -> Result<tonic::Response<Self::ReadFileStream>, tonic::Status> {
+        let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
         validate_digest_len(&req.file_id, cc_common::FILE_ID_LENGTH, "file_id")?;
         validate_optional_path(&req.path)?;
         let max_bytes = (req.max_bytes > 0).then_some(req.max_bytes);
-        let mut chunk_rx = self
-            .store
+        let mut chunk_rx = store
             .get_file_range_stream(&req.project_id, &req.file_id, req.offset, max_bytes)
             .await?;
 
@@ -955,12 +979,13 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<WriteFileRequest>,
     ) -> Result<tonic::Response<WriteFileResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
         validate_optional_path(&req.path)?;
         let file_id =
             try_compute_git_blob_hash(&req.content).map_err(tonic::Status::invalid_argument)?;
-        self.store
+        store
             .put_file(&req.project_id, &file_id, Bytes::from(req.content))
             .await?;
         Ok(tonic::Response::new(WriteFileResponse { file_id }))
@@ -970,11 +995,11 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<tonic::Streaming<WriteFileChunk>>,
     ) -> Result<tonic::Response<WriteFileResponse>, tonic::Status> {
-        let max_file_bytes = self
-            .store
+        let store = self.authorizer.authorize_write(&request)?;
+        let max_file_bytes = store
             .max_blob_size_bytes()
             .map_or(MAX_STREAM_FILE_BYTES, |cap| cap.min(MAX_STREAM_FILE_BYTES));
-        let max_in_memory_bytes = self.max_in_memory_stream_bytes();
+        let max_in_memory_bytes = self.max_in_memory_stream_bytes(&store);
         let mut stream = request.into_inner();
         let mut project_id: Option<String> = None;
         let mut file_path = String::new();
@@ -1015,7 +1040,7 @@ impl BackendService for CommitCloudBackendService {
                         }
                         expected_file_id = Some(exp_id);
                     }
-                    self.store
+                    store
                         .resolve_project_namespace(&frame.project_id, "writing files")
                         .await?;
                     project_id = Some(frame.project_id);
@@ -1073,8 +1098,7 @@ impl BackendService for CommitCloudBackendService {
                             && buf.len().saturating_add(frame.chunk.len())
                                 <= self.write_stream_spill_threshold;
                         let acquired = if fits_threshold {
-                            self.store
-                                .try_acquire_stream_memory_permit(frame.chunk.len())
+                            store.try_acquire_stream_memory_permit(frame.chunk.len())
                         } else {
                             None
                         };
@@ -1178,7 +1202,7 @@ impl BackendService for CommitCloudBackendService {
                         hex::encode(&file_id)
                     )));
                 }
-                self.store.put_file(&project_id, &file_id, content).await?;
+                store.put_file(&project_id, &file_id, content).await?;
                 drop(permit);
                 Ok(tonic::Response::new(WriteFileResponse { file_id }))
             }
@@ -1208,7 +1232,7 @@ impl BackendService for CommitCloudBackendService {
                         hex::encode(&file_id)
                     )));
                 }
-                self.store
+                store
                     .put_file_from_temp_file(&project_id, &file_id, disk.path(), total_bytes)
                     .await?;
                 drop(disk);
@@ -1221,14 +1245,12 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<ReadSymlinkRequest>,
     ) -> Result<tonic::Response<ReadSymlinkResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
         validate_digest_len(&req.symlink_id, cc_common::SYMLINK_ID_LENGTH, "symlink_id")?;
         validate_optional_path(&req.path)?;
-        let target = self
-            .store
-            .get_symlink(&req.project_id, &req.symlink_id)
-            .await?;
+        let target = store.get_symlink(&req.project_id, &req.symlink_id).await?;
         Ok(tonic::Response::new(ReadSymlinkResponse { target }))
     }
 
@@ -1236,6 +1258,7 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<WriteSymlinkRequest>,
     ) -> Result<tonic::Response<WriteSymlinkResponse>, tonic::Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
         validate_optional_path(&req.path)?;
@@ -1246,7 +1269,7 @@ impl BackendService for CommitCloudBackendService {
         }
         let symlink_id = try_compute_git_blob_hash(req.target.as_bytes())
             .map_err(tonic::Status::invalid_argument)?;
-        self.store
+        store
             .put_symlink(&req.project_id, &symlink_id, &req.target)
             .await?;
         Ok(tonic::Response::new(WriteSymlinkResponse { symlink_id }))

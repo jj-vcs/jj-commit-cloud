@@ -183,7 +183,6 @@ async fn singleflight_waiter_sees_result_published_before_it_starts_waiting() {
     // The leader finishes after the waiter joined but before it starts waiting. A waiter
     // parked on an edge-triggered `Notify` lost its only wakeup in this window.
     leader.publish(&tree_payload(&id, "published"));
-    drop(leader);
     let seen = tokio::time::timeout(Duration::from_secs(5), waiter.wait_for(Option::is_some))
         .await
         .expect("waiter must not hang")
@@ -204,7 +203,6 @@ async fn singleflight_waiter_sees_result_published_before_it_starts_waiting() {
         panic!("second waits")
     };
     err_leader.publish_err(&tonic::Status::not_found("missing"));
-    drop(err_leader);
     let err_seen =
         tokio::time::timeout(Duration::from_secs(5), err_waiter.wait_for(Option::is_some))
             .await
@@ -1299,4 +1297,178 @@ async fn singleflight_propagates_leader_errors_to_coalesced_waiters_without_retr
     let st = cache.stats();
     assert_eq!(st.misses, 1);
     assert_eq!(st.singleflight_coalesced, 7);
+}
+
+#[tokio::test]
+async fn singleflight_unauthenticated_coalesces_same_auth_fingerprint_and_retries_different_credential()
+ {
+    use super::super::fingerprint_auth_header;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap());
+    // Both rotating tokens map to the same verified caller scope key.
+    let verified_scope = CacheScope::new_with_verified_caller(
+        "https://commitcloud.example.com",
+        "repo-alpha",
+        &"a".repeat(64),
+    );
+    let fp_bad = fingerprint_auth_header(Some("Bearer expired-token"));
+    let fp_good = fingerprint_auth_header(Some("Bearer fresh-rotated-token"));
+    assert_ne!(fp_bad, fp_good);
+
+    // (a) Concurrent waiters sharing the exact same `auth_fingerprint` coalesce into 1 upstream
+    //     RPC when the leader hits `UNAUTHENTICATED`.
+    let id_same = vec![0x9d; 20];
+    let same_calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, mut entered_rx) = watch::channel(false);
+    let (release_tx, release_rx) = watch::channel(false);
+
+    let leader = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        let scope = verified_scope.clone();
+        let id = id_same.clone();
+        let calls = Arc::clone(&same_calls);
+        let mut release_rx = release_rx.clone();
+        async move {
+            cache
+                .get_or_fetch_with_auth(&scope, fp_bad, ObjectKind::Tree, &id, || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(true);
+                    let _ = release_rx.wait_for(|&v| v).await;
+                    Err(tonic::Status::with_details(
+                        tonic::Code::Unauthenticated,
+                        "token revoked",
+                        Bytes::from_static(b"revoked-detail"),
+                    ))
+                })
+                .await
+        }
+    });
+    entered_rx.wait_for(|&v| v).await.unwrap();
+
+    let mut same_waiters = tokio::task::JoinSet::new();
+    for _ in 0..5 {
+        let cache = Arc::clone(&cache);
+        let scope = verified_scope.clone();
+        let id = id_same.clone();
+        let calls = Arc::clone(&same_calls);
+        same_waiters.spawn(async move {
+            cache
+                .get_or_fetch_with_auth(&scope, fp_bad, ObjectKind::Tree, &id, || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    panic!("same-fingerprint waiter must not retry upstream after UNAUTHENTICATED");
+                })
+                .await
+        });
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while cache.stats().singleflight_coalesced < 5 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let _ = release_tx.send(true);
+
+    let leader_err = leader.await.unwrap().unwrap_err();
+    assert_eq!(leader_err.code(), tonic::Code::Unauthenticated);
+    assert_eq!(leader_err.message(), "token revoked");
+    assert_eq!(leader_err.details(), b"revoked-detail");
+    while let Some(res) = same_waiters.join_next().await {
+        let err = res.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        assert_eq!(err.message(), "token revoked");
+        assert_eq!(err.details(), b"revoked-detail");
+    }
+    assert_eq!(
+        same_calls.load(Ordering::SeqCst),
+        1,
+        "same-fingerprint waiters must coalesce into exactly 1 upstream RPC on UNAUTHENTICATED"
+    );
+
+    // (b) When a sibling waiter with a DIFFERENT `auth_fingerprint` coalesces onto the same
+    //     verified scope flight, `fp_bad` waiters fail immediately while `fp_good` retries
+    //     upstream and succeeds.
+    let id_mixed = vec![0x9e; 20];
+    let expected = tree_payload(&id_mixed, "rotated-ok");
+    let bad_calls = Arc::new(AtomicUsize::new(0));
+    let good_calls = Arc::new(AtomicUsize::new(0));
+    let (mixed_entered_tx, mut mixed_entered_rx) = watch::channel(false);
+    let (mixed_release_tx, mixed_release_rx) = watch::channel(false);
+
+    let mixed_leader = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        let scope = verified_scope.clone();
+        let id = id_mixed.clone();
+        let bad_calls = Arc::clone(&bad_calls);
+        let mut release_rx = mixed_release_rx.clone();
+        async move {
+            cache
+                .get_or_fetch_with_auth(&scope, fp_bad, ObjectKind::Tree, &id, || async move {
+                    bad_calls.fetch_add(1, Ordering::SeqCst);
+                    let _ = mixed_entered_tx.send(true);
+                    let _ = release_rx.wait_for(|&v| v).await;
+                    Err(tonic::Status::unauthenticated("expired leader token"))
+                })
+                .await
+        }
+    });
+    mixed_entered_rx.wait_for(|&v| v).await.unwrap();
+
+    let before_coalesced = cache.stats().singleflight_coalesced;
+    let mut bad_waiters = tokio::task::JoinSet::new();
+    for _ in 0..3 {
+        let cache = Arc::clone(&cache);
+        let scope = verified_scope.clone();
+        let id = id_mixed.clone();
+        let bad_calls = Arc::clone(&bad_calls);
+        bad_waiters.spawn(async move {
+            cache
+                .get_or_fetch_with_auth(&scope, fp_bad, ObjectKind::Tree, &id, || async move {
+                    bad_calls.fetch_add(1, Ordering::SeqCst);
+                    panic!("same-fingerprint waiter must not retry upstream");
+                })
+                .await
+        });
+    }
+    let good_waiter = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        let scope = verified_scope.clone();
+        let id = id_mixed.clone();
+        let expected = expected.clone();
+        let good_calls = Arc::clone(&good_calls);
+        async move {
+            cache
+                .get_or_fetch_with_auth(&scope, fp_good, ObjectKind::Tree, &id, || async move {
+                    good_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(expected)
+                })
+                .await
+        }
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while cache.stats().singleflight_coalesced < before_coalesced + 4 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let _ = mixed_release_tx.send(true);
+
+    assert_eq!(
+        mixed_leader.await.unwrap().unwrap_err().code(),
+        tonic::Code::Unauthenticated
+    );
+    while let Some(res) = bad_waiters.join_next().await {
+        assert_eq!(
+            res.unwrap().unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+    }
+    assert_eq!(
+        good_waiter
+            .await
+            .unwrap()
+            .expect("different-fingerprint waiter must retry and succeed"),
+        expected
+    );
+    assert_eq!(bad_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(good_calls.load(Ordering::SeqCst), 1);
 }

@@ -20,9 +20,11 @@
 //!
 //! # Concurrency and Merge Invariants
 //! `lock()` is an intentional client-side no-op. `get_op_heads` invokes `ReconcileOpHeads`
-//! so jj-cc-server merges divergent operation heads without cross-client locks. When
-//! divergent operations carry cross-branch commit rewrites that require descendant
-//! rebasing, `ReconcileOpHeads` sets `client_resolution_required = true` with `current_op_head_ids` so `jj_lib` resolves the rewrites against `DefaultIndexStore`.
+//! so jj-cc-server merges divergent operation heads without cross-client locks, falling back
+//! to `GetOpHeads` on `ABORTED`, `UNIMPLEMENTED`, or `PERMISSION_DENIED` (read-only callers).
+//! When divergent operations carry cross-branch commit rewrites that require descendant
+//! rebasing, `ReconcileOpHeads` sets `client_resolution_required = true` with
+//! `current_op_head_ids` so `jj_lib` resolves the rewrites against `DefaultIndexStore`.
 //! `UpdateOpHeads` removes `old_ids` and appends `new_id` while retaining concurrent
 //! sibling heads.
 //!
@@ -124,6 +126,15 @@ impl CommitCloudOpHeadsStore {
                         code = ?status.code(),
                         error = %status.message(),
                         "ReconcileOpHeads unavailable or contended; falling back to GetOpHeads"
+                    );
+                    return Ok(None);
+                }
+                Err(status) if status.code() == tonic::Code::PermissionDenied => {
+                    tracing::debug!(
+                        repo_id = %repo_id,
+                        code = ?status.code(),
+                        error = %status.message(),
+                        "ReconcileOpHeads denied; falling back to GetOpHeads"
                     );
                     return Ok(None);
                 }
@@ -230,6 +241,7 @@ mod tests {
 
     struct ConfigurableOpHeadsServer {
         op_head_ids: Vec<Vec<u8>>,
+        get_op_heads_error: Option<tonic::Code>,
         reconcile_status: tonic::Code,
     }
 
@@ -263,6 +275,9 @@ mod tests {
             &self,
             _: Request<GetOpHeadsRequest>,
         ) -> Result<Response<GetOpHeadsResponse>, Status> {
+            if let Some(code) = self.get_op_heads_error {
+                return Err(Status::new(code, "get_op_heads status"));
+            }
             Ok(Response::new(GetOpHeadsResponse {
                 op_head_ids: self.op_head_ids.clone(),
             }))
@@ -314,6 +329,7 @@ mod tests {
     async fn get_op_heads_without_reconciliation_rejects_invalid_id_length() {
         let url = spawn_mock_op_heads_server(ConfigurableOpHeadsServer {
             op_head_ids: vec![vec![0xaa; 5]],
+            get_op_heads_error: None,
             reconcile_status: tonic::Code::Unimplemented,
         })
         .await;
@@ -346,6 +362,7 @@ mod tests {
         for code in [tonic::Code::Aborted, tonic::Code::Unimplemented] {
             let url = spawn_mock_op_heads_server(ConfigurableOpHeadsServer {
                 op_head_ids: vec![head_a.clone(), head_b.clone()],
+                get_op_heads_error: None,
                 reconcile_status: code,
             })
             .await;
@@ -357,26 +374,72 @@ mod tests {
             assert_eq!(heads, expected);
         }
 
-        // Non-fallback errors such as PermissionDenied must still propagate.
+        // Non-fallback errors such as Unauthenticated must still propagate.
+        let unauth_url = spawn_mock_op_heads_server(ConfigurableOpHeadsServer {
+            op_head_ids: vec![head_a],
+            get_op_heads_error: None,
+            reconcile_status: tonic::Code::Unauthenticated,
+        })
+        .await;
+        let unauth_store = CommitCloudOpHeadsStore::new("repo-1".to_string(), unauth_url);
+        assert!(
+            unauth_store
+                .get_op_heads_with_reconciliation()
+                .await
+                .is_err(),
+            "Unauthenticated from ReconcileOpHeads must not fall back silently"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_op_heads_falls_back_on_permission_denied() {
+        let head_a = vec![0x33; cc_common::OPERATION_ID_LENGTH];
+        let head_b = vec![0x44; cc_common::OPERATION_ID_LENGTH];
+        let expected = vec![
+            OperationId::from_bytes(&head_a),
+            OperationId::from_bytes(&head_b),
+        ];
+
+        // Read-only credentials: ReconcileOpHeads returns PermissionDenied, GetOpHeads succeeds.
+        let readonly_url = spawn_mock_op_heads_server(ConfigurableOpHeadsServer {
+            op_head_ids: vec![head_a.clone(), head_b.clone()],
+            get_op_heads_error: None,
+            reconcile_status: tonic::Code::PermissionDenied,
+        })
+        .await;
+        let readonly_store = CommitCloudOpHeadsStore::new("repo-1".to_string(), readonly_url);
+        let heads = OpHeadsStore::get_op_heads(&readonly_store)
+            .await
+            .expect("PermissionDenied on ReconcileOpHeads must fall back to GetOpHeads");
+        assert_eq!(heads, expected);
+
+        // Truly unauthorized caller: both ReconcileOpHeads and GetOpHeads return PermissionDenied.
         let denied_url = spawn_mock_op_heads_server(ConfigurableOpHeadsServer {
             op_head_ids: vec![head_a],
+            get_op_heads_error: Some(tonic::Code::PermissionDenied),
             reconcile_status: tonic::Code::PermissionDenied,
         })
         .await;
         let denied_store = CommitCloudOpHeadsStore::new("repo-1".to_string(), denied_url);
-        assert!(
-            denied_store
-                .get_op_heads_with_reconciliation()
-                .await
-                .is_err(),
-            "PermissionDenied from ReconcileOpHeads must not fall back silently"
-        );
+        let err = OpHeadsStore::get_op_heads(&denied_store)
+            .await
+            .expect_err("PermissionDenied from both ReconcileOpHeads and GetOpHeads must fail");
+        match err {
+            OpHeadsStoreError::Read(source) => {
+                let status = source
+                    .downcast_ref::<Status>()
+                    .expect("expected tonic::Status error source");
+                assert_eq!(status.code(), tonic::Code::PermissionDenied);
+            }
+            other => panic!("expected OpHeadsStoreError::Read, got {other:?}"),
+        }
     }
 
     #[tokio::test]
     async fn get_op_heads_rejects_empty_response_directly_and_on_reconcile_fallback() {
         let direct_url = spawn_mock_op_heads_server(ConfigurableOpHeadsServer {
             op_head_ids: Vec::new(),
+            get_op_heads_error: None,
             reconcile_status: tonic::Code::Unimplemented,
         })
         .await;
@@ -395,9 +458,14 @@ mod tests {
             other => panic!("expected OpHeadsStoreError::Read, got {other:?}"),
         }
 
-        for code in [tonic::Code::Aborted, tonic::Code::Unimplemented] {
+        for code in [
+            tonic::Code::Aborted,
+            tonic::Code::Unimplemented,
+            tonic::Code::PermissionDenied,
+        ] {
             let fallback_url = spawn_mock_op_heads_server(ConfigurableOpHeadsServer {
                 op_head_ids: Vec::new(),
+                get_op_heads_error: None,
                 reconcile_status: code,
             })
             .await;

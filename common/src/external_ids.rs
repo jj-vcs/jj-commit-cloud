@@ -16,25 +16,32 @@
 //!
 //! # Cross-Process and RPC Boundaries
 //! Enforces the `common/proto/backend.proto` `Commit.external_ids` wire contract: at most
-//! [`MAX_EXTERNAL_IDS`] (16) entries per commit, lowercase ASCII `[a-z0-9._-]` keys of
+//! [`MAX_EXTERNAL_IDS`] (16) non-actor entries per commit (plus optional server-stamped
+//! `"actor-sub"` and `"actor-uid"` keys), lowercase ASCII `[a-z0-9._-]` keys of
 //! `1..=MAX_EXTERNAL_ID_KEY_LEN` (64) bytes excluding `"."` and `".."`, and values of
-//! `1..=MAX_EXTERNAL_ID_VALUE_LEN` (64) bytes (exact 20 bytes for `"git-sha1"` and exact
-//! 32 bytes for `"git-sha256"`).
+//! `1..=MAX_EXTERNAL_ID_VALUE_LEN` (64) bytes (exact 20 bytes for `"git-sha1"`, exact
+//! 32 bytes for `"git-sha256"`, and `1..=MAX_ACTOR_EXTERNAL_ID_LEN` (256) valid non-blank
+//! non-control UTF-8 bytes for `"actor-sub"` and `"actor-uid"`).
 
 use std::collections::HashMap;
 
 pub const MAX_EXTERNAL_IDS: usize = 16;
 pub const MAX_EXTERNAL_ID_KEY_LEN: usize = 64;
 pub const MAX_EXTERNAL_ID_VALUE_LEN: usize = 64;
+pub const MAX_ACTOR_EXTERNAL_ID_LEN: usize = 256;
 pub const GIT_SHA1_ID_LENGTH: usize = 20;
 pub const GIT_SHA256_ID_LENGTH: usize = 32;
 
 /// Validates `Commit.external_ids` entries against the `backend.proto` wire contract.
 pub fn validate_external_ids(external_ids: &HashMap<String, Vec<u8>>) -> Result<(), String> {
-    if external_ids.len() > MAX_EXTERNAL_IDS {
+    // Server-stamped `actor-sub` and `actor-uid` are added alongside up to 16 client keys.
+    let non_actor_count = external_ids
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "actor-sub" | "actor-uid"))
+        .count();
+    if non_actor_count > MAX_EXTERNAL_IDS {
         return Err(format!(
-            "external_ids count ({}) exceeds maximum ({MAX_EXTERNAL_IDS})",
-            external_ids.len()
+            "external_ids count ({non_actor_count}) exceeds maximum ({MAX_EXTERNAL_IDS})"
         ));
     }
     for (key, value) in external_ids {
@@ -50,26 +57,50 @@ pub fn validate_external_ids(external_ids: &HashMap<String, Vec<u8>>) -> Result<
                 "invalid external_ids key {key:?} (must be 1..={MAX_EXTERNAL_ID_KEY_LEN} ASCII [a-z0-9._-] characters, excluding \".\" and \"..\")"
             ));
         }
-        if value.is_empty() || value.len() > MAX_EXTERNAL_ID_VALUE_LEN {
-            return Err(format!(
-                "external_ids[{key:?}] must be 1..={MAX_EXTERNAL_ID_VALUE_LEN} bytes (got {} bytes)",
-                value.len()
-            ));
-        }
         match key.as_str() {
-            "git-sha1" if value.len() != GIT_SHA1_ID_LENGTH => {
-                return Err(format!(
-                    "external_ids['git-sha1'] must be {GIT_SHA1_ID_LENGTH} bytes (got {} bytes)",
-                    value.len()
-                ));
+            "git-sha1" => {
+                if value.len() != GIT_SHA1_ID_LENGTH {
+                    return Err(format!(
+                        "external_ids['git-sha1'] must be {GIT_SHA1_ID_LENGTH} bytes (got {} bytes)",
+                        value.len()
+                    ));
+                }
             }
-            "git-sha256" if value.len() != GIT_SHA256_ID_LENGTH => {
-                return Err(format!(
-                    "external_ids['git-sha256'] must be {GIT_SHA256_ID_LENGTH} bytes (got {} bytes)",
-                    value.len()
-                ));
+            "git-sha256" => {
+                if value.len() != GIT_SHA256_ID_LENGTH {
+                    return Err(format!(
+                        "external_ids['git-sha256'] must be {GIT_SHA256_ID_LENGTH} bytes (got {} bytes)",
+                        value.len()
+                    ));
+                }
             }
-            _ => {}
+            // Rollout ordering: older clients enforce the generic 64-byte `external_ids` cap
+            // across all keys, so clients must pick up this codec change before servers enable
+            // OIDC or Kubernetes identities whose `actor-sub` or `actor-uid` exceeds 64 bytes
+            // (matching `MAX_ACTOR_EXTERNAL_ID_LEN` on the server).
+            "actor-sub" | "actor-uid" => {
+                if value.is_empty() || value.len() > MAX_ACTOR_EXTERNAL_ID_LEN {
+                    return Err(format!(
+                        "external_ids[{key:?}] must be 1..={MAX_ACTOR_EXTERNAL_ID_LEN} bytes (got {} bytes)",
+                        value.len()
+                    ));
+                }
+                let text = std::str::from_utf8(value)
+                    .map_err(|_| format!("external_ids[{key:?}] must be valid UTF-8"))?;
+                if text.trim().is_empty() || text.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(format!(
+                        "external_ids[{key:?}] must not be blank or contain ASCII control characters"
+                    ));
+                }
+            }
+            _ => {
+                if value.is_empty() || value.len() > MAX_EXTERNAL_ID_VALUE_LEN {
+                    return Err(format!(
+                        "external_ids[{key:?}] must be 1..={MAX_EXTERNAL_ID_VALUE_LEN} bytes (got {} bytes)",
+                        value.len()
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -93,6 +124,16 @@ mod tests {
             map.insert(format!("custom.key_{i}-v1"), vec![0x22]);
         }
         assert_eq!(map.len(), MAX_EXTERNAL_IDS);
+        // Server-stamped actor keys may be added alongside 16 client entries up to 256 bytes each.
+        map.insert(
+            "actor-sub".to_string(),
+            vec![b'a'; MAX_ACTOR_EXTERNAL_ID_LEN],
+        );
+        map.insert(
+            "actor-uid".to_string(),
+            vec![b'u'; MAX_ACTOR_EXTERNAL_ID_LEN],
+        );
+        assert_eq!(map.len(), MAX_EXTERNAL_IDS + 2);
         assert!(validate_external_ids(&map).is_ok());
     }
 
@@ -107,8 +148,8 @@ mod tests {
             ("bad key", vec![1]),
             ("bad\0key", vec![1]),
             ("café", vec![1]),
-            ("GIT-SHA1", vec![1; 5]),
-            ("Git-Sha256", vec![1; 5]),
+            ("GIT-SHA1", vec![0xaa; GIT_SHA1_ID_LENGTH]),
+            ("Git-Sha256", vec![0xbb; GIT_SHA256_ID_LENGTH]),
             ("UpperKey", vec![1]),
             (overlong_key.as_str(), vec![1]),
             ("git-sha1", vec![0xaa; GIT_SHA1_ID_LENGTH - 1]),
@@ -117,6 +158,16 @@ mod tests {
             ("git-sha256", vec![0xbb; GIT_SHA256_ID_LENGTH + 1]),
             ("perforce-cl", vec![]),
             ("perforce-cl", vec![1; MAX_EXTERNAL_ID_VALUE_LEN + 1]),
+            ("actor-sub", vec![]),
+            ("actor-sub", vec![b'a'; MAX_ACTOR_EXTERNAL_ID_LEN + 1]),
+            ("actor-sub", b"   ".to_vec()),
+            ("actor-sub", b"user\nid".to_vec()),
+            ("actor-sub", vec![0xff, 0xfe]),
+            ("actor-uid", vec![]),
+            ("actor-uid", vec![b'u'; MAX_ACTOR_EXTERNAL_ID_LEN + 1]),
+            ("actor-uid", b"\t".to_vec()),
+            ("actor-uid", b"uid\x00x".to_vec()),
+            ("actor-uid", vec![0x80]),
         ] {
             let mut map = HashMap::new();
             map.insert(bad_key.to_string(), bad_val);

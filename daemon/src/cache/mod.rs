@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Two-tier (L1 byte-bounded memory LRU + optional L2 local disk CAS) immutable object cache
-//! with `(upstream_url, namespace_id, caller_auth_fingerprint)` scoping and singleflight.
+//! with `(upstream_url, namespace_id, caller_isolation_key)` scoping and singleflight.
 //!
 //! # Authority and Crash-Safety Ordering
 //! When L2 is enabled, shared `Tree`/`Symlink`/`File` (`objects/<upstream_hex>/...`) and scoped
@@ -182,13 +182,17 @@ impl From<std::io::Error> for CacheRangeError {
     }
 }
 
-fn normalize_cache_upstream_url(upstream_url: &str) -> String {
+pub(crate) fn normalize_cache_upstream_url(upstream_url: &str) -> String {
     crate::upstream::normalize_origin(upstream_url).unwrap_or_else(|_| {
         upstream_url
             .trim()
             .trim_end_matches('/')
             .to_ascii_lowercase()
     })
+}
+
+pub(crate) fn is_valid_id(id_bytes: &[u8]) -> bool {
+    is_valid_object_id(id_bytes)
 }
 
 fn namespace_scope_hex(normalized_url: &str, namespace_id: &str) -> String {
@@ -200,7 +204,7 @@ fn namespace_scope_hex(normalized_url: &str, namespace_id: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Logical `(upstream_url, namespace_id, caller_auth_fingerprint)` isolation boundary
+/// Logical `(upstream_url, namespace_id, caller_isolation_key)` isolation boundary
 /// for cached lookups.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheScope {
@@ -225,9 +229,33 @@ impl CacheScope {
         namespace_id: impl AsRef<str>,
         auth_header: Option<&str>,
     ) -> Self {
+        let auth_fingerprint = fingerprint_auth_header(auth_header);
+        Self::from_caller_digest(upstream_url, namespace_id, auth_fingerprint)
+    }
+
+    /// Builds a [`CacheScope`] isolated by a server-verified stable caller key (64-char
+    /// lowercase hex SHA-256 from `x-jj-cc-caller-key`), domain-separated from raw
+    /// `Authorization`-header fingerprints so rotating OIDC / Kubernetes tokens for the same
+    /// verified principal share warm L1/L2 entries and authorization markers.
+    pub fn new_with_verified_caller(
+        upstream_url: impl AsRef<str>,
+        namespace_id: impl AsRef<str>,
+        verified_caller_key_hex: &str,
+    ) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"verified-caller-v1:");
+        hasher.update(verified_caller_key_hex.as_bytes());
+        let caller_digest: [u8; 32] = hasher.finalize().into();
+        Self::from_caller_digest(upstream_url, namespace_id, caller_digest)
+    }
+
+    fn from_caller_digest(
+        upstream_url: impl AsRef<str>,
+        namespace_id: impl AsRef<str>,
+        caller_digest: [u8; 32],
+    ) -> Self {
         let normalized_url = normalize_cache_upstream_url(upstream_url.as_ref());
         let namespace = namespace_id.as_ref().to_string();
-        let auth_fingerprint = fingerprint_auth_header(auth_header);
         let namespace_hex = namespace_scope_hex(&normalized_url, &namespace);
 
         let mut scope_hasher = Sha256::new();
@@ -235,7 +263,7 @@ impl CacheScope {
         scope_hasher.update(normalized_url.as_bytes());
         scope_hasher.update((namespace.len() as u64).to_be_bytes());
         scope_hasher.update(namespace.as_bytes());
-        scope_hasher.update(auth_fingerprint);
+        scope_hasher.update(caller_digest);
         let scope_hex = hex::encode(scope_hasher.finalize());
         let upstream_hex = hex::encode(sha256_bytes(normalized_url.as_bytes()));
         Self {
@@ -346,10 +374,10 @@ pub struct TwoTierCache {
     inner: Arc<CacheInner>,
 }
 
-fn fingerprint_auth_header(auth_header: Option<&str>) -> [u8; 32] {
+pub(crate) fn fingerprint_auth_header(auth_header: Option<&str>) -> [u8; 32] {
     match auth_header.map(str::trim).filter(|s| !s.is_empty()) {
         Some(trimmed) => {
-            // Match `server/src/auth.rs`: split strictly on ASCII space `' '` and normalize
+            // Match `server/src/auth/bearer.rs`: split strictly on ASCII space `' '` and normalize
             // scheme casing and extra spaces only for the `Bearer` scheme so rejected headers
             // such as `"Bearer\t<token>"` never collide with `"Bearer <token>"`.
             let normalized = match trimmed.split_once(' ') {
@@ -608,6 +636,31 @@ impl TwoTierCache {
         }
     }
 
+    /// Persists an upstream-fetched payload into L2/L1 (without incrementing
+    /// `write_through_objects`), skipping all writes if `purge_epoch` advanced since
+    /// `expected_epoch`.
+    pub async fn put_fetched_if_epoch_async(
+        &self,
+        scope: CacheScope,
+        kind: ObjectKind,
+        id_bytes: Vec<u8>,
+        payload: Bytes,
+        expected_epoch: Option<u64>,
+    ) {
+        self.touch_activity();
+        if !is_valid_object_id(&id_bytes) {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            inner.insert_verified_with_epoch(&scope, kind, &id_bytes, &payload, expected_epoch);
+        })
+        .await
+        {
+            tracing::warn!("cache fetched write task failed: {err}");
+        }
+    }
+
     pub fn lookup_cached(
         &self,
         scope: &CacheScope,
@@ -632,7 +685,7 @@ impl TwoTierCache {
         map.insert(key.clone(), receiver);
         Flight::Leader(SingleflightGuard {
             inflight: &self.inner.inflight,
-            key: key.clone(),
+            key: Some(key.clone()),
             result,
         })
     }
@@ -663,9 +716,36 @@ impl TwoTierCache {
             .map_err(|err| tonic::Status::internal(format!("cache lookup task failed: {err}")))
     }
 
+    /// Looks up `(scope, kind, id_bytes)` in L1/L2 or coalesces a cold upstream fetch behind
+    /// singleflight. Callers whose [`CacheScope`] is shared across rotating credentials (via
+    /// [`CacheScope::new_with_verified_caller`]) should use [`Self::get_or_fetch_with_auth`] with
+    /// the per-request credential fingerprint so `UNAUTHENTICATED` errors coalesce only across
+    /// identical credentials while allowing sibling rotated credentials to retry upstream.
     pub async fn get_or_fetch<F, Fut>(
         &self,
         scope: &CacheScope,
+        kind: ObjectKind,
+        id_bytes: &[u8],
+        fetch_fn: F,
+    ) -> Result<Bytes, tonic::Status>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Bytes, tonic::Status>>,
+    {
+        self.get_or_fetch_with_auth(
+            scope,
+            sha256_bytes(scope.scope_hex.as_bytes()),
+            kind,
+            id_bytes,
+            fetch_fn,
+        )
+        .await
+    }
+
+    pub async fn get_or_fetch_with_auth<F, Fut>(
+        &self,
+        scope: &CacheScope,
+        auth_fingerprint: [u8; 32],
         kind: ObjectKind,
         id_bytes: &[u8],
         fetch_fn: F,
@@ -698,6 +778,17 @@ impl TwoTierCache {
             match waiter.wait_for(Option::is_some).await.map(|v| (*v).clone()) {
                 Ok(Some(FlightOutcome::Ok(fetched))) => return Ok(fetched),
                 Ok(Some(FlightOutcome::Err(err))) => return Err(clone_status(&err)),
+                Ok(Some(FlightOutcome::Unauthenticated {
+                    status,
+                    auth_fingerprint: failed_fingerprint,
+                })) if failed_fingerprint == auth_fingerprint => {
+                    return Err(clone_status(&status));
+                }
+                Ok(Some(FlightOutcome::Unauthenticated { .. })) => {
+                    // Leader failed with `UNAUTHENTICATED` using a different credential (for
+                    // example, an expired rotated token mapping to the same verified caller key).
+                    // Retry so this waiter can promote and verify upstream with its own token.
+                }
                 _ => {
                     // The leader was dropped or cancelled before publishing an outcome; retry,
                     // leading with this caller's own request if nobody else has taken over.
@@ -722,7 +813,14 @@ impl TwoTierCache {
         let fetched = match fetch_fn().await {
             Ok(fetched) => fetched,
             Err(err) => {
-                guard.publish_err(&err);
+                if err.code() == tonic::Code::Unauthenticated {
+                    // Coalesce `UNAUTHENTICATED` across waiters sharing the exact same credential
+                    // fingerprint while allowing waiters with a different credential (e.g. a
+                    // newly rotated valid token mapping to the same verified caller key) to retry.
+                    guard.publish_unauthenticated(&err, auth_fingerprint);
+                } else {
+                    guard.publish_err(&err);
+                }
                 return Err(err);
             }
         };

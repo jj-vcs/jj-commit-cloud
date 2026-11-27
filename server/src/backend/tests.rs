@@ -303,7 +303,8 @@ async fn test_shared_project_object_rpcs_accept_both_project_id_and_repo_id() {
 
 #[tokio::test]
 async fn test_backend_validates_identifiers_digests_copy_id_and_symlink_nul() {
-    let svc = make_service();
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = CommitCloudBackendService::new(store.clone());
     svc.register_project(Request::new(RegisterProjectRequest {
         project_id: Some("valid-proj".to_string()),
         name: None,
@@ -345,7 +346,7 @@ async fn test_backend_validates_identifiers_digests_copy_id_and_symlink_nul() {
     assert_eq!(nul_write.code(), tonic::Code::InvalidArgument);
 
     let corrupted_id = vec![0x99; 20];
-    svc.store
+    store
         .metadata()
         .put_symlink("valid-proj", &corrupted_id, "bad\0target")
         .await
@@ -1124,7 +1125,8 @@ async fn spawn_backend_client(
 
 #[tokio::test]
 async fn test_write_file_stream_uploads_validation_and_empty_chunk_guards() {
-    let svc = make_service();
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = CommitCloudBackendService::new(store.clone());
     svc.register_project(Request::new(RegisterProjectRequest {
         project_id: Some("proj-stream".to_string()),
         name: None,
@@ -1165,8 +1167,7 @@ async fn test_write_file_stream_uploads_validation_and_empty_chunk_guards() {
         .unwrap()
         .into_inner();
     assert_eq!(ok_resp.file_id, expected_hash);
-    let stored = svc
-        .store
+    let stored = store
         .get_file_range("proj-stream", &expected_hash, 0, None)
         .await
         .unwrap();
@@ -1361,7 +1362,8 @@ async fn test_write_file_stream_uploads_validation_and_empty_chunk_guards() {
 
 #[tokio::test]
 async fn test_resolve_commit_prefix_rpc_outcomes_and_validation() {
-    let svc = make_service();
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = CommitCloudBackendService::new(store.clone());
     svc.register_project(Request::new(RegisterProjectRequest {
         project_id: Some("proj-cid-prefix".to_string()),
         name: None,
@@ -1378,7 +1380,7 @@ async fn test_resolve_commit_prefix_rpc_outcomes_and_validation() {
     for cid in [&c1, &c2] {
         let mut commit = base_commit();
         commit.commit_id = cid.clone();
-        svc.store
+        store
             .put_commit("proj-cid-prefix", cid, &commit)
             .await
             .unwrap();
@@ -2001,18 +2003,76 @@ async fn test_delete_repository_emits_structured_audit_log_events() {
         tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let dispatch = tracing::Dispatch::new(subscriber);
 
-    let svc = make_service();
-    svc.register_repository(Request::new(RegisterRepositoryRequest {
-        project_id: "proj-audit".to_string(),
-        repo_id: Some("repo-audit".to_string()),
-        name: None,
-        hash_algorithm: HashAlgorithm::Sha1 as i32,
-    }))
-    .await
-    .unwrap();
+    let svc = make_service().with_actor_repo_suffix_enforcement(true);
+    for repo_id in [
+        "repo-audit",
+        "repo-audit-k8s",
+        "repo-audit-user",
+        "repo-audit-static",
+    ] {
+        svc.register_repository(Request::new(RegisterRepositoryRequest {
+            project_id: "proj-audit".to_string(),
+            repo_id: Some(repo_id.to_string()),
+            name: None,
+            hash_algorithm: HashAlgorithm::Sha1 as i32,
+        }))
+        .await
+        .unwrap();
+    }
+
+    let foreign_actor = crate::auth::CallerIdentity {
+        subject: "system:actor:demo:coder-1".to_string(),
+        actor_uid: Some("uid-coder-1".to_string()),
+        actor_name: Some("coder-1".to_string()),
+        atespace: Some("demo".to_string()),
+        is_worker_for_actor: false,
+        kind: crate::auth::CallerKind::OidcActor,
+    };
+    let k8s_sa = crate::auth::CallerIdentity {
+        subject: "system:serviceaccount:ci:cleanup".to_string(),
+        actor_uid: Some("k8s-uid-42".to_string()),
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: crate::auth::CallerKind::K8sServiceAccount,
+    };
+    let oidc_user = crate::auth::CallerIdentity {
+        subject: "alice@example.com".to_string(),
+        actor_uid: None,
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: crate::auth::CallerKind::OidcUser,
+    };
+    let static_token_caller = crate::auth::CallerIdentity {
+        subject: "static-bearer-token".to_string(),
+        actor_uid: None,
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: crate::auth::CallerKind::StaticToken,
+    };
 
     // Direct in-process calls (no TCP transport) record `remote_addr=unknown`.
     async {
+        let mut invalid_proj_req = Request::new(DeleteRepositoryRequest {
+            repo_id: "repo-audit".to_string(),
+            project_id: Some("x".repeat(512)),
+        });
+        invalid_proj_req
+            .extensions_mut()
+            .insert(foreign_actor.clone());
+        let invalid_err = svc.delete_repository(invalid_proj_req).await.unwrap_err();
+        assert_eq!(invalid_err.code(), tonic::Code::InvalidArgument);
+
+        let mut forbidden_req = Request::new(DeleteRepositoryRequest {
+            repo_id: "repo-audit".to_string(),
+            project_id: Some("proj-audit".to_string()),
+        });
+        forbidden_req.extensions_mut().insert(foreign_actor);
+        let perm_err = svc.delete_repository(forbidden_req).await.unwrap_err();
+        assert_eq!(perm_err.code(), tonic::Code::PermissionDenied);
+
         let err = svc
             .delete_repository(Request::new(DeleteRepositoryRequest {
                 repo_id: "repo-audit".to_string(),
@@ -2021,6 +2081,48 @@ async fn test_delete_repository_emits_structured_audit_log_events() {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        let mut k8s_delete_req = Request::new(DeleteRepositoryRequest {
+            repo_id: "repo-audit-k8s".to_string(),
+            project_id: Some("proj-audit".to_string()),
+        });
+        k8s_delete_req.extensions_mut().insert(k8s_sa);
+        let k8s_deleted = svc
+            .delete_repository(k8s_delete_req)
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(k8s_deleted.existed);
+
+        let mut user_delete_req = Request::new(DeleteRepositoryRequest {
+            repo_id: "repo-audit-user".to_string(),
+            project_id: Some("proj-audit".to_string()),
+        });
+        user_delete_req.extensions_mut().insert(oidc_user);
+        let user_deleted = svc
+            .delete_repository(user_delete_req)
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(user_deleted.existed);
+
+        let mut static_delete_req = Request::new(DeleteRepositoryRequest {
+            repo_id: "repo-audit-static".to_string(),
+            project_id: Some("proj-audit".to_string()),
+        });
+        static_delete_req.metadata_mut().insert(
+            "authorization",
+            "Bearer raw-secret-token-must-never-appear".parse().unwrap(),
+        );
+        static_delete_req
+            .extensions_mut()
+            .insert(static_token_caller);
+        let static_deleted = svc
+            .delete_repository(static_delete_req)
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(static_deleted.existed);
 
         let deleted = svc
             .delete_repository(Request::new(DeleteRepositoryRequest {
@@ -2095,61 +2197,135 @@ async fn test_delete_repository_emits_structured_audit_log_events() {
 
     let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
     let lines: Vec<&str> = logs.lines().collect();
-    assert_eq!(lines.len(), 5, "expected 5 audit log lines, got:\n{logs}");
+    assert_eq!(lines.len(), 9, "expected 9 audit log lines, got:\n{logs}");
+    assert!(
+        !logs.contains(&"x".repeat(64)),
+        "invalid oversized project_id must not be logged to audit stream"
+    );
+    assert!(
+        !logs.contains("raw-secret-token-must-never-appear"),
+        "raw bearer token must never appear in audit logs:\n{logs}"
+    );
 
     assert!(
         lines[0].contains("WARN")
             && lines[0].contains("audit:")
             && lines[0].contains("event=\"delete_repository_rejected\"")
             && lines[0].contains("repo_id=repo-audit")
-            && lines[0].contains("project_id=Some(\"wrong-proj\")")
+            && lines[0].contains("project_id=Some(\"proj-audit\")")
             && lines[0].contains("remote_addr=unknown")
-            && lines[0].contains("code=FailedPrecondition"),
-        "unexpected rejected audit line: {}",
+            && lines[0].contains("caller_kind=\"oidc_actor\"")
+            && lines[0].contains("caller_subject=Some(\"system:actor:demo:coder-1\")")
+            && lines[0].contains("caller_uid=Some(\"uid-coder-1\")")
+            && lines[0].contains("code=PermissionDenied"),
+        "unexpected permission-denied audit line: {}",
         lines[0]
     );
     assert!(
         lines[1].contains("WARN")
             && lines[1].contains("audit:")
-            && lines[1].contains("event=\"delete_repository\"")
+            && lines[1].contains("event=\"delete_repository_rejected\"")
             && lines[1].contains("repo_id=repo-audit")
-            && lines[1].contains("project_id=Some(\"proj-audit\")")
+            && lines[1].contains("project_id=Some(\"wrong-proj\")")
             && lines[1].contains("remote_addr=unknown")
-            && lines[1].contains("existed=true")
-            && lines[1].contains("Repository deleted"),
-        "unexpected delete audit line: {}",
+            && lines[1].contains("caller_kind=\"unauthenticated\"")
+            && lines[1].contains("caller_subject=None")
+            && lines[1].contains("caller_uid=None")
+            && lines[1].contains("code=FailedPrecondition"),
+        "unexpected rejected audit line: {}",
         lines[1]
     );
     assert!(
         lines[2].contains("WARN")
             && lines[2].contains("audit:")
             && lines[2].contains("event=\"delete_repository\"")
-            && lines[2].contains("repo_id=repo-audit")
+            && lines[2].contains("repo_id=repo-audit-k8s")
             && lines[2].contains("remote_addr=unknown")
-            && lines[2].contains("existed=false"),
-        "unexpected idempotent delete audit line: {}",
+            && lines[2].contains("caller_kind=\"k8s_service_account\"")
+            && lines[2].contains("caller_subject=Some(\"system:serviceaccount:ci:cleanup\")")
+            && lines[2].contains("caller_uid=Some(\"k8s-uid-42\")")
+            && lines[2].contains("existed=true"),
+        "unexpected k8s delete audit line: {}",
         lines[2]
     );
     assert!(
         lines[3].contains("WARN")
             && lines[3].contains("audit:")
-            && lines[3].contains("event=\"delete_repository_rejected\"")
-            && lines[3].contains("repo_id=repo-tcp")
-            && lines[3].contains("remote_addr=127.0.0.1:")
-            && lines[3].contains("code=FailedPrecondition"),
-        "unexpected TCP rejected audit line: {}",
+            && lines[3].contains("event=\"delete_repository\"")
+            && lines[3].contains("repo_id=repo-audit-user")
+            && lines[3].contains("remote_addr=unknown")
+            && lines[3].contains("caller_kind=\"oidc_user\"")
+            && lines[3].contains("caller_subject=Some(\"alice@example.com\")")
+            && lines[3].contains("caller_uid=None")
+            && lines[3].contains("existed=true"),
+        "unexpected oidc user delete audit line: {}",
         lines[3]
     );
     assert!(
         lines[4].contains("WARN")
             && lines[4].contains("audit:")
             && lines[4].contains("event=\"delete_repository\"")
-            && lines[4].contains("repo_id=repo-tcp")
-            && lines[4].contains("project_id=Some(\"proj-tcp\")")
-            && lines[4].contains("remote_addr=127.0.0.1:")
+            && lines[4].contains("repo_id=repo-audit-static")
+            && lines[4].contains("remote_addr=unknown")
+            && lines[4].contains("caller_kind=\"static_token\"")
+            && lines[4].contains("caller_subject=Some(\"static-bearer-token\")")
+            && lines[4].contains("caller_uid=None")
             && lines[4].contains("existed=true"),
-        "unexpected TCP delete audit line: {}",
+        "unexpected static token delete audit line: {}",
         lines[4]
+    );
+    assert!(
+        lines[5].contains("WARN")
+            && lines[5].contains("audit:")
+            && lines[5].contains("event=\"delete_repository\"")
+            && lines[5].contains("repo_id=repo-audit")
+            && lines[5].contains("project_id=Some(\"proj-audit\")")
+            && lines[5].contains("remote_addr=unknown")
+            && lines[5].contains("caller_kind=\"unauthenticated\"")
+            && lines[5].contains("caller_subject=None")
+            && lines[5].contains("caller_uid=None")
+            && lines[5].contains("existed=true")
+            && lines[5].contains("Repository deleted"),
+        "unexpected delete audit line: {}",
+        lines[5]
+    );
+    assert!(
+        lines[6].contains("WARN")
+            && lines[6].contains("audit:")
+            && lines[6].contains("event=\"delete_repository\"")
+            && lines[6].contains("repo_id=repo-audit")
+            && lines[6].contains("remote_addr=unknown")
+            && lines[6].contains("caller_kind=\"unauthenticated\"")
+            && lines[6].contains("existed=false"),
+        "unexpected idempotent delete audit line: {}",
+        lines[6]
+    );
+    assert!(
+        lines[7].contains("WARN")
+            && lines[7].contains("audit:")
+            && lines[7].contains("event=\"delete_repository_rejected\"")
+            && lines[7].contains("repo_id=repo-tcp")
+            && lines[7].contains("remote_addr=127.0.0.1:")
+            && lines[7].contains("caller_kind=\"unauthenticated\"")
+            && lines[7].contains("caller_subject=None")
+            && lines[7].contains("caller_uid=None")
+            && lines[7].contains("code=FailedPrecondition"),
+        "unexpected TCP rejected audit line: {}",
+        lines[7]
+    );
+    assert!(
+        lines[8].contains("WARN")
+            && lines[8].contains("audit:")
+            && lines[8].contains("event=\"delete_repository\"")
+            && lines[8].contains("repo_id=repo-tcp")
+            && lines[8].contains("project_id=Some(\"proj-tcp\")")
+            && lines[8].contains("remote_addr=127.0.0.1:")
+            && lines[8].contains("caller_kind=\"unauthenticated\"")
+            && lines[8].contains("caller_subject=None")
+            && lines[8].contains("caller_uid=None")
+            && lines[8].contains("existed=true"),
+        "unexpected TCP delete audit line: {}",
+        lines[8]
     );
 }
 

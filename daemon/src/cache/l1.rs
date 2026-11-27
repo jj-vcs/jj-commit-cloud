@@ -30,8 +30,9 @@
 //! nested with them, and none of the mutexes are held across blocking disk I/O). `scope_io_lock`
 //! is non-re-entrant: `*_locked` helpers rely on the caller's `&RwLockReadGuard<'_, ()>` without
 //! re-acquiring it. Concurrent cold misses coalesce via [`SingleflightGuard`] keyed by
-//! `(purge_epoch, scope_hex, kind, id)` over a `watch` channel; dropping an unpublished leader
-//! removes the entry so waiters retry.
+//! `(purge_epoch, scope_hex, kind, id)` over a `watch` channel; publishing removes the map entry
+//! first so waiters retrying after a foreign-credential `UNAUTHENTICATED` or cancelled leader
+//! never re-join a finished flight.
 
 use std::collections::HashMap;
 use std::fs;
@@ -723,6 +724,14 @@ pub(super) type InflightKey = (u64, String, ObjectKind, Vec<u8>);
 pub(super) enum FlightOutcome {
     Ok(Bytes),
     Err(Arc<tonic::Status>),
+    /// Upstream returned `UNAUTHENTICATED` for the leader's credential fingerprint. Coalesced
+    /// waiters with the same `auth_fingerprint` fail immediately without re-hitting upstream,
+    /// while waiters presenting a different credential (such as a newly rotated token sharing the
+    /// same verified caller scope) promote and retry upstream with their own credential.
+    Unauthenticated {
+        status: Arc<tonic::Status>,
+        auth_fingerprint: [u8; 32],
+    },
 }
 
 /// Clones a [`tonic::Status`] preserving code, message, binary details, and trailing metadata.
@@ -743,31 +752,52 @@ pub(super) type InflightMap = Mutex<HashMap<InflightKey, watch::Receiver<Option<
 
 pub(super) struct SingleflightGuard<'a> {
     pub(super) inflight: &'a InflightMap,
-    pub(super) key: InflightKey,
+    pub(super) key: Option<InflightKey>,
     pub(super) result: watch::Sender<Option<FlightOutcome>>,
 }
 
 impl SingleflightGuard<'_> {
-    pub(super) fn publish(&self, fetched: &Bytes) {
+    fn remove_entry(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+    }
+
+    pub(super) fn publish(mut self, fetched: &Bytes) {
+        self.remove_entry();
         self.result
             .send_replace(Some(FlightOutcome::Ok(fetched.clone())));
     }
 
-    pub(super) fn publish_err(&self, err: &tonic::Status) {
+    pub(super) fn publish_err(mut self, err: &tonic::Status) {
+        self.remove_entry();
         self.result
             .send_replace(Some(FlightOutcome::Err(Arc::new(clone_status(err)))));
+    }
+
+    pub(super) fn publish_unauthenticated(
+        mut self,
+        err: &tonic::Status,
+        auth_fingerprint: [u8; 32],
+    ) {
+        self.remove_entry();
+        self.result
+            .send_replace(Some(FlightOutcome::Unauthenticated {
+                status: Arc::new(clone_status(err)),
+                auth_fingerprint,
+            }));
     }
 }
 
 impl Drop for SingleflightGuard<'_> {
     fn drop(&mut self) {
-        // The sender drops after this, which closes the channel. Waiters that joined before
-        // then see either the published outcome or, if the leader was cancelled before
-        // publishing, a closed channel, and retry.
-        self.inflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+        // Remove the map entry (if not already removed by `publish*`) before dropping `result`,
+        // which closes the channel so surviving waiters can elect a new leader without re-joining
+        // this finished flight.
+        self.remove_entry();
     }
 }
 
