@@ -22,11 +22,13 @@
 //! throwaway in-memory blobs.
 //!
 //! # Security and Network Boundaries
-//! Loads optional Bearer tokens from `--auth-token` / `--auth-token-file`, scrubs raw
-//! secret buffers after building [`BearerAuthInterceptor`], fails closed on empty token
-//! specs or unauthenticated non-loopback binds (unless `--allow-unauthenticated`), and
-//! exposes gRPC health probes and optional HTTP `--metrics-listen` (`/healthz`, `/statz`,
-//! `/metrics`) endpoints unauthenticated for readiness checks and telemetry scraping.
+//! Wires [`ServerAuthLayer`] from optional static Bearer tokens (`--auth-token` /
+//! `--auth-token-file`, scrubbed after building [`BearerAuthInterceptor`]), OIDC JWT
+//! verification (`--auth-oidc-*`, with optional `--auth-enforce-actor-repo-suffix`), and
+//! Kubernetes `TokenReview` (`--auth-k8s-*`). Fails closed on empty or partial auth specs
+//! and unauthenticated non-loopback binds (unless `--allow-unauthenticated`), while keeping
+//! gRPC health probes and optional HTTP `--metrics-listen` (`/healthz`, `/statz`, `/metrics`)
+//! open for readiness checks and telemetry scraping.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -42,7 +44,8 @@ use cc_common::backend::backend_service_server::BackendServiceServer;
 use cc_common::op_store::op_store_service_server::OpStoreServiceServer;
 use cc_common::workspace::workspace_service_server::WorkspaceServiceServer;
 use jj_commit_cloud_server::auth::{
-    BearerAuthInterceptor, load_tokens_from_file, resolve_listen_addrs, scrub_tokens,
+    AuthorizedStoreFactory, BearerAuthInterceptor, K8sTokenReviewConfig, OidcAuthConfig,
+    ServerAuthConfig, ServerAuthLayer, load_tokens_from_file, resolve_listen_addrs, scrub_tokens,
 };
 use jj_commit_cloud_server::backend::{
     CommitCloudBackendService, DEFAULT_STREAM_SPILL_BUDGET_BYTES,
@@ -295,10 +298,72 @@ struct Args {
     #[arg(long = "auth-token-file", env = "JJ_CC_SERVER_AUTH_TOKEN_FILE")]
     auth_token_file: Option<std::path::PathBuf>,
 
-    /// Allow binding to a non-loopback `--host` without Bearer authentication (for example
+    /// Allow binding to a non-loopback `--host` without authentication (for example
     /// behind Cloud Run IAM, Identity-Aware Proxy, or an isolated container network)
     #[arg(long, env = "JJ_CC_ALLOW_UNAUTHENTICATED")]
     allow_unauthenticated: bool,
+
+    /// Optional OIDC issuer URL for JWT authentication (e.g. `https://idp.ate-system.svc`).
+    /// In Milestone 1, any token passing issuer, signature, and audience checks grants
+    /// coarse-grained repository access, so the issuer and audience MUST be private to this
+    /// deployment (do not use a public multi-tenant issuer with a shared audience)
+    #[arg(long = "auth-oidc-issuer", env = "JJ_CC_AUTH_OIDC_ISSUER")]
+    auth_oidc_issuer: Option<String>,
+
+    /// Required deployment-private audience (`aud` claim) when `--auth-oidc-issuer` is set
+    /// (e.g. `cloud-jj`). Must be scoped to this deployment because Milestone 1 grants
+    /// coarse-grained repository access to any token verified for this issuer and audience
+    #[arg(long = "auth-oidc-audience", env = "JJ_CC_AUTH_OIDC_AUDIENCE")]
+    auth_oidc_audience: Option<String>,
+
+    /// Optional explicit JWKS URI override (otherwise discovered via
+    /// `<issuer>/.well-known/openid-configuration`)
+    #[arg(long = "auth-oidc-jwks-uri", env = "JJ_CC_AUTH_OIDC_JWKS_URI")]
+    auth_oidc_jwks_uri: Option<String>,
+
+    /// Optional PEM CA certificate bundle for TLS verification against the OIDC issuer/JWKS
+    #[arg(long = "auth-oidc-ca-cert", env = "JJ_CC_AUTH_OIDC_CA_CERT")]
+    auth_oidc_ca_cert: Option<PathBuf>,
+
+    /// Restrict OIDC actor JWT repository-scoped mutations (`RegisterRepository`,
+    /// `DeleteRepository`, op-heads/ops/views, workspaces) to `<alnum>_<atespace>_<actorName>`
+    /// repositories matching the actor's required `atespace` and `actorName` claims.
+    /// This only confines OIDC actor tokens and does not protect an actor's repository from other
+    /// authenticated identities (OIDC tokens without the `actor.ate.dev` claim, Kubernetes
+    /// ServiceAccount tokens, or static Bearer tokens can still modify or delete it).
+    /// Content-addressed project object writes (`WriteCommit`, `WriteTree`, `WriteFile`,
+    /// `WriteFileStream`, `WriteSymlink`) and reads remain shared across agents in the same
+    /// project for deduplication (per-project and per-repository RBAC is planned for M2)
+    #[arg(
+        long = "auth-enforce-actor-repo-suffix",
+        env = "JJ_CC_AUTH_ENFORCE_ACTOR_REPO_SUFFIX"
+    )]
+    auth_enforce_actor_repo_suffix: bool,
+
+    /// Optional Kubernetes API server URL (or full `tokenreviews` URL) for ServiceAccount
+    /// `TokenReview` authentication (requires `--auth-k8s-tokenreview-aud`)
+    #[arg(
+        long = "auth-k8s-tokenreview-url",
+        env = "JJ_CC_AUTH_K8S_TOKENREVIEW_URL"
+    )]
+    auth_k8s_tokenreview_url: Option<String>,
+
+    /// Required deployment-private audience passed to Kubernetes `TokenReview` when
+    /// `--auth-k8s-tokenreview-url` is set (e.g. `cloud-jj`); fail-closed so default
+    /// cluster-wide ServiceAccount tokens cannot authenticate to Commit Cloud
+    #[arg(
+        long = "auth-k8s-tokenreview-aud",
+        env = "JJ_CC_AUTH_K8S_TOKENREVIEW_AUD"
+    )]
+    auth_k8s_tokenreview_aud: Option<String>,
+
+    /// Optional PEM CA certificate bundle for TLS verification against the Kubernetes API server
+    #[arg(long = "auth-k8s-ca-cert", env = "JJ_CC_AUTH_K8S_CA_CERT")]
+    auth_k8s_ca_cert: Option<PathBuf>,
+
+    /// Optional path to projected ServiceAccount token used to authenticate `TokenReview` requests
+    #[arg(long = "auth-k8s-sa-token-file", env = "JJ_CC_AUTH_K8S_SA_TOKEN_FILE")]
+    auth_k8s_sa_token_file: Option<PathBuf>,
 
     /// Optional HTTP listen address for unauthenticated observability endpoints
     /// (`/healthz`, `/statz`, `/metrics`), e.g. `127.0.0.1:9090` (disabled when unset or blank)
@@ -606,17 +671,174 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     }
+
+    let require_non_blank_str = |opt: Option<String>,
+                                 flag: &str,
+                                 env_var: &str|
+     -> Result<Option<String>, String> {
+        match opt {
+            None => Ok(None),
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Err(format!(
+                        "{flag} (or {env_var}) must not be empty or whitespace; unset it to disable"
+                    ))
+                } else {
+                    Ok(Some(trimmed.to_string()))
+                }
+            }
+        }
+    };
+    let require_non_blank_path = |opt: Option<PathBuf>,
+                                  flag: &str,
+                                  env_var: &str|
+     -> Result<Option<PathBuf>, String> {
+        match opt {
+            None => Ok(None),
+            Some(path) => {
+                if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty())
+                {
+                    Err(format!(
+                        "{flag} (or {env_var}) must not be empty or whitespace; unset it to disable"
+                    ))
+                } else {
+                    Ok(Some(path))
+                }
+            }
+        }
+    };
+
+    let oidc_issuer = require_non_blank_str(
+        args.auth_oidc_issuer.take(),
+        "--auth-oidc-issuer",
+        "JJ_CC_AUTH_OIDC_ISSUER",
+    )?;
+    let oidc_audience = require_non_blank_str(
+        args.auth_oidc_audience.take(),
+        "--auth-oidc-audience",
+        "JJ_CC_AUTH_OIDC_AUDIENCE",
+    )?;
+    let oidc_jwks_uri = require_non_blank_str(
+        args.auth_oidc_jwks_uri.take(),
+        "--auth-oidc-jwks-uri",
+        "JJ_CC_AUTH_OIDC_JWKS_URI",
+    )?;
+    let oidc_ca_cert = require_non_blank_path(
+        args.auth_oidc_ca_cert.take(),
+        "--auth-oidc-ca-cert",
+        "JJ_CC_AUTH_OIDC_CA_CERT",
+    )?;
+    let oidc_config = match oidc_issuer {
+        Some(issuer) => {
+            let audience = oidc_audience.ok_or(
+                "--auth-oidc-audience (or JJ_CC_AUTH_OIDC_AUDIENCE) is required when \
+                 --auth-oidc-issuer is set",
+            )?;
+            Some(OidcAuthConfig {
+                issuer,
+                audience,
+                jwks_uri: oidc_jwks_uri,
+                ca_cert: oidc_ca_cert,
+                enforce_actor_repo_suffix: args.auth_enforce_actor_repo_suffix,
+            })
+        }
+        None => {
+            if oidc_audience.is_some()
+                || oidc_jwks_uri.is_some()
+                || oidc_ca_cert.is_some()
+                || args.auth_enforce_actor_repo_suffix
+            {
+                return Err(
+                    "--auth-oidc-issuer (or JJ_CC_AUTH_OIDC_ISSUER) is required when OIDC auth \
+                     options are configured"
+                        .into(),
+                );
+            }
+            None
+        }
+    };
+
+    let k8s_url = require_non_blank_str(
+        args.auth_k8s_tokenreview_url.take(),
+        "--auth-k8s-tokenreview-url",
+        "JJ_CC_AUTH_K8S_TOKENREVIEW_URL",
+    )?;
+    let k8s_aud = require_non_blank_str(
+        args.auth_k8s_tokenreview_aud.take(),
+        "--auth-k8s-tokenreview-aud",
+        "JJ_CC_AUTH_K8S_TOKENREVIEW_AUD",
+    )?;
+    let k8s_ca_cert = require_non_blank_path(
+        args.auth_k8s_ca_cert.take(),
+        "--auth-k8s-ca-cert",
+        "JJ_CC_AUTH_K8S_CA_CERT",
+    )?;
+    let k8s_sa_token_file = require_non_blank_path(
+        args.auth_k8s_sa_token_file.take(),
+        "--auth-k8s-sa-token-file",
+        "JJ_CC_AUTH_K8S_SA_TOKEN_FILE",
+    )?;
+    let k8s_config = match k8s_url {
+        Some(url) => {
+            let audience = k8s_aud.ok_or(
+                "--auth-k8s-tokenreview-aud (or JJ_CC_AUTH_K8S_TOKENREVIEW_AUD) is required when \
+                 --auth-k8s-tokenreview-url is set",
+            )?;
+            Some(K8sTokenReviewConfig {
+                url,
+                audience,
+                ca_cert: k8s_ca_cert,
+                sa_token_file: k8s_sa_token_file,
+            })
+        }
+        None => {
+            if k8s_aud.is_some() || k8s_ca_cert.is_some() || k8s_sa_token_file.is_some() {
+                return Err(
+                    "--auth-k8s-tokenreview-url (or JJ_CC_AUTH_K8S_TOKENREVIEW_URL) is required \
+                     when Kubernetes TokenReview options are configured"
+                        .into(),
+                );
+            }
+            None
+        }
+    };
+
+    let static_auth_enabled = auth.is_enabled();
+    let oidc_enabled = oidc_config.is_some();
+    let k8s_enabled = k8s_config.is_some();
+    let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
+        static_tokens: auth,
+        oidc: oidc_config,
+        k8s_tokenreview: k8s_config,
+    })?;
+    let enforce_actor_repo_suffix = auth_layer.enforce_actor_repo_suffix();
+
     let listen_addrs = resolve_listen_addrs(
         &args.host,
         args.port,
-        auth.is_enabled(),
+        auth_layer.is_enabled(),
         args.allow_unauthenticated,
     )
     .await?;
-    if auth.is_enabled() {
-        info!("Bearer token authentication enabled for gRPC services");
+    if auth_layer.is_enabled() {
+        let mut modes = Vec::new();
+        if static_auth_enabled {
+            modes.push("static-bearer");
+        }
+        if oidc_enabled {
+            modes.push("oidc-jwt");
+        }
+        if k8s_enabled {
+            modes.push("k8s-tokenreview");
+        }
+        info!(
+            "gRPC authentication enabled (modes: {}, enforce_actor_repo_suffix={})",
+            modes.join(", "),
+            enforce_actor_repo_suffix
+        );
     } else {
-        warn!("Bearer token authentication disabled: gRPC services accept any caller");
+        warn!("gRPC authentication disabled: gRPC services accept any caller");
     }
 
     let default_data_dir = default_server_data_dir();
@@ -948,8 +1170,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     info!("jj-cc-server listening on {}", local_addr);
 
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let authorizer = AuthorizedStoreFactory::new(store)
+        .with_actor_repo_suffix_enforcement(enforce_actor_repo_suffix);
     let mut backend_service =
-        CommitCloudBackendService::with_metrics(store.clone(), metrics.clone())
+        CommitCloudBackendService::with_authorized_store(authorizer.clone(), metrics.clone())
             .with_stream_spill_budget_bytes(stream_spill_budget_bytes);
     if let Some(spill_dir) = args.spill_dir {
         info!(
@@ -959,31 +1183,31 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         backend_service = backend_service.with_spill_dir(spill_dir);
     }
-    let op_store_service = CommitCloudOpStoreService::with_metrics(store.clone(), metrics.clone());
-    let workspace_service = CommitCloudWorkspaceService::with_metrics(store, metrics.clone());
+    let op_store_service =
+        CommitCloudOpStoreService::with_authorized_store(authorizer.clone(), metrics.clone());
+    let workspace_service =
+        CommitCloudWorkspaceService::with_authorized_store(authorizer, metrics.clone());
 
     Server::builder()
         .http2_max_header_list_size(64 * 1024)
         .layer(MetricsLayer::new(metrics))
+        .layer(auth_layer)
         .add_service(health_service)
-        .add_service(tonic::service::interceptor::InterceptedService::new(
+        .add_service(
             BackendServiceServer::new(backend_service)
                 .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
                 .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES),
-            auth.clone(),
-        ))
-        .add_service(tonic::service::interceptor::InterceptedService::new(
+        )
+        .add_service(
             OpStoreServiceServer::new(op_store_service)
                 .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
                 .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES),
-            auth.clone(),
-        ))
-        .add_service(tonic::service::interceptor::InterceptedService::new(
+        )
+        .add_service(
             WorkspaceServiceServer::new(workspace_service)
                 .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
                 .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES),
-            auth,
-        ))
+        )
         .serve_with_incoming_shutdown(incoming, async move {
             let _ = grpc_shutdown_rx.wait_for(|&stopped| stopped).await;
         })
@@ -1607,5 +1831,23 @@ mod tests {
         assert!(invalid_out.contains("srv-info"), "got:\n{invalid_out}");
         assert!(invalid_out.contains("audit-info"), "got:\n{invalid_out}");
         assert!(invalid_out.contains("audit-warn"), "got:\n{invalid_out}");
+    }
+
+    #[test]
+    fn test_enforce_actor_repo_suffix_help_documents_non_actor_identities() {
+        use clap::CommandFactory as _;
+
+        let help = Args::command().render_long_help().to_string();
+        let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalized.contains("--auth-enforce-actor-repo-suffix"),
+            "missing flag in help:\n{help}"
+        );
+        assert!(
+            normalized.contains("does not protect an actor's repository from other")
+                && normalized.contains("ServiceAccount")
+                && normalized.contains("static Bearer tokens"),
+            "help text must document that non-actor identities can still modify/delete actor repos:\n{help}"
+        );
     }
 }

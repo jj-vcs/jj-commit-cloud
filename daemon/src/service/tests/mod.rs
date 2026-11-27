@@ -177,6 +177,7 @@ impl BackendService for FileOnlyUpstream {
 #[derive(Default)]
 struct MockUpstreamState {
     required_auth: Option<String>,
+    stamp_actor_sub: Option<String>,
     read_commit_calls: usize,
     write_commit_calls: usize,
     read_tree_calls: usize,
@@ -220,6 +221,24 @@ struct MockUpstreamState {
     /// Optional set of registered `project_id`/`repo_id` namespaces; when `Some`, unregistered
     /// namespaces fail with `NOT_FOUND`.
     registered_namespaces: Option<std::collections::HashSet<String>>,
+    /// Optional per-`Authorization` header map of `(header_name, header_value)` response headers
+    /// attached on `Ok` responses. When `enforce_caller_headers_auth` is `true`, only tokens
+    /// present in this map are accepted (unknown tokens fail with `UNAUTHENTICATED`).
+    caller_headers: std::collections::HashMap<String, Vec<(String, String)>>,
+    enforce_caller_headers_auth: bool,
+    get_op_heads_calls: usize,
+    /// Optional one-shot gRPC error injected by `get_op_heads` (e.g. simulating an IdP outage).
+    get_op_heads_error: Option<tonic::Code>,
+    /// Optional one-shot synchronization gate on `read_commit` when `authorization` matches
+    /// `(expected_auth, recheck_auth_after_release, started_notify, release_rx)`.
+    read_commit_gate: Option<(
+        String,
+        bool,
+        Arc<tokio::sync::Notify>,
+        tokio::sync::watch::Receiver<bool>,
+    )>,
+    /// Optional mid-stream gRPC error injected after the first frame of `read_file`.
+    read_file_mid_stream_error: Option<tonic::Code>,
 }
 
 #[derive(Clone, Default)]
@@ -229,12 +248,22 @@ struct MockUpstream {
 
 impl MockUpstream {
     fn check_auth(&self, meta: &MetadataMap) -> Result<(), Status> {
-        let required = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .required_auth
-            .clone();
+        let (required, enforce_map, map_contains) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let got = meta.get("authorization").and_then(|v| v.to_str().ok());
+            (
+                st.required_auth.clone(),
+                st.enforce_caller_headers_auth,
+                got.is_some_and(|g| st.caller_headers.contains_key(g)),
+            )
+        };
+        if enforce_map {
+            return if map_contains {
+                Ok(())
+            } else {
+                Err(Status::unauthenticated("invalid bearer token"))
+            };
+        }
         let Some(expected) = required else {
             return Ok(());
         };
@@ -243,6 +272,27 @@ impl MockUpstream {
             Some(got) if got == expected => Ok(()),
             Some(_) => Err(Status::permission_denied("wrong authorization")),
         }
+    }
+
+    fn with_caller_headers<T>(&self, meta: &MetadataMap, payload: T) -> Response<T> {
+        let mut resp = Response::new(payload);
+        let headers = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            meta.get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|auth| st.caller_headers.get(auth).cloned())
+        };
+        if let Some(headers) = headers {
+            for (name, value) in headers {
+                if let (Ok(key), Ok(val)) = (
+                    tonic::metadata::MetadataKey::from_bytes(name.as_bytes()),
+                    value.parse(),
+                ) {
+                    resp.metadata_mut().append(key, val);
+                }
+            }
+        }
+        resp
     }
 
     fn check_object_acl(
@@ -353,29 +403,60 @@ impl BackendService for MockUpstream {
         request: Request<ReadCommitRequest>,
     ) -> Result<Response<ReadCommitResponse>, Status> {
         self.check_auth(request.metadata())?;
-        let timeout = request
-            .metadata()
+        let meta = request.metadata().clone();
+        let auth_str = meta
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let timeout = meta
             .get("grpc-timeout")
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
         let req = request.into_inner();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.read_commit_calls += 1;
-        st.last_read_commit_timeout = timeout;
-        let commit = st
-            .commits
-            .get(&(req.project_id, req.commit_id))
-            .cloned()
-            .ok_or_else(|| Status::not_found("commit not found"))?;
-        Ok(Response::new(ReadCommitResponse {
-            commit: Some(commit),
-        }))
+        let (commit, gate) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.read_commit_calls += 1;
+            st.last_read_commit_timeout = timeout;
+            let gate = if st
+                .read_commit_gate
+                .as_ref()
+                .is_some_and(|(target, _, _, _)| auth_str.as_deref() == Some(target.as_str()))
+            {
+                st.read_commit_gate.take()
+            } else {
+                None
+            };
+            let commit = st
+                .commits
+                .get(&(req.project_id, req.commit_id))
+                .cloned()
+                .ok_or_else(|| Status::not_found("commit not found"))?;
+            (commit, gate)
+        };
+        // Snapshot headers before pausing if we are modeling a response that already cleared
+        // server auth prior to revocation.
+        let pre_resp = self.with_caller_headers(
+            &meta,
+            ReadCommitResponse {
+                commit: Some(commit),
+            },
+        );
+        if let Some((_, recheck_after, started, mut release_rx)) = gate {
+            started.notify_one();
+            let _ = release_rx.wait_for(|&open| open).await;
+            if recheck_after {
+                self.check_auth(&meta)?;
+            }
+        }
+        Ok(pre_resp)
     }
     async fn write_commit(
         &self,
         request: Request<WriteCommitRequest>,
     ) -> Result<Response<WriteCommitResponse>, Status> {
         self.check_auth(request.metadata())?;
+        let meta = request.metadata().clone();
+        let has_auth = meta.get("authorization").is_some();
         let req = request.into_inner();
         let mut commit = req
             .commit
@@ -390,6 +471,8 @@ impl BackendService for MockUpstream {
                 sig.data = b"server-derived-signed-payload".to_vec();
             }
         }
+        commit.external_ids.remove("actor-sub");
+        commit.external_ids.remove("actor-uid");
         let id = if commit.commit_id.is_empty() {
             Sha1::digest(commit.encode_to_vec()).to_vec()
         } else {
@@ -397,11 +480,20 @@ impl BackendService for MockUpstream {
         };
         commit.commit_id = id.clone();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if has_auth && let Some(sub) = st.stamp_actor_sub.clone() {
+            commit
+                .external_ids
+                .insert("actor-sub".to_string(), sub.into_bytes());
+            commit
+                .external_ids
+                .insert("actor-uid".to_string(), b"uid-server-verified".to_vec());
+        }
         st.write_commit_calls += 1;
         st.commits
             .entry((req.project_id, id.clone()))
             .or_insert(commit);
-        Ok(Response::new(WriteCommitResponse { commit_id: id }))
+        drop(st);
+        Ok(self.with_caller_headers(&meta, WriteCommitResponse { commit_id: id }))
     }
     async fn list_commits(
         &self,
@@ -454,16 +546,26 @@ impl BackendService for MockUpstream {
                 entries,
                 next_page_token: String::new(),
             };
-            return Ok(Response::new(slice_tree_page(
-                full,
-                req.page_size,
-                &req.page_token,
-            )));
+            drop(st);
+            return Ok(self.with_caller_headers(
+                &meta,
+                slice_tree_page(full, req.page_size, &req.page_token),
+            ));
         }
-        let pages = st
-            .trees
-            .get(&req.tree_id)
-            .ok_or_else(|| Status::not_found("tree not found"))?;
+        let Some(pages) = st.trees.get(&req.tree_id) else {
+            if req.tree_id.as_slice() == cc_common::EMPTY_TREE_ID_BYTES {
+                drop(st);
+                return Ok(self.with_caller_headers(
+                    &meta,
+                    ReadTreeResponse {
+                        tree_id: req.tree_id,
+                        entries: Vec::new(),
+                        next_page_token: String::new(),
+                    },
+                ));
+            }
+            return Err(Status::not_found("tree not found"));
+        };
         let page_idx = if req.page_token.is_empty() {
             0
         } else {
@@ -477,13 +579,15 @@ impl BackendService for MockUpstream {
             .get(page_idx)
             .cloned()
             .ok_or_else(|| Status::not_found("tree page not found"))?;
-        Ok(Response::new(page))
+        drop(st);
+        Ok(self.with_caller_headers(&meta, page))
     }
     async fn write_tree(
         &self,
         request: Request<WriteTreeRequest>,
     ) -> Result<Response<WriteTreeResponse>, Status> {
         self.check_auth(request.metadata())?;
+        let meta = request.metadata().clone();
         let req = request.into_inner();
         let mut entries = req.entries;
         entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
@@ -518,7 +622,8 @@ impl BackendService for MockUpstream {
                 next_page_token: String::new(),
             }],
         );
-        Ok(Response::new(WriteTreeResponse { tree_id }))
+        drop(st);
+        Ok(self.with_caller_headers(&meta, WriteTreeResponse { tree_id }))
     }
 
     type ReadFileStream =
@@ -532,47 +637,58 @@ impl BackendService for MockUpstream {
         let meta = request.metadata().clone();
         let req = request.into_inner();
         self.check_object_acl(&meta, &req.project_id, &req.file_id)?;
-        let content = {
+        let (content, mid_err) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.read_file_calls += 1;
             st.read_file_requests.push((req.offset, req.max_bytes));
             st.read_file_paths.push(req.path);
-            st.files
+            let mid_err = st.read_file_mid_stream_error.take();
+            let content = st
+                .files
                 .get(&req.file_id)
                 .cloned()
-                .ok_or_else(|| Status::not_found("file not found"))?
+                .ok_or_else(|| Status::not_found("file not found"))?;
+            (content, mid_err)
         };
-        let frames = slice_file_range_frames(&content, req.offset, req.max_bytes)?;
-        Ok(Response::new(Box::pin(futures::stream::iter(frames))))
+        let mut frames = slice_file_range_frames(&content, req.offset, req.max_bytes)?;
+        if let Some(code) = mid_err {
+            frames.push(Err(Status::new(
+                code,
+                "injected mid-stream read_file error",
+            )));
+        }
+        let stream: Self::ReadFileStream = Box::pin(futures::stream::iter(frames));
+        Ok(self.with_caller_headers(&meta, stream))
     }
     async fn write_file(
         &self,
         request: Request<WriteFileRequest>,
     ) -> Result<Response<WriteFileResponse>, Status> {
         self.check_auth(request.metadata())?;
+        let meta = request.metadata().clone();
         let req = request.into_inner();
         let file_id = git_blob_id(&req.content);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.write_file_paths.push(req.path);
         st.files.insert(file_id.clone(), Bytes::from(req.content));
-        Ok(Response::new(WriteFileResponse { file_id }))
+        drop(st);
+        Ok(self.with_caller_headers(&meta, WriteFileResponse { file_id }))
     }
     async fn write_file_stream(
         &self,
         request: Request<Streaming<WriteFileChunk>>,
     ) -> Result<Response<WriteFileResponse>, Status> {
         self.check_auth(request.metadata())?;
-        let auth = request
-            .metadata()
+        let meta = request.metadata().clone();
+        let auth = meta
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
-        let timeout = request
-            .metadata()
+        let timeout = meta
             .get("grpc-timeout")
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
-        let had_upstream_header = request.metadata().get(UPSTREAM_HEADER).is_some();
+        let had_upstream_header = meta.get(UPSTREAM_HEADER).is_some();
         let mut stream = request.into_inner();
         let mut data = Vec::new();
         let mut frame_paths = Vec::new();
@@ -589,7 +705,8 @@ impl BackendService for MockUpstream {
         st.last_write_file_stream_had_upstream_header = had_upstream_header;
         st.write_file_stream_paths.push(frame_paths);
         st.files.insert(file_id.clone(), Bytes::from(data));
-        Ok(Response::new(WriteFileResponse { file_id }))
+        drop(st);
+        Ok(self.with_caller_headers(&meta, WriteFileResponse { file_id }))
     }
     async fn read_symlink(
         &self,
@@ -607,19 +724,22 @@ impl BackendService for MockUpstream {
             .get(&req.symlink_id)
             .cloned()
             .ok_or_else(|| Status::not_found("symlink not found"))?;
-        Ok(Response::new(ReadSymlinkResponse { target }))
+        drop(st);
+        Ok(self.with_caller_headers(&meta, ReadSymlinkResponse { target }))
     }
     async fn write_symlink(
         &self,
         request: Request<WriteSymlinkRequest>,
     ) -> Result<Response<WriteSymlinkResponse>, Status> {
         self.check_auth(request.metadata())?;
+        let meta = request.metadata().clone();
         let req = request.into_inner();
         let symlink_id = git_blob_id(req.target.as_bytes());
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.write_symlink_paths.push(req.path);
         st.symlinks.insert(symlink_id.clone(), req.target);
-        Ok(Response::new(WriteSymlinkResponse { symlink_id }))
+        drop(st);
+        Ok(self.with_caller_headers(&meta, WriteSymlinkResponse { symlink_id }))
     }
 }
 
@@ -630,6 +750,7 @@ impl OpStoreService for MockUpstream {
         request: Request<ReadOperationRequest>,
     ) -> Result<Response<ReadOperationResponse>, Status> {
         self.check_auth(request.metadata())?;
+        let meta = request.metadata().clone();
         let req = request.into_inner();
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -637,14 +758,29 @@ impl OpStoreService for MockUpstream {
         }
         self.check_namespace(&req.repo_id)?;
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let op = st
-            .ops
-            .get(&req.operation_id)
-            .cloned()
-            .ok_or_else(|| Status::not_found("op not found"))?;
-        Ok(Response::new(ReadOperationResponse {
-            operation: Some(op),
-        }))
+        let op = match st.ops.get(&req.operation_id).cloned() {
+            Some(op) => op,
+            None if req.operation_id.as_slice() == cc_common::ROOT_OPERATION_ID_BYTES => {
+                Operation {
+                    view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                    parents: Vec::new(),
+                    metadata: Some(OperationMetadata {
+                        description: "root()".to_string(),
+                        ..Default::default()
+                    }),
+                    commit_predecessors: Vec::new(),
+                    commit_predecessors_set: true,
+                }
+            }
+            None => return Err(Status::not_found("op not found")),
+        };
+        drop(st);
+        Ok(self.with_caller_headers(
+            &meta,
+            ReadOperationResponse {
+                operation: Some(op),
+            },
+        ))
     }
     async fn write_operation(
         &self,
@@ -663,6 +799,7 @@ impl OpStoreService for MockUpstream {
         request: Request<ReadViewRequest>,
     ) -> Result<Response<ReadViewResponse>, Status> {
         self.check_auth(request.metadata())?;
+        let meta = request.metadata().clone();
         let req = request.into_inner();
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -670,20 +807,27 @@ impl OpStoreService for MockUpstream {
         }
         self.check_namespace(&req.repo_id)?;
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let view = st
-            .views
-            .get(&req.view_id)
-            .cloned()
-            .ok_or_else(|| Status::not_found("view not found"))?;
+        let view = match st.views.get(&req.view_id).cloned() {
+            Some(view) => view,
+            None if req.view_id.as_slice() == cc_common::ROOT_VIEW_ID_BYTES => View {
+                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                ..Default::default()
+            },
+            None => return Err(Status::not_found("view not found")),
+        };
         let returned_view_id = st
             .view_id_overrides
             .get(&req.view_id)
             .cloned()
             .unwrap_or_else(|| req.view_id.clone());
-        Ok(Response::new(ReadViewResponse {
-            view_id: returned_view_id,
-            view: Some(view),
-        }))
+        drop(st);
+        Ok(self.with_caller_headers(
+            &meta,
+            ReadViewResponse {
+                view_id: returned_view_id,
+                view: Some(view),
+            },
+        ))
     }
     async fn write_view(
         &self,
@@ -693,9 +837,26 @@ impl OpStoreService for MockUpstream {
     }
     async fn get_op_heads(
         &self,
-        _: Request<GetOpHeadsRequest>,
+        request: Request<GetOpHeadsRequest>,
     ) -> Result<Response<GetOpHeadsResponse>, Status> {
-        unused()
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(code) = st.get_op_heads_error.take() {
+                st.get_op_heads_calls += 1;
+                return Err(Status::new(code, "injected get_op_heads error"));
+            }
+        }
+        self.check_auth(request.metadata())?;
+        let meta = request.metadata().clone();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.get_op_heads_calls += 1;
+        drop(st);
+        Ok(self.with_caller_headers(
+            &meta,
+            GetOpHeadsResponse {
+                op_head_ids: Vec::new(),
+            },
+        ))
     }
     async fn update_op_heads(
         &self,
@@ -714,6 +875,7 @@ impl OpStoreService for MockUpstream {
         request: Request<PublishOperationRequest>,
     ) -> Result<Response<PublishOperationResponse>, Status> {
         self.check_auth(request.metadata())?;
+        let meta = request.metadata().clone();
         let req = request.into_inner();
         let view = req
             .view
@@ -727,11 +889,15 @@ impl OpStoreService for MockUpstream {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.views.insert(view_id.clone(), view);
         st.ops.insert(operation_id.clone(), op);
-        Ok(Response::new(PublishOperationResponse {
-            view_id,
-            operation_id: operation_id.clone(),
-            current_op_head_ids: vec![operation_id],
-        }))
+        drop(st);
+        Ok(self.with_caller_headers(
+            &meta,
+            PublishOperationResponse {
+                view_id,
+                operation_id: operation_id.clone(),
+                current_op_head_ids: vec![operation_id],
+            },
+        ))
     }
 }
 

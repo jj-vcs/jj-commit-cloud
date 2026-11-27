@@ -38,8 +38,9 @@ use cc_common::backend::*;
 use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::{DaemonProxy, backend_client, validate_optional_path};
+use super::{DaemonProxy, ResolvedScope, backend_client, validate_optional_path};
 use crate::cache::{CacheScope, ObjectKind};
+use crate::upstream::extract_auth_header;
 
 pub(super) fn decode_symlink_target(raw: &[u8]) -> Result<String, Status> {
     if raw.contains(&0) {
@@ -117,7 +118,9 @@ impl BackendService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = backend_client(channel);
-        let res = client.register_project(out).await?.into_inner();
+        let res = self
+            .call_upstream(&meta, client.register_project(out))
+            .await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
@@ -131,12 +134,14 @@ impl BackendService for DaemonProxy {
         let req = request.into_inner();
         let explicit_repo_id = req.repo_id.as_deref().is_some_and(|s| !s.trim().is_empty());
         let out = self.inner.upstream.prepare_outbound(&meta, req)?;
-        let target_url = self.inner.upstream.resolve_target_url(&meta)?;
+        let target_url = self.inner.upstream.resolve_target_url(&meta)?.to_string();
         let channel = self.inner.upstream.channel_for(&meta).await?;
         let start_epoch = self.inner.cache.purge_epoch();
         self.inner.cache.record_upstream_rpc();
         let mut client = backend_client(channel);
-        let res = client.register_repository(out).await?.into_inner();
+        let res = self
+            .call_upstream(&meta, client.register_repository(out))
+            .await?;
         if !res.repo_id.is_empty() {
             let namespace_hex = CacheScope::namespace_hex_for(&target_url, &res.repo_id);
             let last_seen = self.last_seen_repo_project(&namespace_hex);
@@ -179,7 +184,7 @@ impl BackendService for DaemonProxy {
         let req = request.into_inner();
         let repo_id = req.repo_id.clone();
         let out = self.inner.upstream.prepare_outbound(&meta, req)?;
-        let target_url = self.inner.upstream.resolve_target_url(&meta)?;
+        let target_url = self.inner.upstream.resolve_target_url(&meta)?.to_string();
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = backend_client(channel);
@@ -189,8 +194,10 @@ impl BackendService for DaemonProxy {
             repo_id: repo_id.clone(),
             armed: true,
         };
+        let auth_snap = self.capture_auth_snapshot();
         match client.delete_repository(out).await {
             Ok(resp) => {
+                self.record_upstream_caller_from_meta(&meta, resp.metadata(), auth_snap);
                 // Purge all locally cached scoped objects, authorization markers, and giant-tree
                 // entries for `repo_id` unconditionally on success (even if `existed == false`,
                 // e.g. deleted by another client or on an earlier attempt) so read-after-delete
@@ -202,6 +209,7 @@ impl BackendService for DaemonProxy {
                 Ok(Response::new(resp.into_inner()))
             }
             Err(status) => {
+                self.evict_caller_on_unauthenticated_from_meta(&meta, &status);
                 // Keep cached state intact on definitive non-mutating rejections, but purge on
                 // ambiguous/partial-drain errors (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `CANCELLED`,
                 // etc.) where upstream may have already deleted some or all repository rows.
@@ -231,33 +239,118 @@ impl BackendService for DaemonProxy {
         let _active = self.begin_rpc(request.metadata())?;
         let meta = request.metadata().clone();
         let req = request.into_inner();
-        let scope = self.scope_for(&meta, &req.project_id)?;
         let commit_id = req.commit_id.clone();
         let expected_commit_id = commit_id.clone();
-        let upstream = Arc::clone(&self.inner.upstream);
-        let cache_for_fetch = Arc::clone(&self.inner.cache);
-        let raw = self
-            .inner
-            .cache
-            .get_or_fetch(&scope, ObjectKind::Commit, &commit_id, || async move {
-                let out = upstream.prepare_coalesced_outbound(&meta, req)?;
-                let channel = upstream.channel_for(&meta).await?;
-                cache_for_fetch.record_upstream_rpc();
-                let mut client = backend_client(channel);
-                let resp = client.read_commit(out).await?.into_inner();
-                let commit = resp
-                    .commit
-                    .ok_or_else(|| Status::not_found("upstream returned empty commit"))?;
-                if !commit.commit_id.is_empty() && commit.commit_id != expected_commit_id {
-                    return Err(Status::internal(format!(
-                        "upstream ReadCommit returned mismatched commit_id {} (expected {})",
-                        hex::encode(&commit.commit_id),
-                        hex::encode(&expected_commit_id),
+        let encode_commit = move |resp: ReadCommitResponse| -> Result<Bytes, Status> {
+            let commit = resp
+                .commit
+                .ok_or_else(|| Status::not_found("upstream returned empty commit"))?;
+            if !commit.commit_id.is_empty() && commit.commit_id != expected_commit_id {
+                return Err(Status::internal(format!(
+                    "upstream ReadCommit returned mismatched commit_id {} (expected {})",
+                    hex::encode(&commit.commit_id),
+                    hex::encode(&expected_commit_id),
+                )));
+            }
+            Ok(Bytes::from(commit.encode_to_vec()))
+        };
+        let raw = match self.resolve_scope_for(&meta, &req.project_id)? {
+            ResolvedScope::Verified {
+                scope,
+                target_url,
+                auth_header,
+                auth_fingerprint,
+            } => {
+                let upstream = Arc::clone(&self.inner.upstream);
+                let cache_for_fetch = Arc::clone(&self.inner.cache);
+                let proxy_for_fetch = self.clone();
+                self.inner
+                    .cache
+                    .get_or_fetch_with_auth(
+                        &scope,
+                        auth_fingerprint,
+                        ObjectKind::Commit,
+                        &commit_id,
+                        || async move {
+                            let out = upstream.prepare_coalesced_outbound(&meta, req)?;
+                            let channel = upstream.channel_for(&meta).await?;
+                            cache_for_fetch.record_upstream_rpc();
+                            let mut client = backend_client(channel);
+                            let auth_snap = proxy_for_fetch.capture_auth_snapshot();
+                            let resp = match client.read_commit(out).await {
+                                Ok(resp) => {
+                                    proxy_for_fetch.record_upstream_caller(
+                                        &target_url,
+                                        auth_header.as_deref(),
+                                        resp.metadata(),
+                                        auth_snap,
+                                    );
+                                    resp.into_inner()
+                                }
+                                Err(status) => {
+                                    proxy_for_fetch.evict_caller_on_unauthenticated(
+                                        &target_url,
+                                        auth_header.as_deref(),
+                                        &status,
+                                    );
+                                    return Err(status);
+                                }
+                            };
+                            encode_commit(resp)
+                        },
+                    )
+                    .await?
+            }
+            ResolvedScope::NeedsVerification {
+                target_url,
+                auth_header,
+                namespace_id,
+            } => {
+                if !crate::cache::is_valid_id(&commit_id) {
+                    return Err(Status::invalid_argument(format!(
+                        "object id length {} is invalid",
+                        commit_id.len()
                     )));
                 }
-                Ok(Bytes::from(commit.encode_to_vec()))
-            })
-            .await?;
+                let cache_epoch = self.inner.cache.purge_epoch();
+                let out = self.inner.upstream.prepare_outbound(&meta, req)?;
+                let channel = self.inner.upstream.channel_for(&meta).await?;
+                self.inner.cache.record_miss();
+                self.inner.cache.record_upstream_rpc();
+                let mut client = backend_client(channel);
+                let auth_snap = self.capture_auth_snapshot();
+                let resp = match client.read_commit(out).await {
+                    Ok(resp) => resp,
+                    Err(status) => {
+                        self.evict_caller_on_unauthenticated(
+                            &target_url,
+                            Some(&auth_header),
+                            &status,
+                        );
+                        return Err(status);
+                    }
+                };
+                let verified_scope = self.record_upstream_caller_scope(
+                    &target_url,
+                    &namespace_id,
+                    Some(&auth_header),
+                    resp.metadata(),
+                    auth_snap,
+                );
+                let payload = encode_commit(resp.into_inner())?;
+                self.inner
+                    .cache
+                    .put_fetched_if_epoch_async(
+                        verified_scope,
+                        ObjectKind::Commit,
+                        commit_id,
+                        payload.clone(),
+                        Some(cache_epoch),
+                    )
+                    .await;
+                payload
+            }
+        };
         let decoded = Commit::decode(raw)
             .map_err(|e| Status::internal(format!("cached commit decode failed: {e}")))?;
         self.maybe_flush_stats();
@@ -281,7 +374,7 @@ impl BackendService for DaemonProxy {
         // `external_ids` are excluded from `commit_id` under first-writer-wins server semantics
         // and `WriteCommitResponse` does not echo back the winning commit. Let the first
         // `ReadCommit` fetch and cache the server's authoritative payload.
-        let res = client.write_commit(out).await?.into_inner();
+        let res = self.call_upstream(&meta, client.write_commit(out)).await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
@@ -299,7 +392,7 @@ impl BackendService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = backend_client(channel);
-        let res = client.list_commits(out).await?.into_inner();
+        let res = self.call_upstream(&meta, client.list_commits(out)).await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
@@ -317,7 +410,9 @@ impl BackendService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = backend_client(channel);
-        let res = client.resolve_commit_prefix(out).await?.into_inner();
+        let res = self
+            .call_upstream(&meta, client.resolve_commit_prefix(out))
+            .await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
@@ -335,7 +430,9 @@ impl BackendService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = backend_client(channel);
-        let res = client.resolve_change_prefix(out).await?.into_inner();
+        let res = self
+            .call_upstream(&meta, client.resolve_change_prefix(out))
+            .await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
@@ -378,27 +475,113 @@ impl BackendService for DaemonProxy {
         let _active = self.begin_rpc(request.metadata())?;
         let meta = request.metadata().clone();
         let req = request.into_inner();
-        let scope = self.scope_for(&meta, &req.project_id)?;
+        let resolved = self.resolve_scope_for(&meta, &req.project_id)?;
         validate_optional_path(&req.path)?;
         let symlink_id = req.symlink_id.clone();
-        let upstream = Arc::clone(&self.inner.upstream);
-        let cache_for_fetch = Arc::clone(&self.inner.cache);
-        let raw = self
-            .inner
-            .cache
-            .get_or_fetch(&scope, ObjectKind::Symlink, &symlink_id, || async move {
-                let out = upstream.prepare_coalesced_outbound(&meta, req)?;
-                let channel = upstream.channel_for(&meta).await?;
-                cache_for_fetch.record_upstream_rpc();
-                let mut client = backend_client(channel);
-                let resp = client.read_symlink(out).await?.into_inner();
-                let bytes = resp.target.into_bytes();
-                if bytes.contains(&0) {
-                    return Err(Status::data_loss("symlink target contains NUL byte"));
+        let encode_symlink = |resp: ReadSymlinkResponse| -> Result<Bytes, Status> {
+            let bytes = resp.target.into_bytes();
+            if bytes.contains(&0) {
+                return Err(Status::data_loss("symlink target contains NUL byte"));
+            }
+            Ok(Bytes::from(bytes))
+        };
+        let raw = match resolved {
+            ResolvedScope::Verified {
+                scope,
+                target_url,
+                auth_header,
+                auth_fingerprint,
+            } => {
+                let upstream = Arc::clone(&self.inner.upstream);
+                let cache_for_fetch = Arc::clone(&self.inner.cache);
+                let proxy_for_fetch = self.clone();
+                self.inner
+                    .cache
+                    .get_or_fetch_with_auth(
+                        &scope,
+                        auth_fingerprint,
+                        ObjectKind::Symlink,
+                        &symlink_id,
+                        || async move {
+                            let out = upstream.prepare_coalesced_outbound(&meta, req)?;
+                            let channel = upstream.channel_for(&meta).await?;
+                            cache_for_fetch.record_upstream_rpc();
+                            let mut client = backend_client(channel);
+                            let auth_snap = proxy_for_fetch.capture_auth_snapshot();
+                            let resp = match client.read_symlink(out).await {
+                                Ok(resp) => {
+                                    proxy_for_fetch.record_upstream_caller(
+                                        &target_url,
+                                        auth_header.as_deref(),
+                                        resp.metadata(),
+                                        auth_snap,
+                                    );
+                                    resp.into_inner()
+                                }
+                                Err(status) => {
+                                    proxy_for_fetch.evict_caller_on_unauthenticated(
+                                        &target_url,
+                                        auth_header.as_deref(),
+                                        &status,
+                                    );
+                                    return Err(status);
+                                }
+                            };
+                            encode_symlink(resp)
+                        },
+                    )
+                    .await?
+            }
+            ResolvedScope::NeedsVerification {
+                target_url,
+                auth_header,
+                namespace_id,
+            } => {
+                if !crate::cache::is_valid_id(&symlink_id) {
+                    return Err(Status::invalid_argument(format!(
+                        "object id length {} is invalid",
+                        symlink_id.len()
+                    )));
                 }
-                Ok(Bytes::from(bytes))
-            })
-            .await?;
+                let cache_epoch = self.inner.cache.purge_epoch();
+                let out = self.inner.upstream.prepare_outbound(&meta, req)?;
+                let channel = self.inner.upstream.channel_for(&meta).await?;
+                self.inner.cache.record_miss();
+                self.inner.cache.record_upstream_rpc();
+                let mut client = backend_client(channel);
+                let auth_snap = self.capture_auth_snapshot();
+                let resp = match client.read_symlink(out).await {
+                    Ok(resp) => resp,
+                    Err(status) => {
+                        self.evict_caller_on_unauthenticated(
+                            &target_url,
+                            Some(&auth_header),
+                            &status,
+                        );
+                        return Err(status);
+                    }
+                };
+                let verified_scope = self.record_upstream_caller_scope(
+                    &target_url,
+                    &namespace_id,
+                    Some(&auth_header),
+                    resp.metadata(),
+                    auth_snap,
+                );
+                let payload = encode_symlink(resp.into_inner())?;
+                self.inner
+                    .cache
+                    .put_fetched_if_epoch_async(
+                        verified_scope,
+                        ObjectKind::Symlink,
+                        symlink_id,
+                        payload.clone(),
+                        Some(cache_epoch),
+                    )
+                    .await;
+                payload
+            }
+        };
         let target = decode_symlink_target(&raw)?;
         self.maybe_flush_stats();
         Ok(Response::new(ReadSymlinkResponse { target }))
@@ -411,7 +594,9 @@ impl BackendService for DaemonProxy {
         let _active = self.begin_rpc(request.metadata())?;
         let meta = request.metadata().clone();
         let req = request.into_inner();
-        let scope = self.scope_for(&meta, &req.project_id)?;
+        let target_url = self.inner.upstream.resolve_target_url(&meta)?.to_string();
+        let auth_header = extract_auth_header(&meta)?;
+        let project_id = req.project_id.clone();
         validate_optional_path(&req.path)?;
         let cache_epoch = self.inner.cache.purge_epoch();
         let target_bytes = Bytes::from(req.target.clone().into_bytes());
@@ -419,7 +604,22 @@ impl BackendService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = backend_client(channel);
-        let res = client.write_symlink(out).await?.into_inner();
+        let auth_snap = self.capture_auth_snapshot();
+        let resp = match client.write_symlink(out).await {
+            Ok(resp) => resp,
+            Err(status) => {
+                self.evict_caller_on_unauthenticated(&target_url, auth_header.as_deref(), &status);
+                return Err(status);
+            }
+        };
+        let scope = self.record_upstream_caller_scope(
+            &target_url,
+            &project_id,
+            auth_header.as_deref(),
+            resp.metadata(),
+            auth_snap,
+        );
+        let res = resp.into_inner();
         self.inner
             .cache
             .put_write_through_if_epoch_async(

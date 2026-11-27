@@ -59,8 +59,8 @@ pub mod workspace {
 
 pub mod external_ids;
 pub use external_ids::{
-    validate_external_ids, GIT_SHA1_ID_LENGTH, GIT_SHA256_ID_LENGTH, MAX_EXTERNAL_IDS,
-    MAX_EXTERNAL_ID_KEY_LEN, MAX_EXTERNAL_ID_VALUE_LEN,
+    validate_external_ids, GIT_SHA1_ID_LENGTH, GIT_SHA256_ID_LENGTH, MAX_ACTOR_EXTERNAL_ID_LEN,
+    MAX_EXTERNAL_IDS, MAX_EXTERNAL_ID_KEY_LEN, MAX_EXTERNAL_ID_VALUE_LEN,
 };
 
 pub const COMMIT_ID_LENGTH: usize = 20;
@@ -73,6 +73,30 @@ pub const VIEW_ID_LENGTH: usize = 16;
 pub const FILE_STREAM_CHUNK_SIZE: usize = 64 * 1024;
 pub const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_REPO_PATH_BYTES: usize = 4096;
+
+/// Optional gRPC response metadata header emitted by `jj-cc-server` carrying a 64-char
+/// lowercase hex SHA-256 digest of the cryptographically verified stable caller identity
+/// (for rotating OIDC / Kubernetes credentials). Daemons must only read this header from
+/// upstream server responses, never from inbound client requests.
+pub const CALLER_KEY_HEADER: &str = "x-jj-cc-caller-key";
+
+/// Optional gRPC response metadata header paired with [`CALLER_KEY_HEADER`] specifying the
+/// maximum remaining seconds (`0..=MAX_CALLER_IDENTITY_TTL_SECS`) a caching daemon may retain
+/// the in-memory `token -> caller_key` verification mapping before re-validating upstream.
+pub const CALLER_TTL_SECS_HEADER: &str = "x-jj-cc-caller-ttl-secs";
+
+/// Hard upper bound (in seconds) on how long `jj-cc-daemon` may cache a verified
+/// `token -> caller_key` mapping in RAM before re-validating the token with `jj-cc-server`.
+pub const MAX_CALLER_IDENTITY_TTL_SECS: u64 = 30;
+
+/// Returns `true` when `value` is a valid 64-character lowercase hexadecimal SHA-256 digest
+/// suitable for [`CALLER_KEY_HEADER`].
+pub fn is_valid_caller_key_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 pub const ROOT_COMMIT_ID_BYTES: [u8; COMMIT_ID_LENGTH] = [0u8; COMMIT_ID_LENGTH];
 pub const ROOT_CHANGE_ID_BYTES: [u8; CHANGE_ID_LENGTH] = [0u8; CHANGE_ID_LENGTH];
 pub const ROOT_OPERATION_ID_BYTES: [u8; OPERATION_ID_LENGTH] = [0u8; OPERATION_ID_LENGTH];
@@ -584,5 +608,15 @@ mod tests {
                 canonical_base.join(valid_name)
             );
         }
+    }
+
+    #[test]
+    fn caller_key_hex_validation_accepts_only_64_lowercase_hex() {
+        assert!(is_valid_caller_key_hex(&"0123456789abcdef".repeat(4)));
+        assert!(!is_valid_caller_key_hex(""));
+        assert!(!is_valid_caller_key_hex(&"a".repeat(63)));
+        assert!(!is_valid_caller_key_hex(&"a".repeat(65)));
+        assert!(!is_valid_caller_key_hex(&"A".repeat(64)));
+        assert!(!is_valid_caller_key_hex(&format!("{}g", "a".repeat(63))));
     }
 }

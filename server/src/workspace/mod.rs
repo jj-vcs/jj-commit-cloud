@@ -13,10 +13,12 @@
 // limitations under the License.
 
 //! gRPC `WorkspaceService` implementation persisting per-workspace checkout state in
-//! [`CompositeStore`].
+//! [`CompositeStore`] via [`AuthorizedStoreFactory`].
 //!
 //! # Authority and Crash-Safety Ordering
-//! Clients update `WorkspaceState` (`commit_id`, `operation_id`, `tree_id` / `tree_ids`,
+//! Every RPC handler obtains a request-scoped [`AuthorizedStore`](crate::auth::AuthorizedStore)
+//! from [`AuthorizedStoreFactory`], enforcing OIDC actor repository-suffix policy on workspace
+//! mutations. Clients update `WorkspaceState` (`commit_id`, `operation_id`, `tree_id` / `tree_ids`,
 //! `conflict_labels`, and `sparse_patterns`) after committing the underlying `Operation`,
 //! `Commit`, and `Tree` objects in `OpStoreService` and `BackendService`. `UpdateWorkspace`
 //! verifies that referenced non-root operations/views, commits, and trees exist (returning
@@ -45,6 +47,7 @@ use cc_common::workspace::*;
 use tonic::{Request, Response, Status};
 use tracing::info;
 
+use crate::auth::AuthorizedStoreFactory;
 use crate::metrics::ServerMetrics;
 use crate::store::CompositeStore;
 
@@ -147,7 +150,7 @@ fn decode_workspace_cursor(token: &str) -> Result<String, Status> {
 
 #[derive(Clone)]
 pub struct CommitCloudWorkspaceService {
-    store: Arc<CompositeStore>,
+    authorizer: AuthorizedStoreFactory,
     metrics: ServerMetrics,
 }
 
@@ -157,7 +160,22 @@ impl CommitCloudWorkspaceService {
     }
 
     pub fn with_metrics(store: Arc<CompositeStore>, metrics: ServerMetrics) -> Self {
-        Self { store, metrics }
+        Self::with_authorized_store(AuthorizedStoreFactory::new(store), metrics)
+    }
+
+    pub fn with_authorized_store(
+        authorizer: AuthorizedStoreFactory,
+        metrics: ServerMetrics,
+    ) -> Self {
+        Self {
+            authorizer,
+            metrics,
+        }
+    }
+
+    pub fn with_actor_repo_suffix_enforcement(mut self, enforce: bool) -> Self {
+        self.authorizer = self.authorizer.with_actor_repo_suffix_enforcement(enforce);
+        self
     }
 }
 
@@ -167,11 +185,11 @@ impl WorkspaceService for CommitCloudWorkspaceService {
         &self,
         request: Request<GetWorkspaceRequest>,
     ) -> Result<Response<GetWorkspaceResponse>, Status> {
+        let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_repo_id(&req.repo_id)?;
         validate_workspace_field(&req.workspace_name, "workspace_name", false)?;
-        let workspace = self
-            .store
+        let workspace = store
             .get_workspace(&req.repo_id, &req.workspace_name)
             .await?;
         Ok(Response::new(GetWorkspaceResponse { workspace }))
@@ -181,6 +199,7 @@ impl WorkspaceService for CommitCloudWorkspaceService {
         &self,
         request: Request<UpdateWorkspaceRequest>,
     ) -> Result<Response<UpdateWorkspaceResponse>, Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         let expected_operation_id = req.expected_operation_id;
         if let Some(ref exp) = expected_operation_id
@@ -197,6 +216,7 @@ impl WorkspaceService for CommitCloudWorkspaceService {
             .workspace
             .ok_or_else(|| Status::invalid_argument("WorkspaceState payload is required"))?;
         validate_repo_id(&ws.repo_id)?;
+        store.ensure_repo_write_authorized(&ws.repo_id)?;
         validate_workspace_field(&ws.user, "user", true)?;
         validate_workspace_field(&ws.workspace_name, "workspace_name", false)?;
 
@@ -315,8 +335,7 @@ impl WorkspaceService for CommitCloudWorkspaceService {
 
         // Pin `project_id` before validating operation/view state so a concurrent delete and
         // re-register under a different project is rejected atomically at commit time.
-        let project_id = self
-            .store
+        let project_id = store
             .resolve_repo_project(&ws.repo_id, "updating workspace")
             .await?;
 
@@ -324,14 +343,13 @@ impl WorkspaceService for CommitCloudWorkspaceService {
         if !ws.operation_id.is_empty()
             && ws.operation_id.as_slice() != cc_common::ROOT_OPERATION_ID_BYTES
         {
-            let op = match self
-                .store
+            let op = match store
                 .get_operation_for_project(&ws.repo_id, &project_id, &ws.operation_id)
                 .await?
             {
                 Some(op) => op,
                 None => {
-                    self.store
+                    store
                         .verify_repo_project(&ws.repo_id, &project_id, "updating workspace")
                         .await?;
                     return Err(Status::failed_precondition(format!(
@@ -343,14 +361,13 @@ impl WorkspaceService for CommitCloudWorkspaceService {
             };
             if op.view_id.as_slice() != cc_common::ROOT_VIEW_ID_BYTES {
                 if ws.commit_id.is_empty() {
-                    let view = match self
-                        .store
+                    let view = match store
                         .get_view_for_project(&ws.repo_id, &project_id, &op.view_id)
                         .await?
                     {
                         Some(view) => view,
                         None => {
-                            self.store
+                            store
                                 .verify_repo_project(&ws.repo_id, &project_id, "updating workspace")
                                 .await?;
                             return Err(Status::failed_precondition(format!(
@@ -362,12 +379,11 @@ impl WorkspaceService for CommitCloudWorkspaceService {
                         }
                     };
                     derived_from_view = view.wc_commit_ids.get(&ws.workspace_name).cloned();
-                } else if !self
-                    .store
+                } else if !store
                     .has_view_for_project(&ws.repo_id, &project_id, &op.view_id)
                     .await?
                 {
-                    self.store
+                    store
                         .verify_repo_project(&ws.repo_id, &project_id, "updating workspace")
                         .await?;
                     return Err(Status::failed_precondition(format!(
@@ -404,9 +420,9 @@ impl WorkspaceService for CommitCloudWorkspaceService {
         }
 
         if ws.commit_id.as_slice() != cc_common::ROOT_COMMIT_ID_BYTES
-            && !self.store.has_commit(&project_id, &ws.commit_id).await?
+            && !store.has_commit(&project_id, &ws.commit_id).await?
         {
-            self.store
+            store
                 .verify_repo_project(&ws.repo_id, &project_id, "updating workspace")
                 .await?;
             return Err(Status::failed_precondition(format!(
@@ -426,13 +442,12 @@ impl WorkspaceService for CommitCloudWorkspaceService {
             .cloned()
             .collect();
         if !unique_trees.is_empty() {
-            let existing_trees = self
-                .store
+            let existing_trees = store
                 .find_existing_trees(&project_id, &unique_trees)
                 .await?;
             for tid in &unique_trees {
                 if !existing_trees.contains(tid.as_slice()) {
-                    self.store
+                    store
                         .verify_repo_project(&ws.repo_id, &project_id, "updating workspace")
                         .await?;
                     return Err(Status::failed_precondition(format!(
@@ -448,7 +463,7 @@ impl WorkspaceService for CommitCloudWorkspaceService {
             "Update workspace '{}' for user '{}' in repo '{}'",
             ws.workspace_name, ws.user, ws.repo_id
         );
-        self.store
+        store
             .put_workspace_cas_for_project(&project_id, &ws, expected_operation_id.as_deref())
             .await?;
         self.metrics
@@ -463,6 +478,7 @@ impl WorkspaceService for CommitCloudWorkspaceService {
         &self,
         request: Request<ListWorkspacesRequest>,
     ) -> Result<Response<ListWorkspacesResponse>, Status> {
+        let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_repo_id(&req.repo_id)?;
         let cursor = if req.page_token.is_empty() {
@@ -476,8 +492,7 @@ impl WorkspaceService for CommitCloudWorkspaceService {
             (req.page_size as usize).min(MAX_LIST_WORKSPACES_PAGE_SIZE)
         };
 
-        let (workspaces, has_more) = self
-            .store
+        let (workspaces, has_more) = store
             .list_workspaces_page(
                 &req.repo_id,
                 cursor.as_deref(),
@@ -502,11 +517,11 @@ impl WorkspaceService for CommitCloudWorkspaceService {
         &self,
         request: Request<CheckWorkingCopyChangesRequest>,
     ) -> Result<Response<CheckWorkingCopyChangesResponse>, Status> {
+        let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_repo_id(&req.repo_id)?;
         validate_workspace_field(&req.workspace_name, "workspace_name", false)?;
-        let (project_id, ws) = self
-            .store
+        let (project_id, ws) = store
             .get_workspace_with_project(&req.repo_id, &req.workspace_name)
             .await?;
         let ws = ws.ok_or_else(|| {
@@ -529,7 +544,7 @@ impl WorkspaceService for CommitCloudWorkspaceService {
         {
             vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()]
         } else {
-            let commit = self.store.get_commit(&project_id, &ws.commit_id).await?;
+            let commit = store.get_commit(&project_id, &ws.commit_id).await?;
             if commit.root_tree_id.is_empty() {
                 vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()]
             } else {
@@ -560,15 +575,16 @@ impl WorkspaceService for CommitCloudWorkspaceService {
         &self,
         request: Request<DeleteWorkspaceRequest>,
     ) -> Result<Response<DeleteWorkspaceResponse>, Status> {
+        let store = self.authorizer.authorize_write(&request)?;
         let req = request.into_inner();
         validate_repo_id(&req.repo_id)?;
+        store.ensure_repo_write_authorized(&req.repo_id)?;
         validate_workspace_field(&req.workspace_name, "workspace_name", false)?;
         info!(
             "Delete workspace '{}' in repo '{}'",
             req.workspace_name, req.repo_id
         );
-        let existed = self
-            .store
+        let existed = store
             .delete_workspace(&req.repo_id, &req.workspace_name)
             .await?;
         self.metrics

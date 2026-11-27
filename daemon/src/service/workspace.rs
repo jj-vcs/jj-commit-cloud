@@ -49,7 +49,7 @@ impl WorkspaceService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = workspace_client(channel);
-        let res = client.get_workspace(out).await?.into_inner();
+        let res = self.call_upstream(&meta, client.get_workspace(out)).await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
@@ -67,7 +67,9 @@ impl WorkspaceService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = workspace_client(channel);
-        let res = client.update_workspace(out).await?.into_inner();
+        let res = self
+            .call_upstream(&meta, client.update_workspace(out))
+            .await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
@@ -85,7 +87,9 @@ impl WorkspaceService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = workspace_client(channel);
-        let res = client.list_workspaces(out).await?.into_inner();
+        let res = self
+            .call_upstream(&meta, client.list_workspaces(out))
+            .await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
@@ -103,7 +107,9 @@ impl WorkspaceService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = workspace_client(channel);
-        let res = client.check_working_copy_changes(out).await?.into_inner();
+        let res = self
+            .call_upstream(&meta, client.check_working_copy_changes(out))
+            .await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
@@ -121,7 +127,9 @@ impl WorkspaceService for DaemonProxy {
         let channel = self.inner.upstream.channel_for(&meta).await?;
         self.inner.cache.record_upstream_rpc();
         let mut client = workspace_client(channel);
-        let res = client.delete_workspace(out).await?.into_inner();
+        let res = self
+            .call_upstream(&meta, client.delete_workspace(out))
+            .await?;
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }

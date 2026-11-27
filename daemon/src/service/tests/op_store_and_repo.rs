@@ -2378,3 +2378,657 @@ async fn delete_repository_clears_tracked_project_while_failed_precondition_pres
     .unwrap();
     assert_eq!(cache.stats().upstream_rpcs, rpcs_after_rereg);
 }
+#[tokio::test]
+async fn read_root_operation_and_root_view_enforce_caller_verification_and_scope_caching() {
+    use cc_common::ROOT_VIEW_ID_BYTES;
+
+    use crate::cache::{fingerprint_auth_header, normalize_cache_upstream_url};
+
+    let op_caller_key = "1".repeat(64);
+    let view_caller_key = "2".repeat(64);
+    let mock = MockUpstream::default();
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.enforce_caller_headers_auth = true;
+        st.caller_headers.insert(
+            "Bearer valid-op-jwt".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), op_caller_key),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+        st.caller_headers.insert(
+            "Bearer valid-view-jwt".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), view_caller_key),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+    }
+
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+
+    let root_op_req = |auth: Option<&str>| {
+        req_with_upstream(
+            ReadOperationRequest {
+                repo_id: "repo-root".to_string(),
+                operation_id: ROOT_OPERATION_ID_BYTES.to_vec(),
+            },
+            &url,
+            auth,
+        )
+    };
+    let root_view_req = |auth: Option<&str>| {
+        req_with_upstream(
+            ReadViewRequest {
+                repo_id: "repo-root".to_string(),
+                view_id: ROOT_VIEW_ID_BYTES.to_vec(),
+            },
+            &url,
+            auth,
+        )
+    };
+
+    // 1. Invalid bearer tokens hit `NeedsVerification`, forward upstream, return UNAUTHENTICATED,
+    //    and record revocation for both `ReadOperation(root_op)` and `ReadView(root_view)`.
+    let bad_op = OpStoreService::read_operation(&proxy, root_op_req(Some("Bearer bad-op-jwt")))
+        .await
+        .expect_err("invalid token must not receive cached or unverified root operation");
+    assert_eq!(bad_op.code(), tonic::Code::Unauthenticated);
+    assert_eq!(cache.stats().upstream_rpcs, 1);
+    let bad_op_key = (
+        normalize_cache_upstream_url(&url),
+        fingerprint_auth_header(Some("Bearer bad-op-jwt")),
+    );
+    assert!(
+        proxy
+            .inner
+            .verified_callers
+            .lock()
+            .unwrap()
+            .revoked_epochs
+            .peek(&bad_op_key)
+            .is_some(),
+        "UNAUTHENTICATED on root operation verification must record revocation"
+    );
+
+    let bad_view = OpStoreService::read_view(&proxy, root_view_req(Some("Bearer bad-view-jwt")))
+        .await
+        .expect_err("invalid token must not receive cached or unverified root view");
+    assert_eq!(bad_view.code(), tonic::Code::Unauthenticated);
+    assert_eq!(cache.stats().upstream_rpcs, 2);
+    let bad_view_key = (
+        normalize_cache_upstream_url(&url),
+        fingerprint_auth_header(Some("Bearer bad-view-jwt")),
+    );
+    assert!(
+        proxy
+            .inner
+            .verified_callers
+            .lock()
+            .unwrap()
+            .revoked_epochs
+            .peek(&bad_view_key)
+            .is_some(),
+        "UNAUTHENTICATED on root view verification must record revocation"
+    );
+
+    // 2. Valid bearer tokens verify upstream and cache on the first call, then hit L1 cache on
+    //    the second call with zero additional upstream RPCs.
+    let op_first = OpStoreService::read_operation(&proxy, root_op_req(Some("Bearer valid-op-jwt")))
+        .await
+        .unwrap()
+        .into_inner()
+        .operation
+        .unwrap();
+    assert_eq!(op_first.view_id, ROOT_VIEW_ID_BYTES);
+    assert_eq!(mock.state.lock().unwrap().read_op_calls, 1);
+    assert_eq!(cache.stats().upstream_rpcs, 3);
+
+    let l1_before_op = cache.stats().l1_hits;
+    let op_second =
+        OpStoreService::read_operation(&proxy, root_op_req(Some("Bearer valid-op-jwt")))
+            .await
+            .unwrap()
+            .into_inner()
+            .operation
+            .unwrap();
+    assert_eq!(op_second.view_id, ROOT_VIEW_ID_BYTES);
+    assert_eq!(
+        mock.state.lock().unwrap().read_op_calls,
+        1,
+        "verified caller must hit L1 cache for root operation"
+    );
+    assert_eq!(cache.stats().upstream_rpcs, 3);
+    assert_eq!(cache.stats().l1_hits, l1_before_op + 1);
+
+    let view_first =
+        OpStoreService::read_view(&proxy, root_view_req(Some("Bearer valid-view-jwt")))
+            .await
+            .unwrap()
+            .into_inner();
+    assert_eq!(view_first.view_id, ROOT_VIEW_ID_BYTES);
+    assert_eq!(
+        view_first.view.unwrap().head_ids,
+        vec![ROOT_COMMIT_ID_BYTES.to_vec()]
+    );
+    assert_eq!(mock.state.lock().unwrap().read_view_calls, 1);
+    assert_eq!(cache.stats().upstream_rpcs, 4);
+
+    let l1_before_view = cache.stats().l1_hits;
+    let view_second =
+        OpStoreService::read_view(&proxy, root_view_req(Some("Bearer valid-view-jwt")))
+            .await
+            .unwrap()
+            .into_inner();
+    assert_eq!(view_second.view_id, ROOT_VIEW_ID_BYTES);
+    assert_eq!(
+        view_second.view.unwrap().head_ids,
+        vec![ROOT_COMMIT_ID_BYTES.to_vec()]
+    );
+    assert_eq!(
+        mock.state.lock().unwrap().read_view_calls,
+        1,
+        "verified caller must hit L1 cache for root view"
+    );
+    assert_eq!(cache.stats().upstream_rpcs, 4);
+    assert_eq!(cache.stats().l1_hits, l1_before_view + 1);
+
+    // Revoking both tokens evicts them so subsequent root reads fail closed.
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.caller_headers.remove("Bearer valid-op-jwt");
+        st.caller_headers.remove("Bearer valid-view-jwt");
+    }
+    for tok in ["Bearer valid-op-jwt", "Bearer valid-view-jwt"] {
+        let err = OpStoreService::get_op_heads(
+            &proxy,
+            req_with_upstream(
+                GetOpHeadsRequest {
+                    repo_id: "repo-root".to_string(),
+                },
+                &url,
+                Some(tok),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+    let rpcs_before_revoked = cache.stats().upstream_rpcs;
+    assert_eq!(
+        OpStoreService::read_operation(&proxy, root_op_req(Some("Bearer valid-op-jwt")))
+            .await
+            .expect_err("revoked token must not hit cached root operation")
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    assert_eq!(cache.stats().upstream_rpcs, rpcs_before_revoked + 1);
+    assert_eq!(
+        OpStoreService::read_view(&proxy, root_view_req(Some("Bearer valid-view-jwt")))
+            .await
+            .expect_err("revoked token must not hit cached root view")
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    assert_eq!(cache.stats().upstream_rpcs, rpcs_before_revoked + 2);
+
+    // 3. Unauthenticated (NoAuth) requests still verify against upstream on the first read and
+    //    serve from L1 cache on subsequent reads for the same repo scope.
+    let no_auth_mock = MockUpstream::default();
+    let no_auth_url = spawn_mock_upstream(no_auth_mock.clone()).await;
+    let no_auth_dir = tempfile::tempdir().unwrap();
+    let no_auth_cache =
+        Arc::new(TwoTierCache::new(no_auth_dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let no_auth_proxy = DaemonProxy::new(
+        Arc::clone(&no_auth_cache),
+        Arc::new(UpstreamPool::new(None)),
+        None,
+    );
+    let no_auth_op_req = || {
+        req_with_upstream(
+            ReadOperationRequest {
+                repo_id: "repo-no-auth".to_string(),
+                operation_id: ROOT_OPERATION_ID_BYTES.to_vec(),
+            },
+            &no_auth_url,
+            None,
+        )
+    };
+    let no_auth_view_req = || {
+        req_with_upstream(
+            ReadViewRequest {
+                repo_id: "repo-no-auth".to_string(),
+                view_id: ROOT_VIEW_ID_BYTES.to_vec(),
+            },
+            &no_auth_url,
+            None,
+        )
+    };
+    let no_auth_op = OpStoreService::read_operation(&no_auth_proxy, no_auth_op_req())
+        .await
+        .unwrap()
+        .into_inner()
+        .operation
+        .unwrap();
+    assert_eq!(no_auth_op.view_id, ROOT_VIEW_ID_BYTES);
+
+    let no_auth_view = OpStoreService::read_view(&no_auth_proxy, no_auth_view_req())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(no_auth_view.view_id, ROOT_VIEW_ID_BYTES);
+    assert_eq!(
+        no_auth_view.view.unwrap().head_ids,
+        vec![ROOT_COMMIT_ID_BYTES.to_vec()]
+    );
+    assert_eq!(no_auth_mock.state.lock().unwrap().read_op_calls, 1);
+    assert_eq!(no_auth_mock.state.lock().unwrap().read_view_calls, 1);
+    assert_eq!(no_auth_cache.stats().upstream_rpcs, 2);
+    assert_eq!(no_auth_cache.stats().l1_hits, 0);
+
+    let no_auth_op_cached = OpStoreService::read_operation(&no_auth_proxy, no_auth_op_req())
+        .await
+        .unwrap()
+        .into_inner()
+        .operation
+        .unwrap();
+    assert_eq!(no_auth_op_cached.view_id, ROOT_VIEW_ID_BYTES);
+
+    let no_auth_view_cached = OpStoreService::read_view(&no_auth_proxy, no_auth_view_req())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(no_auth_view_cached.view_id, ROOT_VIEW_ID_BYTES);
+    assert_eq!(no_auth_mock.state.lock().unwrap().read_op_calls, 1);
+    assert_eq!(no_auth_mock.state.lock().unwrap().read_view_calls, 1);
+    assert_eq!(no_auth_cache.stats().upstream_rpcs, 2);
+    assert_eq!(no_auth_cache.stats().l1_hits, 2);
+}
+
+#[tokio::test]
+async fn register_repository_repo_projects_preserves_verified_caller_isolation_and_purges_on_rebind()
+ {
+    use cc_common::op_store::op_store_service_server::OpStoreServiceServer;
+
+    use crate::cache::{fingerprint_auth_header, normalize_cache_upstream_url};
+
+    struct CallerHeaderBackend(MockUpstream);
+
+    #[tonic::async_trait]
+    impl BackendService for CallerHeaderBackend {
+        async fn register_project(
+            &self,
+            _: Request<RegisterProjectRequest>,
+        ) -> Result<Response<RegisterProjectResponse>, Status> {
+            unused()
+        }
+        async fn register_repository(
+            &self,
+            request: Request<RegisterRepositoryRequest>,
+        ) -> Result<Response<RegisterRepositoryResponse>, Status> {
+            let meta = request.metadata().clone();
+            let resp = BackendService::register_repository(&self.0, request).await?;
+            Ok(self.0.with_caller_headers(&meta, resp.into_inner()))
+        }
+        async fn delete_repository(
+            &self,
+            request: Request<DeleteRepositoryRequest>,
+        ) -> Result<Response<DeleteRepositoryResponse>, Status> {
+            let meta = request.metadata().clone();
+            let resp = BackendService::delete_repository(&self.0, request).await?;
+            Ok(self.0.with_caller_headers(&meta, resp.into_inner()))
+        }
+        async fn read_commit(
+            &self,
+            _: Request<ReadCommitRequest>,
+        ) -> Result<Response<ReadCommitResponse>, Status> {
+            unused()
+        }
+        async fn write_commit(
+            &self,
+            _: Request<WriteCommitRequest>,
+        ) -> Result<Response<WriteCommitResponse>, Status> {
+            unused()
+        }
+        async fn list_commits(
+            &self,
+            _: Request<ListCommitsRequest>,
+        ) -> Result<Response<ListCommitsResponse>, Status> {
+            unused()
+        }
+        async fn resolve_commit_prefix(
+            &self,
+            _: Request<ResolveCommitPrefixRequest>,
+        ) -> Result<Response<ResolveCommitPrefixResponse>, Status> {
+            unused()
+        }
+        async fn resolve_change_prefix(
+            &self,
+            _: Request<ResolveChangePrefixRequest>,
+        ) -> Result<Response<ResolveChangePrefixResponse>, Status> {
+            unused()
+        }
+        async fn read_tree(
+            &self,
+            _: Request<ReadTreeRequest>,
+        ) -> Result<Response<ReadTreeResponse>, Status> {
+            unused()
+        }
+        async fn write_tree(
+            &self,
+            _: Request<WriteTreeRequest>,
+        ) -> Result<Response<WriteTreeResponse>, Status> {
+            unused()
+        }
+        type ReadFileStream =
+            Pin<Box<dyn Stream<Item = Result<ReadFileResponse, Status>> + Send + 'static>>;
+        async fn read_file(
+            &self,
+            _: Request<ReadFileRequest>,
+        ) -> Result<Response<Self::ReadFileStream>, Status> {
+            unused()
+        }
+        async fn write_file(
+            &self,
+            _: Request<WriteFileRequest>,
+        ) -> Result<Response<WriteFileResponse>, Status> {
+            unused()
+        }
+        async fn write_file_stream(
+            &self,
+            _: Request<Streaming<WriteFileChunk>>,
+        ) -> Result<Response<WriteFileResponse>, Status> {
+            unused()
+        }
+        async fn read_symlink(
+            &self,
+            _: Request<ReadSymlinkRequest>,
+        ) -> Result<Response<ReadSymlinkResponse>, Status> {
+            unused()
+        }
+        async fn write_symlink(
+            &self,
+            _: Request<WriteSymlinkRequest>,
+        ) -> Result<Response<WriteSymlinkResponse>, Status> {
+            unused()
+        }
+    }
+
+    let alice_key = "a".repeat(64);
+    let bob_key = "b".repeat(64);
+    let view_id = vec![0x95; 64];
+    let mock = MockUpstream::default();
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.enforce_caller_headers_auth = true;
+        st.caller_headers.insert(
+            "Bearer alice-1".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), alice_key.clone()),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+        st.caller_headers.insert(
+            "Bearer alice-2".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), alice_key),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+        st.caller_headers.insert(
+            "Bearer bob-1".to_string(),
+            vec![
+                (cc_common::CALLER_KEY_HEADER.to_string(), bob_key),
+                (
+                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    "30".to_string(),
+                ),
+            ],
+        );
+        st.repos
+            .insert("verified-repo".to_string(), "proj-a".to_string());
+        st.views.insert(
+            view_id.clone(),
+            View {
+                head_ids: vec![vec![0xee; 20]],
+                ..Default::default()
+            },
+        );
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let incoming =
+        tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(BackendServiceServer::new(CallerHeaderBackend(mock.clone())))
+            .add_service(OpStoreServiceServer::new(mock.clone()))
+            .serve_with_incoming(incoming),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 4 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(Arc::clone(&cache), Arc::new(UpstreamPool::new(None)), None);
+
+    // 1. Alice registers `verified-repo -> proj-a` and warms her verified-caller view cache.
+    BackendService::register_repository(
+        &proxy,
+        req_with_upstream(
+            RegisterRepositoryRequest {
+                project_id: "proj-a".to_string(),
+                repo_id: Some("verified-repo".to_string()),
+                name: None,
+                hash_algorithm: HashAlgorithm::Sha1 as i32,
+            },
+            &url,
+            Some("Bearer alice-1"),
+        ),
+    )
+    .await
+    .unwrap();
+    OpStoreService::read_view(
+        &proxy,
+        req_with_upstream(
+            ReadViewRequest {
+                repo_id: "verified-repo".to_string(),
+                view_id: view_id.clone(),
+            },
+            &url,
+            Some("Bearer alice-1"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mock.state.lock().unwrap().read_view_calls, 1);
+
+    // 2. Alice rotates to `Bearer alice-2` (same verified caller key) and runs an idempotent
+    //    `RegisterRepository`: `call_upstream` verifies `alice-2`, `repo_projects` keeps cache
+    //    warm, and `ReadView` hits cache without dialing upstream.
+    let epoch_before_rotate = cache.purge_epoch();
+    BackendService::register_repository(
+        &proxy,
+        req_with_upstream(
+            RegisterRepositoryRequest {
+                project_id: "proj-a".to_string(),
+                repo_id: Some("verified-repo".to_string()),
+                name: None,
+                hash_algorithm: HashAlgorithm::Sha1 as i32,
+            },
+            &url,
+            Some("Bearer alice-2"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cache.purge_epoch(), epoch_before_rotate);
+    OpStoreService::read_view(
+        &proxy,
+        req_with_upstream(
+            ReadViewRequest {
+                repo_id: "verified-repo".to_string(),
+                view_id: view_id.clone(),
+            },
+            &url,
+            Some("Bearer alice-2"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mock.state.lock().unwrap().read_view_calls,
+        1,
+        "rotated token for same verified caller must hit warm cache after idempotent RegisterRepository"
+    );
+
+    // 3. Bob (`bob-1`, distinct verified caller key) runs an idempotent `RegisterRepository`:
+    //    Alice's cache stays warm, while Bob's `ReadView` still misses cache and dials upstream.
+    BackendService::register_repository(
+        &proxy,
+        req_with_upstream(
+            RegisterRepositoryRequest {
+                project_id: "proj-a".to_string(),
+                repo_id: Some("verified-repo".to_string()),
+                name: None,
+                hash_algorithm: HashAlgorithm::Sha1 as i32,
+            },
+            &url,
+            Some("Bearer bob-1"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cache.purge_epoch(), epoch_before_rotate);
+    OpStoreService::read_view(
+        &proxy,
+        req_with_upstream(
+            ReadViewRequest {
+                repo_id: "verified-repo".to_string(),
+                view_id: view_id.clone(),
+            },
+            &url,
+            Some("Bearer bob-1"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mock.state.lock().unwrap().read_view_calls,
+        2,
+        "distinct verified caller must not read another caller's warm cache entry"
+    );
+    OpStoreService::read_view(
+        &proxy,
+        req_with_upstream(
+            ReadViewRequest {
+                repo_id: "verified-repo".to_string(),
+                view_id: view_id.clone(),
+            },
+            &url,
+            Some("Bearer alice-2"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mock.state.lock().unwrap().read_view_calls, 2);
+
+    // 4. An unauthenticated `RegisterRepository` records caller revocation and leaves both
+    //    `repo_projects` and Alice's warm cache untouched.
+    let unauth_err = BackendService::register_repository(
+        &proxy,
+        req_with_upstream(
+            RegisterRepositoryRequest {
+                project_id: "proj-b".to_string(),
+                repo_id: Some("verified-repo".to_string()),
+                name: None,
+                hash_algorithm: HashAlgorithm::Sha1 as i32,
+            },
+            &url,
+            Some("Bearer bogus-jwt"),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(unauth_err.code(), tonic::Code::Unauthenticated);
+    let bogus_key = (
+        normalize_cache_upstream_url(&url),
+        fingerprint_auth_header(Some("Bearer bogus-jwt")),
+    );
+    assert!(
+        proxy
+            .inner
+            .verified_callers
+            .lock()
+            .unwrap()
+            .revoked_epochs
+            .peek(&bogus_key)
+            .is_some(),
+        "UNAUTHENTICATED RegisterRepository must record revocation"
+    );
+    let ns_hex = CacheScope::namespace_hex_for(&url, "verified-repo");
+    assert_eq!(
+        proxy.last_seen_repo_project(&ns_hex).as_deref(),
+        Some("proj-a")
+    );
+    assert_eq!(cache.purge_epoch(), epoch_before_rotate);
+
+    // 5. Out-of-band delete and project rebind (`proj-a` -> `proj-b`) by Bob purges all
+    //    verified-caller scopes under `verified-repo` so Alice cannot read stale `proj-a` views
+    //    even while her token remains valid in `verified_callers`.
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.repos.remove("verified-repo");
+        st.views.clear();
+    }
+    BackendService::register_repository(
+        &proxy,
+        req_with_upstream(
+            RegisterRepositoryRequest {
+                project_id: "proj-b".to_string(),
+                repo_id: Some("verified-repo".to_string()),
+                name: None,
+                hash_algorithm: HashAlgorithm::Sha1 as i32,
+            },
+            &url,
+            Some("Bearer bob-1"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(cache.purge_epoch() > epoch_before_rotate);
+    assert_eq!(
+        proxy.last_seen_repo_project(&ns_hex).as_deref(),
+        Some("proj-b")
+    );
+    let stale_err = OpStoreService::read_view(
+        &proxy,
+        req_with_upstream(
+            ReadViewRequest {
+                repo_id: "verified-repo".to_string(),
+                view_id,
+            },
+            &url,
+            Some("Bearer alice-2"),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale_err.code(), tonic::Code::NotFound);
+    assert_eq!(mock.state.lock().unwrap().read_view_calls, 3);
+}
