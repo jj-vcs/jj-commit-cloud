@@ -16,12 +16,13 @@
 //!
 //! # Authority and Crash-Safety Ordering
 //! `CompositeStore` persists project and repository bindings in `MetadataStore` before
-//! caching them or permitting object, operation, or workspace mutations.
+//! caching project IDs or permitting object, operation, or workspace mutations.
 //!
 //! # Concurrency and Merge Invariants
 //! Cross-request namespace caches (`registered_projects`, `repo_projects`) are disabled by
-//! default (`registered_projects_cache_capacity = 0`) and opt-in via bounded FIFO maps; a
-//! shared semaphore bounds concurrent streaming memory usage.
+//! default (`registered_projects_cache_capacity = 0`) and opt-in for single-replica setups
+//! (`delete_repository` and `RepoNotFound`/mismatch errors evict `repo_projects`); a shared
+//! semaphore bounds concurrent streaming memory usage.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
@@ -38,6 +39,7 @@ mod ops;
 mod workspace;
 
 pub use ops::{apply_op_heads_mutation, op_heads_sets_equal};
+pub(crate) use ops::{collect_non_root_op_parents, verify_optional_repo_project};
 pub(crate) use workspace::check_workspace_cas_precondition;
 
 #[derive(Clone, Debug)]
@@ -49,8 +51,9 @@ pub struct CompositeStoreConfig {
     /// writes.
     pub validate_dependencies: bool,
     /// Capacity for the opt-in cross-request project/repository registration cache.
-    /// `0` (default) disables cross-request namespace caching so multi-replica servers
-    /// never serve stale delete+re-register bindings.
+    /// Single-replica only: `0` (default) disables cross-request namespace caching and must
+    /// stay `0` on multi-replica deployments so replicas never serve stale deleted or
+    /// re-registered repository bindings.
     pub registered_projects_cache_capacity: usize,
 }
 
@@ -87,6 +90,12 @@ impl<V> BoundedNamespaceCache<V> {
 
     pub(super) fn get(&self, key: &str) -> Option<&V> {
         self.map.get(key)
+    }
+
+    pub(super) fn remove(&mut self, key: &str) -> Option<V> {
+        let removed = self.map.remove(key)?;
+        self.order.retain(|k| k != key);
+        Some(removed)
     }
 
     pub(super) fn insert(&mut self, key: String, value: V) {
@@ -274,6 +283,73 @@ impl CompositeStore {
         Ok(())
     }
 
+    /// Evicts any cached `repo_id -> project_id` binding from the opt-in `repo_projects` cache.
+    pub fn evict_repo_project(&self, repo_id: &str) {
+        if let Some(cache) = &self.repo_projects {
+            cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(repo_id);
+        }
+    }
+
+    pub(super) fn evict_repo_project_if_cached_matches(&self, repo_id: &str, expected: &str) {
+        if let Some(cache) = &self.repo_projects {
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            if guard.get(repo_id).map(String::as_str) == Some(expected) {
+                guard.remove(repo_id);
+            }
+        }
+    }
+
+    pub(super) fn evict_repo_project_if_cached_differs(&self, repo_id: &str, actual: &str) {
+        if let Some(cache) = &self.repo_projects {
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .get(repo_id)
+                .is_some_and(|cached| cached.as_str() != actual)
+            {
+                guard.remove(repo_id);
+            }
+        }
+    }
+
+    pub(super) fn evict_repo_project_on_error<T>(
+        &self,
+        repo_id: &str,
+        expected_project_id: Option<&str>,
+        res: &StoreResult<T>,
+    ) {
+        match res {
+            Err(StoreError::RepoNotFound { .. }) => self.evict_repo_project(repo_id),
+            Err(StoreError::FailedPrecondition(_)) => match expected_project_id {
+                Some(expected) => self.evict_repo_project_if_cached_matches(repo_id, expected),
+                None => self.evict_repo_project(repo_id),
+            },
+            _ => {}
+        }
+    }
+
+    pub async fn verify_repo_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        action: &str,
+    ) -> StoreResult<()> {
+        let actual = self.metadata.get_repo_project_id(repo_id).await?;
+        let res = verify_optional_repo_project(
+            repo_id,
+            actual.as_deref(),
+            Some(expected_project_id),
+            action,
+        );
+        match &actual {
+            None => self.evict_repo_project(repo_id),
+            Some(actual_proj) => self.evict_repo_project_if_cached_differs(repo_id, actual_proj),
+        }
+        res
+    }
+
     pub async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
         self.metadata.register_project(project_id, name).await?;
         if let Some(cache) = &self.registered_projects {
@@ -295,10 +371,23 @@ impl CompositeStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(repo_id);
-        let bound_project = self
+        let res = self
             .metadata
             .register_repo_in_project(repo_id, target_project, name)
-            .await?;
+            .await;
+        let bound_project = match res {
+            Ok(bound) => bound,
+            Err(err) => {
+                match &err {
+                    StoreError::FailedPrecondition(_) => self.evict_repo_project(repo_id),
+                    StoreError::RepoAlreadyExists(_) => {
+                        self.evict_repo_project_if_cached_matches(repo_id, target_project);
+                    }
+                    _ => {}
+                }
+                return Err(err);
+            }
+        };
         if let Some(cache) = &self.registered_projects {
             cache
                 .write()
@@ -318,5 +407,484 @@ impl CompositeStore {
         self.register_repo_in_project(repo_id, None, name)
             .await
             .map(|_| ())
+    }
+
+    pub async fn delete_repository(
+        &self,
+        repo_id: &str,
+        expected_project_id: Option<&str>,
+    ) -> StoreResult<bool> {
+        let res = self
+            .metadata
+            .delete_repository(repo_id, expected_project_id)
+            .await;
+        match &res {
+            Err(StoreError::InvalidArgument(_)) => {}
+            Err(StoreError::FailedPrecondition(_)) => {
+                if let Some(expected) = expected_project_id {
+                    self.evict_repo_project_if_cached_matches(repo_id, expected);
+                }
+            }
+            _ => self.evict_repo_project(repo_id),
+        }
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cc_common::op_store::{Operation, View};
+    use cc_common::workspace::WorkspaceState;
+
+    fn cached_store(meta: Arc<dyn MetadataStore>) -> CompositeStore {
+        CompositeStore::with_config(
+            meta,
+            Arc::new(MemoryBlobStore::new()),
+            CompositeStoreConfig {
+                registered_projects_cache_capacity: 16,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn sample_workspace(repo_id: &str, name: &str) -> WorkspaceState {
+        #[allow(deprecated)]
+        WorkspaceState {
+            repo_id: repo_id.to_string(),
+            user: "alice@example.com".to_string(),
+            workspace_name: name.to_string(),
+            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+            tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            conflict_labels: Vec::new(),
+            sparse_patterns: vec![String::new()],
+            sparse_patterns_set: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn error_driven_eviction_removes_stale_cached_repo_project_on_not_found_and_mismatch() {
+        let meta = Arc::new(MemoryMetadataStore::new());
+        let store = cached_store(meta.clone());
+        store.register_project("proj-a", None).await.unwrap();
+        store.register_project("proj-b", None).await.unwrap();
+
+        let view_id = vec![0x11; cc_common::VIEW_ID_LENGTH];
+        let op_id = vec![0x22; cc_common::OPERATION_ID_LENGTH];
+        let view = View {
+            head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            ..Default::default()
+        };
+        let op = Operation {
+            view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+            parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            ..Default::default()
+        };
+        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+
+        // Direct `evict_repo_project` removes a cached entry.
+        store
+            .register_repo_in_project("repo-evict", Some("proj-a"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_repo_project("repo-evict", "check")
+                .await
+                .unwrap(),
+            "proj-a"
+        );
+        meta.delete_repository("repo-evict", Some("proj-a"))
+            .await
+            .unwrap();
+        // Before eviction, stale cache still serves "proj-a".
+        assert_eq!(
+            store
+                .resolve_repo_project("repo-evict", "check")
+                .await
+                .unwrap(),
+            "proj-a"
+        );
+        store.evict_repo_project("repo-evict");
+        assert!(matches!(
+            store.resolve_repo_project("repo-evict", "check").await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+
+        // 1. Cross-replica deletion (RepoNotFound): every metadata call that encounters
+        // RepoNotFound evicts the stale cached `repo_projects` binding so subsequent lookups
+        // immediately observe RepoNotFound.
+        let repo_deleted = "repo-del";
+        let seed_and_delete = |store: &CompositeStore, meta: &Arc<MemoryMetadataStore>| {
+            let store = store.clone();
+            let meta = Arc::clone(meta);
+            async move {
+                store
+                    .register_repo_in_project(repo_deleted, Some("proj-a"), None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    store
+                        .resolve_repo_project(repo_deleted, "warm")
+                        .await
+                        .unwrap(),
+                    "proj-a"
+                );
+                meta.delete_repository(repo_deleted, Some("proj-a"))
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // put_view -> RepoNotFound -> evicts cache
+        seed_and_delete(&store, &meta).await;
+        assert!(matches!(
+            store.put_view(repo_deleted, &view_id, &view).await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+        assert!(matches!(
+            store
+                .resolve_repo_project(repo_deleted, "after put_view")
+                .await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+
+        // put_operation -> RepoNotFound -> evicts cache
+        seed_and_delete(&store, &meta).await;
+        assert!(matches!(
+            store.put_operation(repo_deleted, &op_id, &op).await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+        assert!(matches!(
+            store
+                .resolve_repo_project(repo_deleted, "after put_op")
+                .await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+
+        // publish_operation -> RepoNotFound -> evicts cache
+        seed_and_delete(&store, &meta).await;
+        assert!(matches!(
+            store
+                .publish_operation(
+                    repo_deleted,
+                    &view_id,
+                    &view,
+                    &op_id,
+                    &op,
+                    std::slice::from_ref(&root_op),
+                )
+                .await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+        assert!(matches!(
+            store
+                .resolve_repo_project(repo_deleted, "after publish")
+                .await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+
+        // update_op_heads -> RepoNotFound -> evicts cache
+        seed_and_delete(&store, &meta).await;
+        assert!(matches!(
+            store
+                .update_op_heads(repo_deleted, std::slice::from_ref(&root_op), &op_id)
+                .await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+        assert!(matches!(
+            store
+                .resolve_repo_project(repo_deleted, "after update_heads")
+                .await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+
+        // compare_and_swap_op_heads -> RepoNotFound -> evicts cache
+        seed_and_delete(&store, &meta).await;
+        assert!(matches!(
+            store
+                .compare_and_swap_op_heads(repo_deleted, std::slice::from_ref(&root_op), &op_id)
+                .await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+        assert!(matches!(
+            store
+                .resolve_repo_project(repo_deleted, "after cas_heads")
+                .await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+
+        // get_op_heads -> RepoNotFound -> evicts cache
+        seed_and_delete(&store, &meta).await;
+        assert!(matches!(
+            store.get_op_heads(repo_deleted).await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+        assert!(matches!(
+            store
+                .resolve_repo_project(repo_deleted, "after get_heads")
+                .await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+
+        // get_repo_project_and_op_heads -> RepoNotFound -> evicts cache
+        seed_and_delete(&store, &meta).await;
+        assert!(matches!(
+            store.get_repo_project_and_op_heads(repo_deleted).await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+        assert!(matches!(
+            store
+                .resolve_repo_project(repo_deleted, "after get_proj_and_heads")
+                .await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+
+        // put_workspace -> RepoNotFound -> evicts cache
+        seed_and_delete(&store, &meta).await;
+        assert!(matches!(
+            store
+                .put_workspace(&sample_workspace(repo_deleted, "ws-1"))
+                .await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+        assert!(matches!(
+            store
+                .resolve_repo_project(repo_deleted, "after put_ws")
+                .await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+
+        // get_workspace_with_project -> RepoNotFound -> evicts cache
+        seed_and_delete(&store, &meta).await;
+        assert!(matches!(
+            store.get_workspace_with_project(repo_deleted, "ws-1").await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+        assert!(matches!(
+            store
+                .resolve_repo_project(repo_deleted, "after get_ws_with_proj")
+                .await,
+            Err(StoreError::RepoNotFound { .. })
+        ));
+
+        // 2. Cross-replica delete + re-register into proj-b (FailedPrecondition): each metadata
+        // call that observes the project mismatch evicts the stale cached `proj-a` binding so the
+        // next resolve refreshes to `proj-b`.
+        let repo_rebound = "repo-rebound";
+        let seed_and_rebind = |store: &CompositeStore, meta: &Arc<MemoryMetadataStore>| {
+            let store = store.clone();
+            let meta = Arc::clone(meta);
+            async move {
+                let _ = meta.delete_repository(repo_rebound, None).await;
+                store.evict_repo_project(repo_rebound);
+                store
+                    .register_repo_in_project(repo_rebound, Some("proj-a"), None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    store
+                        .resolve_repo_project(repo_rebound, "warm")
+                        .await
+                        .unwrap(),
+                    "proj-a"
+                );
+                meta.delete_repository(repo_rebound, Some("proj-a"))
+                    .await
+                    .unwrap();
+                meta.register_repo_in_project(repo_rebound, "proj-b", None)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // put_view -> FailedPrecondition -> evicts stale proj-a -> next resolve sees proj-b
+        seed_and_rebind(&store, &meta).await;
+        assert!(matches!(
+            store.put_view(repo_rebound, &view_id, &view).await,
+            Err(StoreError::FailedPrecondition(_))
+        ));
+        assert_eq!(
+            store
+                .resolve_repo_project(repo_rebound, "after put_view mismatch")
+                .await
+                .unwrap(),
+            "proj-b"
+        );
+
+        // put_operation -> FailedPrecondition -> evicts stale proj-a
+        seed_and_rebind(&store, &meta).await;
+        assert!(matches!(
+            store.put_operation(repo_rebound, &op_id, &op).await,
+            Err(StoreError::FailedPrecondition(_))
+        ));
+        assert_eq!(
+            store
+                .resolve_repo_project(repo_rebound, "after put_op mismatch")
+                .await
+                .unwrap(),
+            "proj-b"
+        );
+
+        // publish_operation -> FailedPrecondition -> evicts stale proj-a
+        seed_and_rebind(&store, &meta).await;
+        assert!(matches!(
+            store
+                .publish_operation(
+                    repo_rebound,
+                    &view_id,
+                    &view,
+                    &op_id,
+                    &op,
+                    std::slice::from_ref(&root_op),
+                )
+                .await,
+            Err(StoreError::FailedPrecondition(_))
+        ));
+        assert_eq!(
+            store
+                .resolve_repo_project(repo_rebound, "after publish mismatch")
+                .await
+                .unwrap(),
+            "proj-b"
+        );
+
+        // put_workspace -> FailedPrecondition -> evicts stale proj-a
+        seed_and_rebind(&store, &meta).await;
+        assert!(matches!(
+            store
+                .put_workspace(&sample_workspace(repo_rebound, "ws-1"))
+                .await,
+            Err(StoreError::FailedPrecondition(_))
+        ));
+        assert_eq!(
+            store
+                .resolve_repo_project(repo_rebound, "after put_ws mismatch")
+                .await
+                .unwrap(),
+            "proj-b"
+        );
+
+        // get_workspace_with_project -> FailedPrecondition -> evicts stale proj-a
+        seed_and_rebind(&store, &meta).await;
+        assert!(matches!(
+            store.get_workspace_with_project(repo_rebound, "ws-1").await,
+            Err(StoreError::FailedPrecondition(_))
+        ));
+        assert_eq!(
+            store
+                .resolve_repo_project(repo_rebound, "after get_ws_with_proj mismatch")
+                .await
+                .unwrap(),
+            "proj-b"
+        );
+
+        // delete_repository with stale expected_project_id matching cached proj-a -> FailedPrecondition
+        // -> evicts stale proj-a -> next resolve sees proj-b.
+        seed_and_rebind(&store, &meta).await;
+        assert!(matches!(
+            store.delete_repository(repo_rebound, Some("proj-a")).await,
+            Err(StoreError::FailedPrecondition(_))
+        ));
+        assert_eq!(
+            store
+                .resolve_repo_project(repo_rebound, "after delete mismatch")
+                .await
+                .unwrap(),
+            "proj-b"
+        );
+
+        // register_repo_in_project with stale target_project matching cached proj-a ->
+        // RepoAlreadyExists -> evicts stale proj-a so next resolve sees proj-b.
+        seed_and_rebind(&store, &meta).await;
+        assert!(matches!(
+            store
+                .register_repo_in_project(repo_rebound, Some("proj-a"), None)
+                .await,
+            Err(StoreError::RepoAlreadyExists(_))
+        ));
+        assert_eq!(
+            store
+                .resolve_repo_project(repo_rebound, "after register RepoAlreadyExists")
+                .await
+                .unwrap(),
+            "proj-b"
+        );
+
+        // Bogus register_repo_in_project with a non-matching project must NOT evict a valid
+        // cached entry (`repo_rebound -> proj-b`).
+        assert!(matches!(
+            store
+                .register_repo_in_project(repo_rebound, Some("proj-bogus"), None)
+                .await,
+            Err(StoreError::RepoAlreadyExists(_))
+        ));
+        assert_eq!(
+            store
+                .repo_projects
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()
+                .get(repo_rebound)
+                .map(String::as_str),
+            Some("proj-b"),
+            "non-matching RepoAlreadyExists must not evict valid cached project binding"
+        );
+
+        // verify_repo_project returning Ok(()) against actual proj-b must still evict a stale
+        // cached proj-a binding.
+        seed_and_rebind(&store, &meta).await;
+        store
+            .verify_repo_project(repo_rebound, "proj-b", "verify after rebind")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .repo_projects
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()
+                .get(repo_rebound),
+            None,
+            "verify_repo_project must evict stale cached binding even on Ok(())"
+        );
+        assert_eq!(
+            store
+                .resolve_repo_project(repo_rebound, "after verify ok")
+                .await
+                .unwrap(),
+            "proj-b"
+        );
+
+        // get_repo_project_and_op_heads returning live proj-b must also evict a stale cached
+        // proj-a binding.
+        seed_and_rebind(&store, &meta).await;
+        let (live_proj, _) = store
+            .get_repo_project_and_op_heads(repo_rebound)
+            .await
+            .unwrap();
+        assert_eq!(live_proj, "proj-b");
+        assert_eq!(
+            store
+                .repo_projects
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()
+                .get(repo_rebound),
+            None,
+            "get_repo_project_and_op_heads must evict stale cached binding differing from live project"
+        );
+        assert_eq!(
+            store
+                .resolve_repo_project(repo_rebound, "after get_repo_project_and_op_heads")
+                .await
+                .unwrap(),
+            "proj-b"
+        );
     }
 }

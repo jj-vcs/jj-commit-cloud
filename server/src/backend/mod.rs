@@ -50,6 +50,7 @@ use crate::hash_utils::{
     compute_git_tree_hash, try_compute_git_blob_hash, verify_or_compute_git_commit_hash,
 };
 use crate::jj_lib_adapters::MAX_ANCESTRY_WALK_COMMITS;
+use crate::metrics::ServerMetrics;
 use crate::store::{
     CompositeStore, IdPrefixResolution, StoreError, hex_prefix_byte_bounds,
     normalize_change_id_prefix_to_hex,
@@ -147,10 +148,15 @@ pub struct CommitCloudBackendService {
     stream_spill_budget: Arc<tokio::sync::Semaphore>,
     stream_spill_budget_permits: usize,
     spill_dir: Option<PathBuf>,
+    metrics: ServerMetrics,
 }
 
 impl CommitCloudBackendService {
     pub fn new(store: Arc<CompositeStore>) -> Self {
+        Self::with_metrics(store, ServerMetrics::new())
+    }
+
+    pub fn with_metrics(store: Arc<CompositeStore>, metrics: ServerMetrics) -> Self {
         let stream_spill_budget_permits = spill_budget_permits(DEFAULT_STREAM_SPILL_BUDGET_BYTES);
         Self {
             store,
@@ -158,6 +164,7 @@ impl CommitCloudBackendService {
             stream_spill_budget: Arc::new(tokio::sync::Semaphore::new(stream_spill_budget_permits)),
             stream_spill_budget_permits,
             spill_dir: None,
+            metrics,
         }
     }
 
@@ -359,12 +366,11 @@ impl CommitCloudBackendService {
                     .resolve_repo_project(&rid, "resolving change prefixes")
                     .await?;
                 if repo_project_id != req.project_id {
-                    return Err(tonic::Status::failed_precondition(format!(
-                        "repository '{rid}' belongs to project '{repo_project_id}', not '{}'",
-                        req.project_id
-                    )));
+                    self.store
+                        .verify_repo_project(&rid, &req.project_id, "resolving change prefixes")
+                        .await?;
                 }
-                repo_project_id
+                req.project_id.clone()
             } else {
                 self.store
                     .resolve_project_namespace(&req.project_id, "resolving change prefixes")
@@ -678,6 +684,56 @@ impl BackendService for CommitCloudBackendService {
         }))
     }
 
+    async fn delete_repository(
+        &self,
+        request: tonic::Request<DeleteRepositoryRequest>,
+    ) -> Result<tonic::Response<DeleteRepositoryResponse>, tonic::Status> {
+        let remote_addr = request
+            .remote_addr()
+            .map_or_else(|| "unknown".to_string(), |addr| addr.to_string());
+        let req = request.into_inner();
+        validate_identifier(&req.repo_id, "repo_id")?;
+        let expected_project_id = match req.project_id.as_deref() {
+            Some(raw) => {
+                validate_identifier(raw, "project_id")?;
+                Some(raw)
+            }
+            None => None,
+        };
+        let existed = match self
+            .store
+            .delete_repository(&req.repo_id, expected_project_id)
+            .await
+        {
+            Ok(existed) => existed,
+            Err(err) => {
+                let status = tonic::Status::from(err);
+                tracing::warn!(
+                    target: "audit",
+                    event = "delete_repository_rejected",
+                    repo_id = %req.repo_id,
+                    project_id = ?expected_project_id,
+                    remote_addr = %remote_addr,
+                    code = ?status.code(),
+                    error = %status.message(),
+                    "Repository deletion rejected"
+                );
+                return Err(status);
+            }
+        };
+        tracing::warn!(
+            target: "audit",
+            event = "delete_repository",
+            repo_id = %req.repo_id,
+            project_id = ?expected_project_id,
+            remote_addr = %remote_addr,
+            existed = existed,
+            "Repository deleted"
+        );
+        self.metrics.record_repository_deleted(&req.repo_id);
+        Ok(tonic::Response::new(DeleteRepositoryResponse { existed }))
+    }
+
     async fn read_commit(
         &self,
         request: tonic::Request<ReadCommitRequest>,
@@ -758,6 +814,7 @@ impl BackendService for CommitCloudBackendService {
         self.store
             .put_commit(&req.project_id, &commit_id, &commit)
             .await?;
+        self.metrics.record_commit();
         Ok(tonic::Response::new(WriteCommitResponse { commit_id }))
     }
 

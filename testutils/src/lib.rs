@@ -70,11 +70,16 @@ pub struct ServerGuard {
     _child: ManagedChild,
     url: String,
     daemons: DaemonSandbox,
+    metrics_addr: Option<std::net::SocketAddr>,
 }
 
 impl ServerGuard {
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    pub fn metrics_addr(&self) -> Option<std::net::SocketAddr> {
+        self.metrics_addr
     }
 
     /// A `jj` command whose auto-started daemons live in this server's
@@ -205,6 +210,11 @@ fn find_jj_cmd() -> assert_cmd::Command {
     assert_cmd::Command::cargo_bin("jj").expect("The jj CLI binary should have compiled")
 }
 
+fn extract_metrics_address(line: &str) -> Option<std::net::SocketAddr> {
+    let marker = "jj-cc-server metrics server bound to ";
+    let idx = line.find(marker)?;
+    line[idx + marker.len()..].trim().parse().ok()
+}
 pub fn daemon_binary_path() -> PathBuf {
     PathBuf::from(env!("JJ_CC_DAEMON_BIN"))
 }
@@ -250,6 +260,7 @@ pub const SANITIZED_SERVER_ENV_VARS: &[&str] = &[
     "JJ_CC_SERVER_AUTH_TOKEN",
     "JJ_CC_SERVER_AUTH_TOKEN_FILE",
     "JJ_CC_ALLOW_UNAUTHENTICATED",
+    "METRICS_LISTEN",
 ];
 
 enum StdoutStartupError {
@@ -260,7 +271,7 @@ enum StdoutStartupError {
 async fn try_spawn_listening_child(
     mut cmd: std::process::Command,
     startup_timeout: Duration,
-) -> Result<(ManagedChild, String), String> {
+) -> Result<(ManagedChild, String, Option<std::net::SocketAddr>), String> {
     let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -319,7 +330,9 @@ async fn try_spawn_listening_child(
         .expect("The stderr drain thread should have spawned");
     managed.stderr_drain = Some(stderr_drain);
 
-    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<Result<String, StdoutStartupError>>();
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<
+        Result<(String, Option<std::net::SocketAddr>), StdoutStartupError>,
+    >();
 
     let stdout_drain = std::thread::Builder::new()
         .name("cc-srv-stdout".to_string())
@@ -327,6 +340,7 @@ async fn try_spawn_listening_child(
             let mut reader = std::io::BufReader::new(stdout);
             let delivered = {
                 let mut line_bytes = Vec::new();
+                let mut metrics_addr = None;
                 loop {
                     line_bytes.clear();
                     match reader.read_until(b'\n', &mut line_bytes) {
@@ -336,8 +350,11 @@ async fn try_spawn_listening_child(
                         }
                         Ok(_) => {
                             let line = String::from_utf8_lossy(&line_bytes);
+                            if let Some(bound) = extract_metrics_address(&line) {
+                                metrics_addr = Some(bound);
+                            }
                             if let Some(addr) = extract_listening_address(&line) {
-                                break addr_tx.send(Ok(addr)).is_ok();
+                                break addr_tx.send(Ok((addr, metrics_addr))).is_ok();
                             }
                         }
                         Err(e) => {
@@ -359,8 +376,8 @@ async fn try_spawn_listening_child(
         String::from_utf8_lossy(&stderr_buf.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
     };
 
-    let server_addr = match tokio::time::timeout(startup_timeout, addr_rx).await {
-        Ok(Ok(Ok(addr))) => addr,
+    let (server_addr, metrics_addr) = match tokio::time::timeout(startup_timeout, addr_rx).await {
+        Ok(Ok(Ok(addrs))) => addrs,
         Ok(Ok(Err(StdoutStartupError::ClosedBeforeAddress))) => {
             let _ = tokio::time::timeout(Duration::from_millis(200), stderr_done_rx).await;
             drop(managed);
@@ -394,7 +411,7 @@ async fn try_spawn_listening_child(
         }
     };
 
-    Ok((managed, server_addr))
+    Ok((managed, server_addr, metrics_addr))
 }
 
 pub async fn spawn_server_with_env(env_vars: &[(&str, &str)], extra_args: &[&str]) -> ServerGuard {
@@ -412,9 +429,10 @@ pub async fn spawn_server_with_env(env_vars: &[(&str, &str)], extra_args: &[&str
         cmd.arg(arg);
     }
 
-    let (child, server_addr) = try_spawn_listening_child(cmd, Duration::from_secs(10))
-        .await
-        .unwrap_or_else(|err| panic!("{err}"));
+    let (child, server_addr, metrics_addr) =
+        try_spawn_listening_child(cmd, Duration::from_secs(10))
+            .await
+            .unwrap_or_else(|err| panic!("{err}"));
 
     let url = format!("http://{}", server_addr);
 
@@ -422,6 +440,7 @@ pub async fn spawn_server_with_env(env_vars: &[(&str, &str)], extra_args: &[&str
         _child: child,
         url,
         daemons: DaemonSandbox::new(),
+        metrics_addr,
     }
 }
 
@@ -1252,10 +1271,11 @@ mod tests {
         cmd.env(PIPE_HELPER_TRIGGER_ENV, &trigger_path)
             .env(PIPE_HELPER_DONE_ENV, &done_path);
 
-        let (managed, addr) = try_spawn_listening_child(cmd, Duration::from_secs(10))
+        let (managed, addr, metrics_addr) = try_spawn_listening_child(cmd, Duration::from_secs(10))
             .await
             .expect("helper should announce listening address");
         assert_eq!(addr, "127.0.0.1:0");
+        assert_eq!(metrics_addr, None);
 
         std::fs::write(&trigger_path, b"go").unwrap();
 

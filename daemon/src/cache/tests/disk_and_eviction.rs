@@ -31,6 +31,10 @@ use super::super::{
 };
 use super::{collect_range_chunks, git_blob_id, tree_payload};
 use bytes::Bytes;
+use cc_common::backend::Commit;
+use cc_common::op_store::{Operation, View};
+use prost::Message;
+use sha1::{Digest, Sha1};
 use tokio::sync::{Notify, watch};
 
 fn disk_bytes(path: &std::path::Path) -> u64 {
@@ -56,7 +60,7 @@ fn cache_directories_and_files_enforce_private_permissions() {
     let object_path = cache.object_path(&scope, ObjectKind::File, &id).unwrap();
     let marker_path = cache
         .inner
-        .scoped_path(scope.scope_hex(), ObjectKind::File, &id)
+        .scoped_path(&scope, ObjectKind::File, &id)
         .unwrap();
 
     for dir_path in [
@@ -64,6 +68,10 @@ fn cache_directories_and_files_enforce_private_permissions() {
         cache_root.join("objects").as_path(),
         cache_root.join("scopes").as_path(),
         cache_root.join("staging").as_path(),
+        cache_root
+            .join("scopes")
+            .join(scope.namespace_hex())
+            .as_path(),
         object_path.parent().unwrap(),
         marker_path.parent().unwrap(),
     ] {
@@ -368,7 +376,7 @@ fn insert_verified_respects_max_l2_object_bytes() {
     assert!(
         !l1_only
             .inner
-            .scoped_path(scope.scope_hex(), ObjectKind::File, &small_id)
+            .scoped_path(&scope, ObjectKind::File, &small_id)
             .unwrap()
             .exists(),
         "max_l2_object_bytes == 0 must not write 0-byte scope-marker files to disk"
@@ -383,7 +391,6 @@ fn insert_verified_respects_max_l2_object_bytes() {
         Some(small)
     );
 }
-
 #[cfg(unix)]
 #[test]
 fn l2_dir_helpers_reject_symlinks_without_modifying_target_permissions() {
@@ -432,6 +439,372 @@ fn l2_dir_helpers_reject_symlinks_without_modifying_target_permissions() {
     );
 }
 
+#[tokio::test]
+async fn purge_namespace_evicts_all_auth_variants_and_preserves_shared_cas() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+    let url = "https://commitcloud.example.com";
+    let repo_a_tok1 = CacheScope::new_with_auth(url, "repo-a", Some("Bearer tok-1"));
+    let repo_a_tok2 = CacheScope::new_with_auth(url, "repo-a", Some("Bearer tok-2"));
+    let repo_b = CacheScope::new_with_auth(url, "repo-b", Some("Bearer tok-1"));
+
+    let file_bytes = Bytes::from_static(b"shared blob content");
+    let file_id = git_blob_id(&file_bytes);
+    let view_id = vec![0x11; 64];
+    let view_bytes = Bytes::from(
+        View {
+            head_ids: vec![vec![0xaa; 20]],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let op_id = vec![0x22; 64];
+    let op_bytes = Bytes::from(
+        Operation {
+            view_id: view_id.clone(),
+            parents: vec![vec![0x00; 16]],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let commit_id = vec![0x33; 20];
+    let commit_bytes = Bytes::from(
+        Commit {
+            commit_id: commit_id.clone(),
+            change_id: vec![0x44; 16],
+            root_tree_id: vec![vec![0x55; 20]],
+            description: "scoped commit".to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+
+    for scope in [&repo_a_tok1, &repo_a_tok2, &repo_b] {
+        cache.put_write_through(scope, ObjectKind::File, &file_id, file_bytes.clone());
+        cache.put_write_through(scope, ObjectKind::View, &view_id, view_bytes.clone());
+        cache.put_write_through(scope, ObjectKind::Operation, &op_id, op_bytes.clone());
+        cache.put_write_through(scope, ObjectKind::Commit, &commit_id, commit_bytes.clone());
+    }
+    let entries_before = cache.stats().l1_entries;
+    let bytes_before = cache.stats().l1_bytes;
+    assert_eq!(entries_before, 1 + 9); // 1 shared File + 3 scoped objects x 3 scopes
+    assert!(bytes_before > 0);
+
+    cache.purge_namespace(url, "repo-a").await;
+
+    // Both credential variants of `repo-a` are purged from L1, authorized, and L2 disk.
+    for scope in [&repo_a_tok1, &repo_a_tok2] {
+        assert!(!cache.is_authorized(scope, ObjectKind::File, &file_id));
+        assert_eq!(cache.lookup_cached(scope, ObjectKind::File, &file_id), None);
+        assert_eq!(cache.lookup_cached(scope, ObjectKind::View, &view_id), None);
+        assert_eq!(
+            cache.lookup_cached(scope, ObjectKind::Operation, &op_id),
+            None
+        );
+        assert_eq!(
+            cache.lookup_cached(scope, ObjectKind::Commit, &commit_id),
+            None
+        );
+    }
+    assert!(
+        !dir.path()
+            .join("scopes")
+            .join(repo_a_tok1.namespace_hex())
+            .exists()
+    );
+
+    // `l1_entries` and `l1_bytes` drop accurately; shared CAS and `repo-b` stay intact.
+    assert_eq!(cache.stats().l1_entries, 1 + 3);
+    assert!(cache.stats().l1_bytes < bytes_before);
+    assert!(cache.is_authorized(&repo_b, ObjectKind::File, &file_id));
+    assert_eq!(
+        cache.lookup_cached(&repo_b, ObjectKind::File, &file_id),
+        Some(file_bytes.clone())
+    );
+    assert_eq!(
+        cache.lookup_cached(&repo_b, ObjectKind::View, &view_id),
+        Some(view_bytes.clone())
+    );
+    assert_eq!(
+        cache.lookup_cached(&repo_b, ObjectKind::Operation, &op_id),
+        Some(op_bytes.clone())
+    );
+    assert_eq!(
+        cache.lookup_cached(&repo_b, ObjectKind::Commit, &commit_id),
+        Some(commit_bytes.clone())
+    );
+
+    // Restarting from disk sees the purge too.
+    let restarted = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+    assert_eq!(
+        restarted.lookup_cached(&repo_a_tok1, ObjectKind::View, &view_id),
+        None
+    );
+    assert_eq!(
+        restarted.lookup_cached(&repo_a_tok2, ObjectKind::File, &file_id),
+        None
+    );
+    assert_eq!(
+        restarted.lookup_cached(&repo_b, ObjectKind::File, &file_id),
+        Some(file_bytes)
+    );
+    assert_eq!(
+        restarted.lookup_cached(&repo_b, ObjectKind::View, &view_id),
+        Some(view_bytes)
+    );
+}
+
+#[tokio::test]
+async fn purge_namespace_blocks_inflight_fetch_resurrection_and_cross_delete_coalescing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+    let url = "http://127.0.0.1:8080";
+    let scope = CacheScope::new_with_auth(url, "repo-race", Some("Bearer tok"));
+
+    let view_id = vec![0x11; 16];
+    let view_bytes = Bytes::from(
+        View {
+            head_ids: vec![vec![0xaa; 20]],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let file_bytes = Bytes::from_static(b"file-content");
+    let file_id = {
+        let mut hasher = Sha1::new();
+        hasher.update(format!("blob {}\0", file_bytes.len()).as_bytes());
+        hasher.update(&file_bytes);
+        hasher.finalize().to_vec()
+    };
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered_c = Arc::clone(&entered);
+    let release_c = Arc::clone(&release);
+    let cache_c = cache.clone();
+    let scope_c = scope.clone();
+    let view_id_c = view_id.clone();
+    let view_bytes_c = view_bytes.clone();
+
+    let pre_delete_epoch = cache.purge_epoch();
+    let inflight = tokio::spawn(async move {
+        cache_c
+            .get_or_fetch(&scope_c, ObjectKind::View, &view_id_c, || async move {
+                entered_c.notify_one();
+                release_c.notified().await;
+                Ok(view_bytes_c)
+            })
+            .await
+    });
+
+    entered.notified().await;
+
+    // Purge while the pre-delete fetch is still in flight.
+    cache.purge_namespace(url, "repo-race").await;
+
+    // A post-delete reader must NOT coalesce onto the pre-delete singleflight leader.
+    let post_delete_res = cache
+        .get_or_fetch(&scope, ObjectKind::View, &view_id, || async {
+            Err(tonic::Status::not_found("repo deleted"))
+        })
+        .await;
+    assert_eq!(
+        post_delete_res.unwrap_err().code(),
+        tonic::Code::NotFound,
+        "post-delete fetch must not coalesce onto pre-delete singleflight leader"
+    );
+
+    // Now let the pre-delete fetch resolve; its cache write must be suppressed.
+    release.notify_one();
+    assert_eq!(inflight.await.unwrap().unwrap(), view_bytes);
+
+    // Pre-purge write-through must also be suppressed.
+    assert!(
+        !cache
+            .put_write_through_if_epoch_async(
+                scope.clone(),
+                ObjectKind::File,
+                file_id.clone(),
+                file_bytes,
+                Some(pre_delete_epoch),
+            )
+            .await
+    );
+
+    assert_eq!(
+        cache.lookup_cached(&scope, ObjectKind::View, &view_id),
+        None
+    );
+    assert!(!cache.is_authorized(&scope, ObjectKind::File, &file_id));
+    assert!(
+        !dir.path()
+            .join("scopes")
+            .join(scope.namespace_hex())
+            .exists()
+    );
+}
+
+#[test]
+fn init_prunes_legacy_flat_scope_dirs_and_preserves_v2_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let scopes_dir = dir.path().join("scopes");
+
+    // Seed legacy 1-level `scopes/<scope_hex>/<kind>/...` directories.
+    let legacy_view_dir = scopes_dir
+        .join("deadbeef00000000000000000000000000000000000000000000000000000001")
+        .join("views")
+        .join("11")
+        .join("22");
+    let legacy_blob_dir = scopes_dir
+        .join("deadbeef00000000000000000000000000000000000000000000000000000002")
+        .join("blobs")
+        .join("aa")
+        .join("bb");
+    fs::create_dir_all(&legacy_view_dir).unwrap();
+    fs::create_dir_all(&legacy_blob_dir).unwrap();
+    fs::write(legacy_view_dir.join("1122"), b"legacy view").unwrap();
+    fs::write(legacy_blob_dir.join("aabb"), b"").unwrap();
+
+    let cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+    assert!(
+        !scopes_dir
+            .join("deadbeef00000000000000000000000000000000000000000000000000000001")
+            .exists(),
+        "legacy 1-level views scope directory should be pruned on init"
+    );
+    assert!(
+        !scopes_dir
+            .join("deadbeef00000000000000000000000000000000000000000000000000000002")
+            .exists(),
+        "legacy 1-level blobs scope directory should be pruned on init"
+    );
+
+    let scope = CacheScope::new("https://commitcloud.example.com", "repo-v2");
+    let file_bytes = Bytes::from_static(b"v2 preserved blob");
+    let file_id = git_blob_id(&file_bytes);
+    let view_id = vec![0x71; 16];
+    let view_bytes = Bytes::from(
+        View {
+            head_ids: vec![vec![0xaa; 20]],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    cache.put_write_through(&scope, ObjectKind::File, &file_id, file_bytes.clone());
+    cache.put_write_through(&scope, ObjectKind::View, &view_id, view_bytes.clone());
+
+    // Re-opening preserves all v2 2-level scope entries and shared CAS blobs.
+    let reopened = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+    assert_eq!(
+        reopened.lookup_cached(&scope, ObjectKind::File, &file_id),
+        Some(file_bytes)
+    );
+    assert_eq!(
+        reopened.lookup_cached(&scope, ObjectKind::View, &view_id),
+        Some(view_bytes)
+    );
+}
+
+#[tokio::test]
+async fn pending_purge_suppresses_l2_reads_authorizations_and_write_backs_until_disk_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+    let url = "http://127.0.0.1:8080";
+    let scope_a = CacheScope::new_with_auth(url, "repo-pending", Some("Bearer tok-a"));
+    let scope_b = CacheScope::new_with_auth(url, "repo-other", Some("Bearer tok-a"));
+
+    let view_id = vec![0x21; 16];
+    let view_bytes = Bytes::from(
+        View {
+            head_ids: vec![vec![0xbb; 20]],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let file_bytes = Bytes::from_static(b"pending purge shared cas blob");
+    let file_id = git_blob_id(&file_bytes);
+
+    for scope in [&scope_a, &scope_b] {
+        cache.put_write_through(scope, ObjectKind::View, &view_id, view_bytes.clone());
+        cache.put_write_through(scope, ObjectKind::File, &file_id, file_bytes.clone());
+    }
+    let ns_dir = dir.path().join("scopes").join(scope_a.namespace_hex());
+    assert!(ns_dir.exists());
+
+    // Begin pending purge WITHOUT yet running disk removal: `ns_dir` still exists on disk,
+    // yet every read, auth check, blob_size, ranged file read, write-through, and spool commit
+    // for `repo-pending` must treat the namespace as uncached while `repo-other` stays warm.
+    let guard = cache.begin_pending_purge(url, "repo-pending");
+    assert!(ns_dir.exists());
+
+    assert!(!cache.is_authorized(&scope_a, ObjectKind::File, &file_id));
+    assert!(!cache.is_authorized(&scope_a, ObjectKind::View, &view_id));
+    assert_eq!(
+        cache.lookup_cached(&scope_a, ObjectKind::View, &view_id),
+        None
+    );
+    assert_eq!(
+        cache.lookup_cached(&scope_a, ObjectKind::File, &file_id),
+        None
+    );
+    assert_eq!(cache.blob_size(&scope_a, &file_id), None);
+    assert!(
+        cache
+            .read_cached_file_range(&scope_a, &file_id, 0, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Attempting to authorize or write back into `repo-pending` while purge is pending must
+    // be suppressed (including BlobSpooler commits).
+    cache.authorize_scope(&scope_a, ObjectKind::File, &file_id);
+    assert!(!cache.is_authorized(&scope_a, ObjectKind::File, &file_id));
+    assert!(
+        !cache
+            .put_write_through_async(
+                scope_a.clone(),
+                ObjectKind::View,
+                view_id.clone(),
+                view_bytes.clone(),
+            )
+            .await
+    );
+    let mut spooler = cache.new_write_blob_spooler(Some(file_bytes.len() as u64));
+    spooler.write_chunk(&file_bytes).await;
+    assert!(!spooler.commit(scope_a.clone(), file_id.clone(), true).await);
+
+    // Unrelated namespace remains unaffected.
+    assert_eq!(
+        cache.lookup_cached(&scope_b, ObjectKind::View, &view_id),
+        Some(view_bytes.clone())
+    );
+    assert_eq!(
+        cache.lookup_cached(&scope_b, ObjectKind::File, &file_id),
+        Some(file_bytes.clone())
+    );
+
+    // Completing the blocking purge removes `ns_dir`, releases the guard, and allows fresh
+    // writes afterward.
+    cache.purge_namespace_blocking_with_guard(url, "repo-pending", guard);
+    assert!(!ns_dir.exists());
+    assert!(!cache.is_pending_purge_hex(scope_a.namespace_hex()));
+    assert!(
+        cache
+            .put_write_through_async(
+                scope_a.clone(),
+                ObjectKind::View,
+                view_id.clone(),
+                view_bytes.clone(),
+            )
+            .await
+    );
+    assert_eq!(
+        cache.lookup_cached(&scope_a, ObjectKind::View, &view_id),
+        Some(view_bytes)
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn l2_files_and_markers_enforce_strict_0600_via_fchmod_independent_of_initial_mode() {
@@ -477,7 +850,7 @@ async fn l2_files_and_markers_enforce_strict_0600_via_fchmod_independent_of_init
     );
     let marker_path = cache
         .inner
-        .scoped_path(scope.scope_hex(), ObjectKind::File, &small_id)
+        .scoped_path(&scope, ObjectKind::File, &small_id)
         .unwrap();
     assert_eq!(
         fs::metadata(&marker_path).unwrap().permissions().mode() & 0o777,
@@ -628,7 +1001,7 @@ fn evict_l2_preserves_active_tmp_staging_and_run_files_and_cleans_orphaned_marke
     cache.authorize_scope(&scope, ObjectKind::Tree, &orphan_id);
     let orphan_marker = cache
         .inner
-        .scoped_path(scope.scope_hex(), ObjectKind::Tree, &orphan_id)
+        .scoped_path(&scope, ObjectKind::Tree, &orphan_id)
         .unwrap();
     assert!(orphan_marker.exists());
     assert!(cache.is_authorized(&scope, ObjectKind::Tree, &orphan_id));
@@ -640,11 +1013,11 @@ fn evict_l2_preserves_active_tmp_staging_and_run_files_and_cleans_orphaned_marke
 
     let evict_marker = cache
         .inner
-        .scoped_path(scope.scope_hex(), ObjectKind::File, &evict_id)
+        .scoped_path(&scope, ObjectKind::File, &evict_id)
         .unwrap();
     let keep_marker = cache
         .inner
-        .scoped_path(scope.scope_hex(), ObjectKind::File, &keep_id)
+        .scoped_path(&scope, ObjectKind::File, &keep_id)
         .unwrap();
     assert!(evict_marker.exists() && keep_marker.exists());
 
@@ -1122,7 +1495,7 @@ fn is_authorized_slow_path_serializes_with_orphan_pruning_scope_io_lock() {
     cache.put_write_through(&scope, ObjectKind::File, &id, payload);
     let marker = cache
         .inner
-        .scoped_path(scope.scope_hex(), ObjectKind::File, &id)
+        .scoped_path(&scope, ObjectKind::File, &id)
         .unwrap();
     assert!(marker.exists());
 
@@ -1161,7 +1534,8 @@ fn is_authorized_slow_path_serializes_with_orphan_pruning_scope_io_lock() {
     // Complete orphan pruning under the write lock before releasing it.
     fs::remove_file(&marker).unwrap();
     cache.inner.authorized.lock().unwrap().pop(&(
-        scope.scope_hex().to_string(),
+        scope.namespace_hex.clone(),
+        scope.scope_hex.clone(),
         ObjectKind::File,
         id.clone(),
     ));
@@ -1177,6 +1551,205 @@ fn is_authorized_slow_path_serializes_with_orphan_pruning_scope_io_lock() {
             .is_authorized_in_memory(&scope, ObjectKind::File, &id),
         "pruned auth entry must not be re-inserted into in-memory authorized cache"
     );
+}
+
+#[test]
+fn is_authorized_locked_does_not_reenter_scope_io_lock_with_queued_writer() {
+    use std::sync::{Barrier, mpsc};
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+    let scope = CacheScope::new("http://127.0.0.1:8080", "proj-reentrant-guard");
+    let tree_id = vec![0x7a; 20];
+    let missing_file_id = git_blob_id(b"never-cached");
+
+    cache.put_write_through(
+        &scope,
+        ObjectKind::Tree,
+        &tree_id,
+        tree_payload(&tree_id, "shared-tree"),
+    );
+    // Clear in-memory `authorized` so `is_authorized_locked` must take the cold on-disk marker
+    // check path while already holding the caller's `scope_io_lock.read()` guard.
+    cache.inner.authorized.lock().unwrap().clear();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let (reader_tx, reader_rx) = mpsc::channel();
+    let (writer_tx, writer_rx) = mpsc::channel();
+
+    let reader_handle = std::thread::spawn({
+        let cache = cache.clone();
+        let scope = scope.clone();
+        let tree_id = tree_id.clone();
+        let missing_file_id = missing_file_id.clone();
+        let barrier = Arc::clone(&barrier);
+        move || {
+            let outer_guard = cache.inner.scope_io_lock.read().unwrap();
+            barrier.wait();
+            // Wait until the writer thread queues on `scope_io_lock.write()`. On Linux's
+            // writer-preferring `RwLock`, `try_read()` fails with `WouldBlock` as soon as the
+            // writer blocks; any re-entrant `.read()` inside `is_authorized_locked` would then
+            // deadlock permanently.
+            let wait_start = Instant::now();
+            while cache.inner.scope_io_lock.try_read().is_ok()
+                && wait_start.elapsed() < Duration::from_millis(500)
+            {
+                std::thread::yield_now();
+            }
+            let tree_auth =
+                cache
+                    .inner
+                    .is_authorized_locked(&scope, ObjectKind::Tree, &tree_id, &outer_guard);
+            let missing_auth = cache.inner.is_authorized_locked(
+                &scope,
+                ObjectKind::File,
+                &missing_file_id,
+                &outer_guard,
+            );
+            drop(outer_guard);
+            let _ = reader_tx.send((tree_auth, missing_auth));
+        }
+    });
+
+    let writer_handle = std::thread::spawn({
+        let cache = cache.clone();
+        let barrier = Arc::clone(&barrier);
+        move || {
+            barrier.wait();
+            let write_guard = cache.inner.scope_io_lock.write().unwrap();
+            drop(write_guard);
+            let _ = writer_tx.send(());
+        }
+    });
+
+    let (tree_auth, missing_auth) = reader_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("is_authorized_locked deadlocked under queued scope_io_lock.write() contention");
+    writer_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("queued scope_io_lock writer must unblock once reader finishes");
+
+    reader_handle.join().unwrap();
+    writer_handle.join().unwrap();
+
+    assert!(
+        tree_auth,
+        "cold on-disk auth marker must authorize shared Tree without re-acquiring scope_io_lock"
+    );
+    assert!(
+        !missing_auth,
+        "missing auth marker must return false without re-acquiring scope_io_lock"
+    );
+    assert!(
+        cache
+            .inner
+            .is_authorized_in_memory(&scope, ObjectKind::Tree, &tree_id),
+        "cold marker hit must populate in-memory authorized cache"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_is_authorized_and_lookup_cached_complete_under_concurrent_purge_namespace() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = "http://127.0.0.1:8080";
+    let reader_scope = CacheScope::new(url, "proj-reader");
+    let purged_scope = CacheScope::new(url, "proj-purged");
+
+    let mut trees = Vec::new();
+    let mut files = Vec::new();
+    {
+        let seed_cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+        for i in 0u8..32 {
+            let tree_id = vec![i.wrapping_add(1); 20];
+            let tree_bytes = tree_payload(&tree_id, &format!("entry-{i}"));
+            seed_cache.put_write_through(
+                &reader_scope,
+                ObjectKind::Tree,
+                &tree_id,
+                tree_bytes.clone(),
+            );
+            trees.push((tree_id, tree_bytes));
+
+            let file_bytes = Bytes::from(format!("shared-file-payload-{i}"));
+            let file_id = git_blob_id(&file_bytes);
+            seed_cache.put_write_through(
+                &reader_scope,
+                ObjectKind::File,
+                &file_id,
+                file_bytes.clone(),
+            );
+            files.push((file_id, file_bytes));
+        }
+    }
+
+    // Reopen over the same L2 dir with completely cold L1 and `authorized` caches.
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap());
+    let trees = Arc::new(trees);
+    let files = Arc::new(files);
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let purge_task = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        let purged_scope = purged_scope.clone();
+        let stop = Arc::clone(&stop);
+        async move {
+            let orphan_id = vec![0xee; 20];
+            let mut rounds = 0usize;
+            while !stop.load(Ordering::Acquire) || rounds < 8 {
+                cache.authorize_scope(&purged_scope, ObjectKind::Tree, &orphan_id);
+                let evict_cache = Arc::clone(&cache);
+                let _ = tokio::task::spawn_blocking(move || {
+                    evict_cache.evict_l2_to_budget(100 * 1024 * 1024)
+                })
+                .await;
+                cache.purge_namespace(url, "proj-purged").await;
+                rounds += 1;
+            }
+        }
+    });
+
+    let mut readers = tokio::task::JoinSet::new();
+    for worker in 0..4usize {
+        let cache = Arc::clone(&cache);
+        let reader_scope = reader_scope.clone();
+        let trees = Arc::clone(&trees);
+        let files = Arc::clone(&files);
+        readers.spawn_blocking(move || {
+            for round in 0..4 {
+                if worker == 0 && round > 0 {
+                    // Clearing `authorized` forces `is_authorized` and `lookup_cached` back onto
+                    // the cold on-disk marker slow path inside `is_authorized_locked`.
+                    cache.inner.authorized.lock().unwrap().clear();
+                }
+                for (tree_id, _) in trees.iter() {
+                    assert!(
+                        cache.is_authorized(&reader_scope, ObjectKind::Tree, tree_id),
+                        "reader_scope shared Tree must stay authorized under concurrent purges"
+                    );
+                }
+                for (file_id, expected) in files.iter() {
+                    assert_eq!(
+                        cache.lookup_cached(&reader_scope, ObjectKind::File, file_id),
+                        Some(expected.clone()),
+                        "reader_scope shared File must resolve from L1/L2 under concurrent purges"
+                    );
+                }
+            }
+        });
+    }
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(res) = readers.join_next().await {
+            res.unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        purge_task.await.unwrap();
+    })
+    .await
+    .expect("cold is_authorized / lookup_cached deadlocked under concurrent purge_namespace");
 }
 
 #[tokio::test]
@@ -1461,14 +2034,19 @@ fn evict_l2_prunes_empty_shard_and_scope_dirs_while_preserving_roots_siblings_an
         .unwrap();
     let file1_marker = cache
         .inner
-        .scoped_path(scope1.scope_hex(), ObjectKind::File, &file1_id)
+        .scoped_path(&scope1, ObjectKind::File, &file1_id)
         .unwrap();
     let upstream1_dir = file1_path
         .ancestors()
         .nth(4)
         .expect("upstream dir")
         .to_path_buf();
-    let scope1_dir = dir.path().join("scopes").join(scope1.scope_hex());
+    let scope1_dir = dir
+        .path()
+        .join("scopes")
+        .join(&scope1.namespace_hex)
+        .join(scope1.scope_hex());
+    let ns1_dir = dir.path().join("scopes").join(&scope1.namespace_hex);
 
     // Scope 2: `file2_evict` is evicted (with an active `.tmp*` file left in its `<p2>` dir),
     // while `file2_keep` survives as a non-empty sibling.
@@ -1488,11 +2066,11 @@ fn evict_l2_prunes_empty_shard_and_scope_dirs_while_preserving_roots_siblings_an
         .unwrap();
     let file2_evict_marker = cache
         .inner
-        .scoped_path(scope2.scope_hex(), ObjectKind::File, &file2_evict_id)
+        .scoped_path(&scope2, ObjectKind::File, &file2_evict_id)
         .unwrap();
     let file2_keep_marker = cache
         .inner
-        .scoped_path(scope2.scope_hex(), ObjectKind::File, &file2_keep_id)
+        .scoped_path(&scope2, ObjectKind::File, &file2_keep_id)
         .unwrap();
     assert_ne!(
         file2_evict_path.parent(),
@@ -1534,7 +2112,11 @@ fn evict_l2_prunes_empty_shard_and_scope_dirs_while_preserving_roots_siblings_an
     );
     assert!(
         !scope1_dir.exists(),
-        "empty scopes/<scope_hex> tree must be pruned"
+        "empty scopes/<namespace_hex>/<scope_hex> tree must be pruned"
+    );
+    assert!(
+        !ns1_dir.exists(),
+        "empty scopes/<namespace_hex> tree must be pruned"
     );
 
     // Scope 2: evicted marker shard dir is gone, while surviving sibling and `.tmp*` shard stay.
@@ -1573,7 +2155,7 @@ fn evict_l2_under_budget_cleans_preexisting_empty_dirs_and_discarded_entries() {
         .unwrap();
     let live_marker = cache
         .inner
-        .scoped_path(scope_live.scope_hex(), ObjectKind::File, &live_id)
+        .scoped_path(&scope_live, ObjectKind::File, &live_id)
         .unwrap();
 
     // Corrupt a second blob on disk and read it so `discard_invalid_l2_entry` leaves an empty `<p2>`.
@@ -1605,13 +2187,19 @@ fn evict_l2_under_budget_cleans_preexisting_empty_dirs_and_discarded_entries() {
         objects_dir.join("dead03").join("symlinks"),
         objects_dir.join("dead04"),
         scopes_dir
+            .join("ns01")
             .join("scope01")
             .join("commits")
             .join("dd")
             .join("ee"),
-        scopes_dir.join("scope02").join("views").join("ff"),
-        scopes_dir.join("scope03").join("ops"),
-        scopes_dir.join("scope04"),
+        scopes_dir
+            .join("ns02")
+            .join("scope02")
+            .join("views")
+            .join("ff"),
+        scopes_dir.join("ns03").join("scope03").join("ops"),
+        scopes_dir.join("ns04").join("scope04"),
+        scopes_dir.join("ns05"),
     ];
     for p in &preexisting_empty {
         fs::create_dir_all(p).unwrap();
@@ -1642,10 +2230,11 @@ fn evict_l2_under_budget_cleans_preexisting_empty_dirs_and_discarded_entries() {
         objects_dir.join("dead02"),
         objects_dir.join("dead03"),
         objects_dir.join("dead04"),
-        scopes_dir.join("scope01"),
-        scopes_dir.join("scope02"),
-        scopes_dir.join("scope03"),
-        scopes_dir.join("scope04"),
+        scopes_dir.join("ns01"),
+        scopes_dir.join("ns02"),
+        scopes_dir.join("ns03"),
+        scopes_dir.join("ns04"),
+        scopes_dir.join("ns05"),
     ] {
         assert!(
             !root.exists(),
@@ -1708,7 +2297,7 @@ fn concurrent_writers_racing_with_empty_dir_pruning_suffer_zero_errors() {
         create_dir_all_private(
             cache
                 .inner
-                .scoped_path(scope_w1.scope_hex(), ObjectKind::File, id)
+                .scoped_path(&scope_w1, ObjectKind::File, id)
                 .unwrap()
                 .parent()
                 .unwrap(),
@@ -1719,7 +2308,7 @@ fn concurrent_writers_racing_with_empty_dir_pruning_suffer_zero_errors() {
         create_dir_all_private(
             cache
                 .inner
-                .scoped_path(scope_w2.scope_hex(), ObjectKind::File, id)
+                .scoped_path(&scope_w2, ObjectKind::File, id)
                 .unwrap()
                 .parent()
                 .unwrap(),
@@ -1791,7 +2380,7 @@ fn concurrent_writers_racing_with_empty_dir_pruning_suffer_zero_errors() {
     assert!(
         !dir.path()
             .join("scopes")
-            .join(scope_orphan.scope_hex())
+            .join(&scope_orphan.namespace_hex)
             .exists(),
         "orphaned scope directory tree must be pruned"
     );
@@ -1870,19 +2459,22 @@ fn evict_l2_never_traverses_or_deletes_through_symlinks() {
     // Case 2: Symlink at `<cache_dir>/scopes` pointing to an external directory with empty
     // subdirs, a scoped file, and an orphaned-looking auth marker.
     let victim_scopes = dir.path().join("victim_scopes");
-    let victim_scope_empty = victim_scopes.join("empty_scope");
+    let victim_scope_empty = victim_scopes.join("empty_ns");
     let victim_scope_empty_p2 = victim_scopes
+        .join("ns11")
         .join("sc11")
         .join("commits")
         .join("aa")
         .join("bb");
     let victim_scope_file = victim_scopes
+        .join("ns11")
         .join("sc11")
         .join("commits")
         .join("cc")
         .join("dd")
         .join(hex_file);
     let victim_scope_marker = victim_scopes
+        .join("ns11")
         .join("sc11")
         .join("blobs")
         .join("ee")
@@ -2197,6 +2789,49 @@ async fn ram_only_cache_serves_l1_isolates_scopes_coalesces_singleflight_and_ski
         cache
             .spawn_l2_eviction_task(1024 * 1024, shutdown_rx, || {})
             .is_none()
+    );
+
+    // Purging a namespace in RAM-only mode evicts scoped L1 entries and auth grants across all
+    // credential variants without touching disk, while preserving unrelated namespaces.
+    let other_view = view_payload(0xcc);
+    cache.put_write_through(
+        &scope_other_repo,
+        ObjectKind::View,
+        &view_id,
+        other_view.clone(),
+    );
+    cache.authorize_scope(&scope_other_repo, ObjectKind::File, &blob_id);
+    let purge_guard = cache.begin_pending_purge("http://127.0.0.1:8080", "repo-a");
+    assert!(cache.is_pending_purge_hex(scope_a.namespace_hex()));
+    assert!(!cache.is_authorized(&scope_a, ObjectKind::File, &blob_id));
+    assert!(!cache.is_authorized(&scope_b, ObjectKind::File, &blob_id));
+    assert_eq!(
+        cache.lookup_cached(&scope_a, ObjectKind::View, &view_id),
+        None
+    );
+    assert_eq!(
+        cache.lookup_cached(&scope_b, ObjectKind::View, &view_id),
+        None
+    );
+    cache
+        .purge_namespace_with_guard("http://127.0.0.1:8080", "repo-a", purge_guard)
+        .await;
+    assert!(!cache.is_pending_purge_hex(scope_a.namespace_hex()));
+    assert_eq!(
+        cache.lookup_cached(&scope_a, ObjectKind::File, &blob_id),
+        None
+    );
+    assert_eq!(
+        cache.lookup_cached(&scope_b, ObjectKind::File, &blob_id),
+        None
+    );
+    assert_eq!(
+        cache.lookup_cached(&scope_other_repo, ObjectKind::View, &view_id),
+        Some(other_view)
+    );
+    assert_eq!(
+        cache.lookup_cached(&scope_other_repo, ObjectKind::File, &blob_id),
+        Some(blob)
     );
 
     let stats = cache.stats();
@@ -2721,11 +3356,13 @@ async fn startup_and_eviction_sweep_orphaned_shard_tmp_files_and_prune_empty_dir
         .join("aa")
         .join("bb");
     let dead_scope_dir = scopes_dir
+        .join("ns_dead")
         .join("sc_dead")
         .join("commits")
         .join("cc")
         .join("dd");
     let skipped_auth_marker_dir = scopes_dir
+        .join("ns_auth_skip")
         .join("sc_auth_skip")
         .join("blobs")
         .join("00")
@@ -2822,7 +3459,7 @@ async fn startup_and_eviction_sweep_orphaned_shard_tmp_files_and_prune_empty_dir
         "emptied dead-PID object shard tree must be pruned by background startup cleanup"
     );
     assert!(
-        !scopes_dir.join("sc_dead").exists(),
+        !scopes_dir.join("ns_dead").exists(),
         "emptied dead-PID scope shard tree must be pruned by background startup cleanup"
     );
     assert!(!objects_dir.join("up_expired_malformed").exists());
@@ -2845,6 +3482,7 @@ async fn startup_and_eviction_sweep_orphaned_shard_tmp_files_and_prune_empty_dir
         .join("55")
         .join("66");
     let evict_dead_scope_dir = scopes_dir
+        .join("ns_evict_dead")
         .join("sc_evict_dead")
         .join("ops")
         .join("77")
@@ -2889,10 +3527,10 @@ async fn startup_and_eviction_sweep_orphaned_shard_tmp_files_and_prune_empty_dir
         "eviction must prune shard dirs emptied by sweeping dead-PID .tmp files"
     );
     assert!(
-        !scopes_dir.join("sc_evict_dead").exists(),
+        !scopes_dir.join("ns_evict_dead").exists(),
         "eviction must prune scope dirs emptied by sweeping dead-PID .tmp files"
     );
-    assert!(!scopes_dir.join("sc_auth_skip").exists());
+    assert!(!scopes_dir.join("ns_auth_skip").exists());
     assert!(!objects_dir.join("up_evict_malformed").exists());
     assert!(
         live_obj_tmp.exists() && live_obj_dir.is_dir(),
@@ -3697,4 +4335,722 @@ async fn same_length_corrupt_staged_blobs_are_healed_without_double_counting_dis
         large_disk_bytes + small_disk_bytes
     );
     assert_eq!(stats_total.bytes_after, large_disk_bytes + small_disk_bytes);
+}
+
+#[test]
+fn purge_namespace_stages_via_staging_trash_and_sweep_reaps_stale_trash_dirs() {
+    use super::super::eviction::sweep_and_measure_staging_dir;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
+    let url = "http://127.0.0.1:8080";
+    let scope_purged = CacheScope::new_with_auth(url, "repo-trash", Some("Bearer tok"));
+    let scope_kept = CacheScope::new_with_auth(url, "repo-kept", Some("Bearer tok"));
+
+    let view_id = vec![0x51; 16];
+    let view_bytes = Bytes::from(
+        View {
+            head_ids: vec![vec![0xaa; 20]],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let file_bytes = Bytes::from_static(b"purge-trash-test-blob");
+    let file_id = git_blob_id(&file_bytes);
+
+    for scope in [&scope_purged, &scope_kept] {
+        cache.put_write_through(scope, ObjectKind::View, &view_id, view_bytes.clone());
+        cache.put_write_through(scope, ObjectKind::File, &file_id, file_bytes.clone());
+    }
+
+    let ns_dir = dir.path().join("scopes").join(scope_purged.namespace_hex());
+    let staging_dir = dir.path().join("staging");
+    assert!(ns_dir.is_dir());
+
+    // Delete `staging/` beforehand to prove `purge_namespace_blocking` recreates `staging/` for
+    // atomic rename into `.trash.<pid>.<seq>` before removing the staged tree outside the lock.
+    fs::remove_dir_all(&staging_dir).unwrap();
+    assert!(!staging_dir.exists());
+
+    let epoch_before = cache.purge_epoch();
+    cache
+        .inner
+        .purge_namespace_blocking(scope_purged.namespace_hex(), None);
+
+    assert!(cache.purge_epoch() > epoch_before);
+    assert!(!ns_dir.exists(), "purged namespace directory must be gone");
+    assert!(
+        staging_dir.is_dir(),
+        "purge_namespace_blocking should create staging/ to rename namespace before unlink"
+    );
+    assert_eq!(
+        fs::read_dir(&staging_dir).unwrap().count(),
+        0,
+        "staged .trash.* directory must be removed after dropping scope_io_lock"
+    );
+    assert!(
+        cache.inner.active_trash_dirs.lock().unwrap().is_empty(),
+        "active_trash_dirs guard must be released after remove_dir_all finishes"
+    );
+    assert_eq!(
+        cache.lookup_cached(&scope_purged, ObjectKind::View, &view_id),
+        None
+    );
+    assert!(!cache.is_authorized(&scope_purged, ObjectKind::File, &file_id));
+    assert_eq!(
+        cache.lookup_cached(&scope_kept, ObjectKind::View, &view_id),
+        Some(view_bytes)
+    );
+
+    // Plant crash-orphaned `.trash.*` directories alongside an active `.trash.<cur_pid>.<seq>`
+    // directory tracked in `active_trash_dirs` and an active `.tmp.<cur_pid>.<seq>` file in
+    // `staging/`.
+    let current_pid = std::process::id();
+    let active_trash_name = std::ffi::OsString::from(format!(".trash.{current_pid}.9001"));
+    let active_trash = staging_dir.join(&active_trash_name);
+    fs::create_dir_all(active_trash.join("nested")).unwrap();
+    fs::write(active_trash.join("nested").join("entry"), b"in-flight").unwrap();
+    cache
+        .inner
+        .active_trash_dirs
+        .lock()
+        .unwrap()
+        .insert(active_trash_name.clone());
+
+    let expired_trash = staging_dir.join(format!(".trash.{current_pid}.9002"));
+    fs::create_dir_all(expired_trash.join("sub")).unwrap();
+    fs::write(expired_trash.join("sub").join("old"), b"expired").unwrap();
+
+    let malformed_trash = staging_dir.join(".trash.notapid");
+    fs::create_dir_all(malformed_trash.join("sub")).unwrap();
+    fs::write(malformed_trash.join("sub").join("old"), b"malformed").unwrap();
+
+    let active_tmp = staging_dir.join(format!(".tmp.{current_pid}.9003"));
+    fs::write(&active_tmp, b"active-staging-payload").unwrap();
+    let active_tmp_bytes = disk_bytes(&active_tmp);
+
+    #[cfg(unix)]
+    let dead_trash = {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--help")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived helper process");
+        let dead_pid = child.id();
+        let _ = child.wait().expect("reap helper process");
+        assert!(is_pid_dead(dead_pid));
+        let p = staging_dir.join(format!(".trash.{dead_pid}.9004"));
+        fs::create_dir_all(p.join("scope_hex").join("views").join("aa").join("bb")).unwrap();
+        fs::write(
+            p.join("scope_hex")
+                .join("views")
+                .join("aa")
+                .join("bb")
+                .join("obj"),
+            b"orphaned-trash-tree",
+        )
+        .unwrap();
+        p
+    };
+
+    // Current-time sweep reaps the dead-PID `.trash.*` tree on Unix and preserves fresh entries.
+    let now = SystemTime::now();
+    let bytes_now = sweep_and_measure_staging_dir(
+        &staging_dir,
+        now,
+        Some(&cache.inner.active_trash_dirs),
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(bytes_now, active_tmp_bytes);
+    #[cfg(unix)]
+    assert!(
+        !dead_trash.exists(),
+        "dead-PID .trash.* directory must be reaped immediately via remove_dir_all"
+    );
+    assert!(
+        active_trash.is_dir(),
+        "in-flight tracked .trash.* directory must not be reaped prematurely"
+    );
+    assert!(
+        expired_trash.is_dir(),
+        "fresh current-PID .trash.* directory must survive until grace period expires"
+    );
+    assert!(
+        malformed_trash.is_dir(),
+        "fresh malformed .trash.* directory must survive until grace period expires"
+    );
+    assert!(active_tmp.is_file());
+
+    // Once past `STALE_TEMP_GRACE_PERIOD`, untracked expired and malformed `.trash.*` directories
+    // are reaped, while the in-flight tracked `active_trash` directory is still skipped.
+    let future_now = now + STALE_TEMP_GRACE_PERIOD + Duration::from_secs(60);
+    let bytes_future = sweep_and_measure_staging_dir(
+        &staging_dir,
+        future_now,
+        Some(&cache.inner.active_trash_dirs),
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(bytes_future, 0);
+    assert!(
+        active_trash.is_dir(),
+        "tracked in-flight .trash.* directory must be skipped even when its mtime is expired"
+    );
+    assert!(!expired_trash.exists());
+    assert!(!malformed_trash.exists());
+    assert!(!active_tmp.exists());
+
+    // Once the purge releases its guard, an expired leftover `.trash.*` directory is reaped.
+    cache
+        .inner
+        .active_trash_dirs
+        .lock()
+        .unwrap()
+        .remove(&active_trash_name);
+    let bytes_after_release = sweep_and_measure_staging_dir(
+        &staging_dir,
+        future_now,
+        Some(&cache.inner.active_trash_dirs),
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(bytes_after_release, 0);
+    assert!(!active_trash.exists());
+
+    // Startup (`TwoTierCache::new`) also reaps leftover dead-PID `.trash.*` directories.
+    #[cfg(unix)]
+    {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--help")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived helper process");
+        let dead_pid = child.id();
+        let _ = child.wait().expect("reap helper process");
+        assert!(is_pid_dead(dead_pid));
+        let startup_trash = staging_dir.join(format!(".trash.{dead_pid}.9005"));
+        fs::create_dir_all(startup_trash.join("nested")).unwrap();
+        fs::write(startup_trash.join("nested").join("file"), b"leftover").unwrap();
+
+        let _restarted = TwoTierCache::new(dir.path().to_path_buf(), 0).unwrap();
+        assert!(
+            !startup_trash.exists(),
+            "startup staging cleanup must reap leftover dead-PID .trash.* directories"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn purge_namespace_never_traverses_or_deletes_through_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = "http://127.0.0.1:8080";
+    let scope = CacheScope::new_with_auth(url, "repo-symlink-purge", Some("Bearer tok"));
+    let view_id = vec![0x61; 16];
+    let view_bytes = Bytes::from(
+        View {
+            head_ids: vec![vec![0xbb; 20]],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+
+    // Case 1: Symlinked `l2_dir` pointing to an external directory with matching `scopes/<ns_hex>`.
+    let victim_root = dir.path().join("victim_root");
+    let victim_root_file = victim_root
+        .join("scopes")
+        .join(scope.namespace_hex())
+        .join("keep.txt");
+    fs::create_dir_all(victim_root_file.parent().unwrap()).unwrap();
+    fs::write(&victim_root_file, b"must-survive-root-symlink").unwrap();
+
+    let cache1_dir = dir.path().join("cache_symlink_root");
+    let cache1 = TwoTierCache::new(cache1_dir.clone(), 1024 * 1024).unwrap();
+    cache1.put_write_through(&scope, ObjectKind::View, &view_id, view_bytes.clone());
+    fs::remove_dir_all(&cache1_dir).unwrap();
+    symlink(&victim_root, &cache1_dir).unwrap();
+
+    let epoch_before = cache1.purge_epoch();
+    cache1
+        .inner
+        .purge_namespace_blocking(scope.namespace_hex(), None);
+    assert!(cache1.purge_epoch() > epoch_before);
+    assert!(
+        fs::symlink_metadata(&cache1_dir)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "l2_dir symlink must remain untouched"
+    );
+    assert!(
+        victim_root_file.is_file(),
+        "victim file behind symlinked l2_dir must not be deleted"
+    );
+    assert_eq!(
+        cache1.lookup_cached(&scope, ObjectKind::View, &view_id),
+        None
+    );
+
+    // Case 2: Symlinked `<l2_dir>/scopes` pointing to an external directory.
+    let victim_scopes = dir.path().join("victim_scopes");
+    let victim_scopes_file = victim_scopes.join(scope.namespace_hex()).join("keep.txt");
+    fs::create_dir_all(victim_scopes_file.parent().unwrap()).unwrap();
+    fs::write(&victim_scopes_file, b"must-survive-scopes-symlink").unwrap();
+
+    let cache2_dir = dir.path().join("cache_symlink_scopes");
+    let cache2 = TwoTierCache::new(cache2_dir.clone(), 1024 * 1024).unwrap();
+    cache2.put_write_through(&scope, ObjectKind::View, &view_id, view_bytes.clone());
+    let cache2_scopes = cache2_dir.join("scopes");
+    fs::remove_dir_all(&cache2_scopes).unwrap();
+    symlink(&victim_scopes, &cache2_scopes).unwrap();
+
+    cache2
+        .inner
+        .purge_namespace_blocking(scope.namespace_hex(), None);
+    assert!(
+        fs::symlink_metadata(&cache2_scopes)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "scopes symlink must remain untouched"
+    );
+    assert!(
+        victim_scopes_file.is_file(),
+        "victim file behind symlinked scopes/ must not be deleted"
+    );
+
+    // Case 3: Symlinked `<l2_dir>/scopes/<namespace_hex>` pointing to an external directory.
+    let victim_ns = dir.path().join("victim_ns");
+    let victim_ns_file = victim_ns.join("keep.txt");
+    fs::create_dir_all(&victim_ns).unwrap();
+    fs::write(&victim_ns_file, b"must-survive-ns-symlink").unwrap();
+
+    let cache3_dir = dir.path().join("cache_symlink_ns");
+    let cache3 = TwoTierCache::new(cache3_dir.clone(), 1024 * 1024).unwrap();
+    cache3.put_write_through(&scope, ObjectKind::View, &view_id, view_bytes.clone());
+    let cache3_ns = cache3_dir.join("scopes").join(scope.namespace_hex());
+    fs::remove_dir_all(&cache3_ns).unwrap();
+    symlink(&victim_ns, &cache3_ns).unwrap();
+
+    cache3
+        .inner
+        .purge_namespace_blocking(scope.namespace_hex(), None);
+    assert!(
+        fs::symlink_metadata(&cache3_ns)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "namespace symlink itself must remain untouched"
+    );
+    assert!(
+        victim_ns_file.is_file(),
+        "victim file behind symlinked namespace dir must not be deleted"
+    );
+
+    // Case 4: Symlinked `<l2_dir>/staging` rejected by `ensure_private_dir_within` with
+    // `PermissionDenied` must not fall back to `remove_dir_all` or touch the staging target.
+    let victim_staging = dir.path().join("victim_staging");
+    let victim_staging_file = victim_staging.join("keep.txt");
+    fs::create_dir_all(&victim_staging).unwrap();
+    fs::write(&victim_staging_file, b"must-survive-staging-symlink").unwrap();
+
+    let cache4_dir = dir.path().join("cache_symlink_staging");
+    let cache4 = TwoTierCache::new(cache4_dir.clone(), 1024 * 1024).unwrap();
+    cache4.put_write_through(&scope, ObjectKind::View, &view_id, view_bytes);
+    let cache4_ns = cache4_dir.join("scopes").join(scope.namespace_hex());
+    let cache4_staging = cache4_dir.join("staging");
+    fs::remove_dir_all(&cache4_staging).unwrap();
+    symlink(&victim_staging, &cache4_staging).unwrap();
+
+    cache4
+        .inner
+        .purge_namespace_blocking(scope.namespace_hex(), None);
+    assert!(
+        fs::symlink_metadata(&cache4_staging)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "staging symlink must remain untouched"
+    );
+    assert!(
+        victim_staging_file.is_file(),
+        "victim file behind symlinked staging/ must not be deleted"
+    );
+    assert!(
+        cache4_ns.is_dir(),
+        "PermissionDenied on symlinked staging/ must not fall back to in-place remove_dir_all"
+    );
+}
+
+#[tokio::test]
+async fn ram_only_purge_namespace_revokes_l1_coupled_shared_auth_preserves_others_and_exact_bytes()
+{
+    use super::super::l1::{l1_key_overhead, l1_scope_auth_weight};
+
+    let cache = TwoTierCache::new_ram_only(4 * 1024 * 1024);
+    assert!(cache.is_ram_only());
+
+    let url = "https://commitcloud.example.com";
+    let repo_a_tok1 = CacheScope::new_with_auth(url, "repo-a", Some("Bearer tok-1"));
+    let repo_a_tok2 = CacheScope::new_with_auth(url, "repo-a", Some("Bearer tok-2"));
+    let repo_b = CacheScope::new_with_auth(url, "repo-b", Some("Bearer tok-1"));
+
+    let shared_file = Bytes::from_static(b"ram-only shared file payload");
+    let shared_file_id = git_blob_id(&shared_file);
+    let shared_tree_id = vec![0x7a; 20];
+    let shared_tree = tree_payload(&shared_tree_id, "entry.rs");
+    let shared_symlink = Bytes::from_static(b"dir/target");
+    let shared_symlink_id = git_blob_id(&shared_symlink);
+
+    let repo_a_only_file = Bytes::from_static(b"repo-a exclusive blob payload");
+    let repo_a_only_file_id = git_blob_id(&repo_a_only_file);
+
+    let view_id = vec![0x11; 16];
+    let view_bytes = Bytes::from(
+        View {
+            head_ids: vec![vec![0xaa; 20]],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let op_id = vec![0x22; 16];
+    let op_bytes = Bytes::from(
+        Operation {
+            view_id: view_id.clone(),
+            parents: vec![vec![0x00; 16]],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let commit_id = vec![0x33; 20];
+    let commit_bytes = Bytes::from(
+        Commit {
+            commit_id: commit_id.clone(),
+            change_id: vec![0x44; 16],
+            root_tree_id: vec![vec![0x55; 20]],
+            description: "ram-only scoped commit".to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+
+    for scope in [&repo_a_tok1, &repo_a_tok2, &repo_b] {
+        cache.put_write_through(
+            scope,
+            ObjectKind::File,
+            &shared_file_id,
+            shared_file.clone(),
+        );
+        cache.put_write_through(
+            scope,
+            ObjectKind::Tree,
+            &shared_tree_id,
+            shared_tree.clone(),
+        );
+        cache.put_write_through(
+            scope,
+            ObjectKind::Symlink,
+            &shared_symlink_id,
+            shared_symlink.clone(),
+        );
+        cache.put_write_through(scope, ObjectKind::View, &view_id, view_bytes.clone());
+        cache.put_write_through(scope, ObjectKind::Operation, &op_id, op_bytes.clone());
+        cache.put_write_through(scope, ObjectKind::Commit, &commit_id, commit_bytes.clone());
+    }
+    for scope in [&repo_a_tok1, &repo_a_tok2] {
+        cache.put_write_through(
+            scope,
+            ObjectKind::File,
+            &repo_a_only_file_id,
+            repo_a_only_file.clone(),
+        );
+    }
+
+    let shared_file_key =
+        super::super::CacheInner::l1_key(&repo_a_tok1, ObjectKind::File, &shared_file_id);
+    let shared_tree_key =
+        super::super::CacheInner::l1_key(&repo_a_tok1, ObjectKind::Tree, &shared_tree_id);
+    let shared_symlink_key =
+        super::super::CacheInner::l1_key(&repo_a_tok1, ObjectKind::Symlink, &shared_symlink_id);
+    let repo_a_only_key =
+        super::super::CacheInner::l1_key(&repo_a_tok1, ObjectKind::File, &repo_a_only_file_id);
+
+    // 3 shared objects (File, Tree, Symlink) + 1 repo-a-only File + 3 scoped objects x 3 scopes.
+    assert_eq!(cache.stats().l1_entries, 4 + 9);
+    assert!(cache.inner.authorized.lock().unwrap().is_empty());
+    let bytes_before = {
+        let l1 = cache.inner.l1.lock().unwrap();
+        assert_eq!(l1.current_bytes, l1.debug_recomputed_bytes());
+        assert_eq!(l1.scope_auth_count(&shared_file_key), 3);
+        assert_eq!(l1.scope_auth_count(&shared_tree_key), 3);
+        assert_eq!(l1.scope_auth_count(&shared_symlink_key), 3);
+        assert_eq!(l1.scope_auth_count(&repo_a_only_key), 2);
+        l1.current_bytes
+    };
+
+    // Start an in-flight pre-purge fetch for another shared File under `repo-a` to verify
+    // epoch suppression also prevents L1-coupled auth resurrection after purge.
+    let race_file = Bytes::from_static(b"ram-only inflight race blob");
+    let race_file_id = git_blob_id(&race_file);
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let inflight = {
+        let cache = cache.clone();
+        let scope = repo_a_tok1.clone();
+        let id = race_file_id.clone();
+        let payload = race_file.clone();
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        tokio::spawn(async move {
+            cache
+                .get_or_fetch(&scope, ObjectKind::File, &id, || async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(payload)
+                })
+                .await
+        })
+    };
+    entered.notified().await;
+
+    // `begin_pending_purge` immediately revokes L1-coupled auth and suppresses writes for `repo-a`.
+    let pending_guard = cache.begin_pending_purge(url, "repo-a");
+    for scope in [&repo_a_tok1, &repo_a_tok2] {
+        assert!(!cache.is_authorized(scope, ObjectKind::File, &shared_file_id));
+        assert!(!cache.is_authorized(scope, ObjectKind::Tree, &shared_tree_id));
+        assert!(!cache.is_authorized(scope, ObjectKind::Symlink, &shared_symlink_id));
+        assert!(!cache.is_authorized(scope, ObjectKind::File, &repo_a_only_file_id));
+        assert_eq!(
+            cache.lookup_cached(scope, ObjectKind::File, &shared_file_id),
+            None
+        );
+        assert_eq!(cache.blob_size(scope, &shared_file_id), None);
+        assert_eq!(
+            cache
+                .blob_sizes_async(scope.clone(), vec![shared_file_id.clone()])
+                .await,
+            vec![None]
+        );
+        assert!(
+            cache
+                .read_cached_file_range(scope, &shared_file_id, 0, 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        cache.authorize_scope(scope, ObjectKind::File, &shared_file_id);
+        assert!(!cache.is_authorized(scope, ObjectKind::File, &shared_file_id));
+        assert!(
+            !cache
+                .put_write_through_async(
+                    scope.clone(),
+                    ObjectKind::File,
+                    shared_file_id.clone(),
+                    shared_file.clone(),
+                )
+                .await
+        );
+    }
+
+    // Complete purge and release the pre-purge in-flight fetch.
+    cache
+        .purge_namespace_with_guard(url, "repo-a", pending_guard)
+        .await;
+    release.notify_one();
+    assert_eq!(inflight.await.unwrap().unwrap(), race_file);
+    assert!(
+        !cache.is_authorized(&repo_a_tok1, ObjectKind::File, &race_file_id),
+        "pre-purge in-flight fetch must not resurrect L1-coupled auth in RAM-only mode"
+    );
+    assert_eq!(
+        cache.lookup_cached(&repo_a_tok1, ObjectKind::File, &race_file_id),
+        None
+    );
+
+    // Every `repo-a` credential variant is revoked for shared CAS and evicted for scoped kinds.
+    for scope in [&repo_a_tok1, &repo_a_tok2] {
+        assert!(!cache.is_authorized(scope, ObjectKind::File, &shared_file_id));
+        assert!(!cache.is_authorized(scope, ObjectKind::Tree, &shared_tree_id));
+        assert!(!cache.is_authorized(scope, ObjectKind::Symlink, &shared_symlink_id));
+        assert!(!cache.is_authorized(scope, ObjectKind::File, &repo_a_only_file_id));
+        assert_eq!(
+            cache.lookup_cached(scope, ObjectKind::File, &shared_file_id),
+            None
+        );
+        assert_eq!(
+            cache.lookup_cached(scope, ObjectKind::Tree, &shared_tree_id),
+            None
+        );
+        assert_eq!(
+            cache.lookup_cached(scope, ObjectKind::Symlink, &shared_symlink_id),
+            None
+        );
+        assert_eq!(
+            cache.lookup_cached(scope, ObjectKind::File, &repo_a_only_file_id),
+            None
+        );
+        assert_eq!(cache.lookup_cached(scope, ObjectKind::View, &view_id), None);
+        assert_eq!(
+            cache.lookup_cached(scope, ObjectKind::Operation, &op_id),
+            None
+        );
+        assert_eq!(
+            cache.lookup_cached(scope, ObjectKind::Commit, &commit_id),
+            None
+        );
+        assert_eq!(cache.blob_size(scope, &shared_file_id), None);
+        assert!(
+            cache
+                .read_cached_file_range(scope, &shared_file_id, 0, 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // `repo-a`-exclusive shared entry and `repo-a`'s 6 scoped entries are removed, while the 3
+    // shared entries (now authorized only for `repo-b`) and `repo-b`'s 3 scoped entries remain.
+    assert_eq!(cache.stats().l1_entries, 3 + 3);
+    assert!(cache.inner.authorized.lock().unwrap().is_empty());
+    let expected_surviving_bytes = {
+        let mut expected = 0usize;
+        for (kind, id, payload) in [
+            (ObjectKind::File, &shared_file_id, &shared_file),
+            (ObjectKind::Tree, &shared_tree_id, &shared_tree),
+            (ObjectKind::Symlink, &shared_symlink_id, &shared_symlink),
+        ] {
+            let key = super::super::CacheInner::l1_key(&repo_b, kind, id);
+            expected +=
+                payload.len() + l1_key_overhead(&key) + l1_scope_auth_weight(repo_b.scope_hex());
+        }
+        for (kind, id, payload) in [
+            (ObjectKind::View, &view_id, &view_bytes),
+            (ObjectKind::Operation, &op_id, &op_bytes),
+            (ObjectKind::Commit, &commit_id, &commit_bytes),
+        ] {
+            let key = super::super::CacheInner::l1_key(&repo_b, kind, id);
+            expected += payload.len() + l1_key_overhead(&key);
+        }
+        expected
+    };
+    {
+        let l1 = cache.inner.l1.lock().unwrap();
+        assert!(l1.current_bytes < bytes_before);
+        assert_eq!(l1.current_bytes, expected_surviving_bytes);
+        assert_eq!(l1.current_bytes, l1.debug_recomputed_bytes());
+        assert_eq!(l1.scope_auth_count(&shared_file_key), 1);
+        assert_eq!(l1.scope_auth_count(&shared_tree_key), 1);
+        assert_eq!(l1.scope_auth_count(&shared_symlink_key), 1);
+        assert_eq!(l1.scope_auth_count(&repo_a_only_key), 0);
+        assert!(!l1.contains_shared(ObjectKind::File, &repo_a_only_file_id));
+    }
+
+    // `repo-b` still hits L1 with zero upstream calls across shared and scoped entries.
+    let repo_b_fetches = Arc::new(AtomicUsize::new(0));
+    let repo_b_calls = Arc::clone(&repo_b_fetches);
+    let hit_b = cache
+        .get_or_fetch(&repo_b, ObjectKind::File, &shared_file_id, || async move {
+            repo_b_calls.fetch_add(1, Ordering::SeqCst);
+            Err(tonic::Status::internal(
+                "repo-b must hit L1 without upstream RPC",
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(hit_b, shared_file);
+    assert_eq!(repo_b_fetches.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        cache.lookup_cached(&repo_b, ObjectKind::Tree, &shared_tree_id),
+        Some(shared_tree.clone())
+    );
+    assert_eq!(
+        cache.lookup_cached(&repo_b, ObjectKind::Symlink, &shared_symlink_id),
+        Some(shared_symlink.clone())
+    );
+    assert_eq!(
+        cache.blob_size(&repo_b, &shared_file_id),
+        Some(shared_file.len() as u64)
+    );
+    assert_eq!(
+        cache.lookup_cached(&repo_b, ObjectKind::View, &view_id),
+        Some(view_bytes)
+    );
+    assert_eq!(
+        cache.lookup_cached(&repo_b, ObjectKind::Operation, &op_id),
+        Some(op_bytes)
+    );
+    assert_eq!(
+        cache.lookup_cached(&repo_b, ObjectKind::Commit, &commit_id),
+        Some(commit_bytes)
+    );
+
+    // `repo-a` must go back to upstream via `get_or_fetch` even though the shared blob is in L1.
+    let repo_a_fetches = Arc::new(AtomicUsize::new(0));
+    let repo_a_calls = Arc::clone(&repo_a_fetches);
+    let err_a = cache
+        .get_or_fetch(
+            &repo_a_tok1,
+            ObjectKind::File,
+            &shared_file_id,
+            || async move {
+                repo_a_calls.fetch_add(1, Ordering::SeqCst);
+                Err(tonic::Status::not_found("repo-a deleted"))
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_a.code(), tonic::Code::NotFound);
+    assert_eq!(repo_a_fetches.load(Ordering::SeqCst), 1);
+
+    // Purging `repo-b` removes all remaining entries and reclaims bytes & namespace interner state.
+    cache.purge_namespace(url, "repo-b").await;
+    assert_eq!(cache.stats().l1_entries, 0);
+    assert_eq!(cache.stats().l1_bytes, 0);
+    {
+        let l1 = cache.inner.l1.lock().unwrap();
+        assert_eq!(l1.current_bytes, 0);
+        assert_eq!(l1.current_bytes, l1.debug_recomputed_bytes());
+    }
+
+    // L2-disabled mode (`l2_dir.is_some()` with `max_l2_object_bytes == 0`) also uses L1-coupled
+    // auth and must revoke shared CAS authorization cleanly on namespace purge.
+    let l2_disabled_dir = tempfile::tempdir().unwrap();
+    let l2_disabled =
+        TwoTierCache::new_with_l2_object_cap(l2_disabled_dir.path().to_path_buf(), 1024 * 1024, 0)
+            .unwrap();
+    l2_disabled.put_write_through(
+        &repo_a_tok1,
+        ObjectKind::File,
+        &shared_file_id,
+        shared_file.clone(),
+    );
+    l2_disabled.put_write_through(
+        &repo_b,
+        ObjectKind::File,
+        &shared_file_id,
+        shared_file.clone(),
+    );
+    l2_disabled.purge_namespace(url, "repo-a").await;
+    assert!(!l2_disabled.is_authorized(&repo_a_tok1, ObjectKind::File, &shared_file_id));
+    assert_eq!(
+        l2_disabled.lookup_cached(&repo_a_tok1, ObjectKind::File, &shared_file_id),
+        None
+    );
+    assert!(l2_disabled.is_authorized(&repo_b, ObjectKind::File, &shared_file_id));
+    assert_eq!(
+        l2_disabled.lookup_cached(&repo_b, ObjectKind::File, &shared_file_id),
+        Some(shared_file)
+    );
+    {
+        let l1 = l2_disabled.inner.l1.lock().unwrap();
+        assert_eq!(l1.current_bytes, l1.debug_recomputed_bytes());
+        assert_eq!(l1.scope_auth_count(&shared_file_key), 1);
+    }
 }

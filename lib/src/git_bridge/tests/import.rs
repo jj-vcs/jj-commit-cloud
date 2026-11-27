@@ -2093,6 +2093,13 @@ async fn commit_parent_cache_and_publish_prefetch_frontier_concurrently_with_bou
             Err(Status::unimplemented("register_repository"))
         }
 
+        async fn delete_repository(
+            &self,
+            _request: Request<cc_common::backend::DeleteRepositoryRequest>,
+        ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+            Err(Status::unimplemented("delete_repository"))
+        }
+
         async fn read_commit(
             &self,
             request: Request<ReadCommitRequest>,
@@ -2696,6 +2703,13 @@ async fn git_importer_skips_non_utf8_refs_and_imports_valid_utf8_refs() {
                 repo_id: req.repo_id.unwrap_or_else(|| "repo".to_string()),
                 project_id: req.project_id,
             }))
+        }
+
+        async fn delete_repository(
+            &self,
+            _request: Request<cc_common::backend::DeleteRepositoryRequest>,
+        ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+            Err(Status::unimplemented("delete_repository"))
         }
 
         async fn read_commit(

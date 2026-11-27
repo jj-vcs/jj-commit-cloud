@@ -25,7 +25,8 @@
 //! Loads optional Bearer tokens from `--auth-token` / `--auth-token-file`, scrubs raw
 //! secret buffers after building [`BearerAuthInterceptor`], fails closed on empty token
 //! specs or unauthenticated non-loopback binds (unless `--allow-unauthenticated`), and
-//! exposes gRPC health probes unauthenticated for readiness checks.
+//! exposes gRPC health probes and optional HTTP `--metrics-listen` (`/healthz`, `/statz`,
+//! `/metrics`) endpoints unauthenticated for readiness checks and telemetry scraping.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,7 @@ use jj_commit_cloud_server::backend::{
     CommitCloudBackendService, DEFAULT_STREAM_SPILL_BUDGET_BYTES,
     DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
 };
+use jj_commit_cloud_server::metrics::{MetricsLayer, ServerMetrics, bind_and_serve_metrics};
 use jj_commit_cloud_server::op_store::CommitCloudOpStoreService;
 use jj_commit_cloud_server::store::gcsblob::{normalize_bucket_identifiers, validate_gcs_endpoint};
 use jj_commit_cloud_server::store::{
@@ -167,7 +169,8 @@ struct Args {
     inline_blob_threshold_bytes: usize,
 
     /// Opt-in capacity for the cross-request project/repository registration cache
-    /// (`0` disables cross-request namespace caching by default)
+    /// (single-replica only; must stay `0` on multi-replica deployments so replicas never
+    /// serve stale deleted or re-registered repository bindings)
     #[arg(long, env = "SERVER_PROJECT_CACHE_ENTRIES", default_value_t = 0)]
     server_project_cache_entries: usize,
 
@@ -296,6 +299,11 @@ struct Args {
     /// behind Cloud Run IAM, Identity-Aware Proxy, or an isolated container network)
     #[arg(long, env = "JJ_CC_ALLOW_UNAUTHENTICATED")]
     allow_unauthenticated: bool,
+
+    /// Optional HTTP listen address for unauthenticated observability endpoints
+    /// (`/healthz`, `/statz`, `/metrics`), e.g. `127.0.0.1:9090` (disabled when unset or blank)
+    #[arg(long, env = "METRICS_LISTEN")]
+    metrics_listen: Option<String>,
 }
 
 fn resolve_blob_cache_capacity_bytes(
@@ -446,6 +454,76 @@ fn build_spanner_connect_config(
     })
 }
 
+const DEFAULT_LOG_FILTER: &str = "jj_cc_server=info,jj_commit_cloud_server=info,audit=info";
+const DEFAULT_AUDIT_DIRECTIVE: &str = "audit=info";
+
+/// Returns `true` when `spec` already contains a top-level `RUST_LOG` directive configuring the
+/// `audit` target (`audit`, `audit=...`, or `audit[...]`), ignoring unrelated targets such as
+/// `my_audit=...`, child targets such as `audit::sub=...`, and span fields inside `[...]`/`{...}`.
+fn rust_log_mentions_audit_target(spec: &str) -> bool {
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+
+    let is_audit_directive = |raw: &str| {
+        let d = raw.trim();
+        d == "audit" || d.starts_with("audit=") || d.starts_with("audit[")
+    };
+
+    for (idx, ch) in spec.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            ',' if bracket_depth == 0 && brace_depth == 0 => {
+                if is_audit_directive(&spec[start..idx]) {
+                    return true;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    is_audit_directive(&spec[start..])
+}
+
+fn build_env_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    let Some(spec) = rust_log.map(str::trim).filter(|s| {
+        !s.trim_matches(|c: char| c.is_whitespace() || c == ',')
+            .is_empty()
+    }) else {
+        return tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER);
+    };
+    match tracing_subscriber::EnvFilter::try_new(spec) {
+        Ok(filter) => {
+            if rust_log_mentions_audit_target(spec) {
+                filter
+            } else {
+                filter.add_directive(
+                    DEFAULT_AUDIT_DIRECTIVE
+                        .parse()
+                        .expect("static audit directive must be valid"),
+                )
+            }
+        }
+        Err(_) => tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
@@ -455,13 +533,10 @@ async fn main() {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let rust_log = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok();
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer())
-        .with(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("jj_cc_server=info".parse()?)
-                .add_directive("jj_commit_cloud_server=info".parse()?),
-        )
+        .with(build_env_filter(rust_log.as_deref()))
         .init();
 
     let mut args = Args::parse();
@@ -485,6 +560,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .spanner_database
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let metrics_listen_addr: Option<std::net::SocketAddr> = args
+        .metrics_listen
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            raw.parse::<std::net::SocketAddr>().map_err(|e| {
+                format!(
+                    "invalid --metrics-listen address '{raw}' \
+                     (expected ip:port, e.g. 127.0.0.1:9090): {e}"
+                )
+            })
+        })
+        .transpose()?;
     let mut combined_tokens = std::mem::take(&mut args.auth_tokens);
     if let Some(token_file) = &args.auth_token_file {
         match load_tokens_from_file(token_file) {
@@ -693,6 +782,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             should_disable_primary_read_retries(has_distinct_peer, args.gcs_replication_retry_ms);
     }
 
+    let metrics = ServerMetrics::new();
     let metadata_store: Arc<dyn MetadataStore> = match args.store_type {
         StoreType::Memory => Arc::new(MemoryMetadataStore::new()),
         StoreType::Sqlite => {
@@ -715,7 +805,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 emulator_rest_host_env.as_deref(),
             )?;
             info!("Connecting to Cloud Spanner database '{database}'");
-            Arc::new(SpannerMetadataStore::connect(&cfg).await?)
+            Arc::new(
+                SpannerMetadataStore::connect(&cfg)
+                    .await?
+                    .with_tx_retries_counter(metrics.db_tx_retries_counter()),
+            )
         }
     };
     if matches!(resolved_blob_store, ResolvedBlobStore::Memory)
@@ -777,7 +871,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let blob_store: Arc<dyn BlobStore> =
         if !peer_stores.is_empty() || cache_capacity_bytes > 0 || args.gcs_replication_retry_ms > 0
         {
-            Arc::new(ReplicatedBlobStore::new(
+            let replicated = ReplicatedBlobStore::new(
                 primary_blob_store,
                 peer_stores,
                 metadata_store.clone(),
@@ -790,7 +884,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     spill_dir: args.spill_dir.clone(),
                     spill_budget_bytes: stream_spill_budget_bytes,
                 },
-            ))
+            );
+            metrics.attach_replication_stats(replicated.stats().clone());
+            Arc::new(replicated)
         } else {
             primary_blob_store
         };
@@ -821,11 +917,40 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(listen_addrs.as_slice()).await?;
     let local_addr = listener.local_addr()?;
+
+    let (shutdown_tx, mut grpc_shutdown_rx) = tokio::sync::watch::channel(false);
+    let (bound_metrics_addr, metrics_task) = if let Some(metrics_addr) = metrics_listen_addr {
+        let mut metrics_shutdown_rx = grpc_shutdown_rx.clone();
+        let (bound, handle) = bind_and_serve_metrics(metrics_addr, metrics.clone(), async move {
+            let _ = metrics_shutdown_rx.wait_for(|&stopped| stopped).await;
+        })
+        .await?;
+        (Some(bound), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    if let Some(bound) = bound_metrics_addr {
+        if !bound.ip().is_loopback() {
+            warn!(
+                "Observability HTTP server (--metrics-listen) bound to non-loopback address {}; \
+                 /healthz, /statz, and /metrics are unauthenticated",
+                bound
+            );
+        }
+        info!("jj-cc-server metrics server bound to {}", bound);
+    }
     info!("jj-cc-server listening on {}", local_addr);
 
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-    let mut backend_service = CommitCloudBackendService::new(store.clone())
-        .with_stream_spill_budget_bytes(stream_spill_budget_bytes);
+    let mut backend_service =
+        CommitCloudBackendService::with_metrics(store.clone(), metrics.clone())
+            .with_stream_spill_budget_bytes(stream_spill_budget_bytes);
     if let Some(spill_dir) = args.spill_dir {
         info!(
             "Using upload spill directory {} (budget: {} MiB)",
@@ -834,11 +959,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         backend_service = backend_service.with_spill_dir(spill_dir);
     }
-    let op_store_service = CommitCloudOpStoreService::new(store.clone());
-    let workspace_service = CommitCloudWorkspaceService::new(store);
+    let op_store_service = CommitCloudOpStoreService::with_metrics(store.clone(), metrics.clone());
+    let workspace_service = CommitCloudWorkspaceService::with_metrics(store, metrics.clone());
 
     Server::builder()
         .http2_max_header_list_size(64 * 1024)
+        .layer(MetricsLayer::new(metrics))
         .add_service(health_service)
         .add_service(tonic::service::interceptor::InterceptedService::new(
             BackendServiceServer::new(backend_service)
@@ -858,8 +984,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES),
             auth,
         ))
-        .serve_with_incoming_shutdown(incoming, shutdown_signal())
+        .serve_with_incoming_shutdown(incoming, async move {
+            let _ = grpc_shutdown_rx.wait_for(|&stopped| stopped).await;
+        })
         .await?;
+
+    if let Some(mut handle) = metrics_task
+        && tokio::time::timeout(Duration::from_secs(5), &mut handle)
+            .await
+            .is_err()
+    {
+        warn!(
+            "Observability HTTP server did not shut down within 5s; aborting remaining connections"
+        );
+        handle.abort();
+    }
 
     Ok(())
 }
@@ -1315,5 +1454,158 @@ mod tests {
             file_err.to_string().contains("not a directory"),
             "unexpected error: {file_err}"
         );
+    }
+
+    #[test]
+    fn test_build_env_filter_defaults_and_honors_rust_log_overrides() {
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+        struct GuardWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for GuardWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufferWriter {
+            type Writer = GuardWriter;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                GuardWriter(Arc::clone(&self.0))
+            }
+        }
+
+        let capture = |rust_log: Option<&str>| -> String {
+            let buf = BufferWriter::default();
+            let subscriber = tracing_subscriber::registry()
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_target(true)
+                        .with_writer(buf.clone()),
+                )
+                .with(build_env_filter(rust_log));
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::debug!(target: "jj_commit_cloud_server", "srv-debug");
+                tracing::info!(target: "jj_commit_cloud_server", "srv-info");
+                tracing::info!(target: "jj_cc_server", "bin-info");
+                tracing::debug!(target: "audit", "audit-debug");
+                tracing::info!(target: "audit", "audit-info");
+                tracing::warn!(target: "audit", "audit-warn");
+                tracing::error!(target: "audit", "audit-error");
+                tracing::error!(target: "jj_commit_cloud_server", "srv-error");
+            });
+            String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+        };
+
+        for unset in [None, Some(""), Some("   "), Some(", ,")] {
+            let out = capture(unset);
+            assert!(!out.contains("srv-debug"), "rust_log={unset:?}:\n{out}");
+            assert!(out.contains("srv-info"), "rust_log={unset:?}:\n{out}");
+            assert!(out.contains("bin-info"), "rust_log={unset:?}:\n{out}");
+            assert!(!out.contains("audit-debug"), "rust_log={unset:?}:\n{out}");
+            assert!(out.contains("audit-info"), "rust_log={unset:?}:\n{out}");
+            assert!(out.contains("audit-warn"), "rust_log={unset:?}:\n{out}");
+            assert!(out.contains("srv-error"), "rust_log={unset:?}:\n{out}");
+        }
+
+        // Custom RUST_LOG without an explicit `audit` directive keeps `audit=info` enabled.
+        for spec in [
+            "jj_commit_cloud_server=debug",
+            "jj_commit_cloud_server=debug,",
+            ",jj_commit_cloud_server=debug, ",
+            "jj_commit_cloud_server=debug,my_audit=off",
+            "jj_commit_cloud_server=debug,auditor=off",
+            "jj_commit_cloud_server=debug,audit::sub=off",
+            "jj_commit_cloud_server=debug,other[req{audit=\"off\"}]=debug",
+        ] {
+            let out = capture(Some(spec));
+            assert!(out.contains("srv-debug"), "spec={spec}:\n{out}");
+            assert!(out.contains("srv-info"), "spec={spec}:\n{out}");
+            assert!(out.contains("audit-info"), "spec={spec}:\n{out}");
+            assert!(out.contains("audit-warn"), "spec={spec}:\n{out}");
+            assert!(!out.contains("audit-debug"), "spec={spec}:\n{out}");
+        }
+
+        // Global level overrides without an explicit `audit` directive still preserve `audit=info`.
+        let error_out = capture(Some("error"));
+        assert!(!error_out.contains("srv-debug"), "got:\n{error_out}");
+        assert!(!error_out.contains("srv-info"), "got:\n{error_out}");
+        assert!(!error_out.contains("bin-info"), "got:\n{error_out}");
+        assert!(error_out.contains("audit-info"), "got:\n{error_out}");
+        assert!(error_out.contains("audit-warn"), "got:\n{error_out}");
+        assert!(error_out.contains("srv-error"), "got:\n{error_out}");
+
+        // Explicit `audit` directives take full control (including disabling or raising level).
+        for off_spec in [
+            "audit=off",
+            "error,audit=off",
+            "jj_commit_cloud_server=debug,audit=off",
+        ] {
+            let out = capture(Some(off_spec));
+            assert!(!out.contains("audit-info"), "spec={off_spec}:\n{out}");
+            assert!(!out.contains("audit-warn"), "spec={off_spec}:\n{out}");
+            assert!(!out.contains("audit-error"), "spec={off_spec}:\n{out}");
+        }
+        let debug_audit_off = capture(Some("jj_commit_cloud_server=debug,audit=off"));
+        assert!(
+            debug_audit_off.contains("srv-debug"),
+            "got:\n{debug_audit_off}"
+        );
+
+        let audit_error_out = capture(Some("audit=error"));
+        assert!(
+            !audit_error_out.contains("audit-info"),
+            "got:\n{audit_error_out}"
+        );
+        assert!(
+            !audit_error_out.contains("audit-warn"),
+            "got:\n{audit_error_out}"
+        );
+        assert!(
+            audit_error_out.contains("audit-error"),
+            "got:\n{audit_error_out}"
+        );
+
+        let bare_audit_out = capture(Some("audit"));
+        assert!(
+            bare_audit_out.contains("audit-debug"),
+            "got:\n{bare_audit_out}"
+        );
+        assert!(
+            bare_audit_out.contains("audit-info"),
+            "got:\n{bare_audit_out}"
+        );
+        assert!(
+            bare_audit_out.contains("audit-warn"),
+            "got:\n{bare_audit_out}"
+        );
+
+        assert!(rust_log_mentions_audit_target("audit"));
+        assert!(rust_log_mentions_audit_target("audit=off"));
+        assert!(rust_log_mentions_audit_target(
+            "jj_commit_cloud_server=debug, audit[delete]=warn"
+        ));
+        assert!(!rust_log_mentions_audit_target(
+            "my_audit=off,auditor=warn,audit::sub=off"
+        ));
+        assert!(!rust_log_mentions_audit_target(
+            "foo[{a=\"1\",audit=\"2\"}]=debug"
+        ));
+
+        // Invalid RUST_LOG syntax falls back to the default filter (keeping audit enabled).
+        let invalid_out = capture(Some("jj_commit_cloud_server===bogus"));
+        assert!(invalid_out.contains("srv-info"), "got:\n{invalid_out}");
+        assert!(invalid_out.contains("audit-info"), "got:\n{invalid_out}");
+        assert!(invalid_out.contains("audit-warn"), "got:\n{invalid_out}");
     }
 }
