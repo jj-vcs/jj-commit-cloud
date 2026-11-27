@@ -16,12 +16,13 @@
 //!
 //! # Authority and Crash-Safety Ordering
 //! `CompositeStore` persists project and repository bindings in `MetadataStore` before
-//! caching them or permitting object, operation, or workspace mutations.
+//! caching project IDs or permitting object, operation, or workspace mutations.
 //!
 //! # Concurrency and Merge Invariants
 //! Cross-request namespace caches (`registered_projects`, `repo_projects`) are disabled by
-//! default (`registered_projects_cache_capacity = 0`) and opt-in via bounded FIFO maps; a
-//! shared semaphore bounds concurrent streaming memory usage.
+//! default (`registered_projects_cache_capacity = 0`) and opt-in via bounded FIFO maps
+//! (`delete_repository` evicts `repo_projects` when enabled); a shared semaphore bounds
+//! concurrent streaming memory usage.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
@@ -38,6 +39,7 @@ mod ops;
 mod workspace;
 
 pub use ops::{apply_op_heads_mutation, op_heads_sets_equal};
+pub(crate) use ops::{collect_non_root_op_parents, verify_optional_repo_project};
 pub(crate) use workspace::check_workspace_cas_precondition;
 
 #[derive(Clone, Debug)]
@@ -87,6 +89,12 @@ impl<V> BoundedNamespaceCache<V> {
 
     pub(super) fn get(&self, key: &str) -> Option<&V> {
         self.map.get(key)
+    }
+
+    pub(super) fn remove(&mut self, key: &str) -> Option<V> {
+        let removed = self.map.remove(key)?;
+        self.order.retain(|k| k != key);
+        Some(removed)
     }
 
     pub(super) fn insert(&mut self, key: String, value: V) {
@@ -258,6 +266,21 @@ impl CompositeStore {
         Ok(())
     }
 
+    pub async fn verify_repo_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        action: &str,
+    ) -> StoreResult<()> {
+        let actual = self.metadata.get_repo_project_id(repo_id).await?;
+        verify_optional_repo_project(
+            repo_id,
+            actual.as_deref(),
+            Some(expected_project_id),
+            action,
+        )
+    }
+
     pub async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
         self.metadata.register_project(project_id, name).await?;
         if let Some(cache) = &self.registered_projects {
@@ -302,5 +325,27 @@ impl CompositeStore {
         self.register_repo_in_project(repo_id, None, name)
             .await
             .map(|_| ())
+    }
+
+    pub async fn delete_repository(
+        &self,
+        repo_id: &str,
+        expected_project_id: Option<&str>,
+    ) -> StoreResult<bool> {
+        let res = self
+            .metadata
+            .delete_repository(repo_id, expected_project_id)
+            .await;
+        if !matches!(
+            res,
+            Err(StoreError::FailedPrecondition(_) | StoreError::InvalidArgument(_))
+        ) && let Some(cache) = &self.repo_projects
+        {
+            cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(repo_id);
+        }
+        res
     }
 }

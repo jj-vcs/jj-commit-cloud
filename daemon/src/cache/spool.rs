@@ -105,11 +105,13 @@ enum SpoolState {
 /// uncommitted temp files on error or drop.
 pub struct BlobSpooler {
     inner: Arc<CacheInner>,
+    start_epoch: u64,
     state: SpoolState,
 }
 
 impl BlobSpooler {
     pub(super) fn for_read(inner: Arc<CacheInner>) -> Self {
+        let start_epoch = inner.purge_epoch.load(Ordering::Acquire);
         let max_l1_bytes = inner.effective_l1_object_cap() as u64;
         let max_l2 = inner.effective_l2_object_cap();
         let state = if max_l2 == 0 && max_l1_bytes == 0 {
@@ -120,10 +122,15 @@ impl BlobSpooler {
                 max_l1_bytes,
             }
         };
-        Self { inner, state }
+        Self {
+            inner,
+            start_epoch,
+            state,
+        }
     }
 
     pub(super) fn for_write(inner: Arc<CacheInner>, declared_total_size: Option<u64>) -> Self {
+        let start_epoch = inner.purge_epoch.load(Ordering::Acquire);
         let max_l2 = inner.effective_l2_object_cap();
         if max_l2 == 0 {
             let max_l1_bytes = inner.effective_l1_object_cap() as u64;
@@ -137,11 +144,16 @@ impl BlobSpooler {
                     max_l1_bytes,
                 }
             };
-            return Self { inner, state };
+            return Self {
+                inner,
+                start_epoch,
+                state,
+            };
         }
         if declared_total_size.is_some_and(|total| total > max_l2) {
             return Self {
                 inner,
+                start_epoch,
                 state: SpoolState::Disabled,
             };
         }
@@ -152,6 +164,7 @@ impl BlobSpooler {
         });
         Self {
             inner,
+            start_epoch,
             state: SpoolState::PendingDisk { incremental_sha1 },
         }
     }
@@ -315,6 +328,7 @@ impl BlobSpooler {
             self.discard().await;
             return false;
         }
+        let start_epoch = self.start_epoch;
         let state = std::mem::replace(&mut self.state, SpoolState::Disabled);
         match state {
             SpoolState::Disabled => false,
@@ -322,8 +336,13 @@ impl BlobSpooler {
                 let inner = Arc::clone(&self.inner);
                 let payload = Bytes::from(buf);
                 tokio::task::spawn_blocking(move || {
-                    let inserted =
-                        inner.insert_verified(&scope, ObjectKind::File, &file_id, &payload);
+                    let inserted = inner.insert_verified_with_epoch(
+                        &scope,
+                        ObjectKind::File,
+                        &file_id,
+                        &payload,
+                        Some(start_epoch),
+                    );
                     if inserted && is_write_through {
                         inner.write_through_objects.fetch_add(1, Ordering::Relaxed);
                     }
@@ -335,8 +354,13 @@ impl BlobSpooler {
             SpoolState::PendingDisk { .. } => {
                 let inner = Arc::clone(&self.inner);
                 tokio::task::spawn_blocking(move || {
-                    let inserted =
-                        inner.insert_verified(&scope, ObjectKind::File, &file_id, &Bytes::new());
+                    let inserted = inner.insert_verified_with_epoch(
+                        &scope,
+                        ObjectKind::File,
+                        &file_id,
+                        &Bytes::new(),
+                        Some(start_epoch),
+                    );
                     if inserted && is_write_through {
                         inner.write_through_objects.fetch_add(1, Ordering::Relaxed);
                     }
@@ -369,6 +393,7 @@ impl BlobSpooler {
                         bytes_written,
                         incremental_sha1,
                         is_write_through,
+                        Some(start_epoch),
                     )
                 })
                 .await
@@ -417,6 +442,7 @@ fn commit_staged_disk_file(
     bytes_written: u64,
     incremental_sha1: Option<(u64, Sha1)>,
     is_write_through: bool,
+    expected_epoch: Option<u64>,
 ) -> bool {
     let l1_key = CacheInner::l1_key(scope, ObjectKind::File, file_id);
     let wants_l1 = bytes_written <= MAX_L1_OBJECT_BYTES as u64 && {
@@ -505,9 +531,16 @@ fn commit_staged_disk_file(
         }
     }
 
+    if inner.is_pending_purge(&scope.namespace_hex)
+        || expected_epoch.is_some_and(|e| inner.purge_epoch.load(Ordering::Acquire) != e)
+    {
+        drop(std_file);
+        return false;
+    }
+
     // Sync and close the private staging file before acquiring `scope_io_lock.read()`:
     // `<cache_dir>/staging` is excluded from L2 eviction, so flushing up to 512 MiB does not
-    // need to stall background eviction write batches.
+    // need to stall background eviction or purge write locks.
     let l2_synced = match set_file_private(&std_file).and_then(|()| std_file.sync_all()) {
         Ok(()) => {
             drop(std_file);
@@ -521,10 +554,16 @@ fn commit_staged_disk_file(
         }
     };
 
-    let _scope_guard = inner
+    let scope_guard = inner
         .scope_io_lock
         .read()
         .unwrap_or_else(|e| e.into_inner());
+    if inner.is_pending_purge(&scope.namespace_hex)
+        || expected_epoch.is_some_and(|e| inner.purge_epoch.load(Ordering::Acquire) != e)
+    {
+        return false;
+    }
+
     let l2_written = if l2_synced
         && let Some(l2_dir) = inner.l2_dir.as_deref()
         && let Some(dst) = inner.object_path(scope, ObjectKind::File, file_id)
@@ -579,7 +618,7 @@ fn commit_staged_disk_file(
     if !l2_written && !l1_inserted {
         return false;
     }
-    inner.authorize_scope_inner(scope, ObjectKind::File, file_id, l2_written);
+    inner.authorize_scope_locked(scope, ObjectKind::File, file_id, l2_written, &scope_guard);
     if is_write_through {
         inner.write_through_objects.fetch_add(1, Ordering::Relaxed);
     }

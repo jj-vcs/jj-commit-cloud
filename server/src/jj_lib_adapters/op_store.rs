@@ -200,6 +200,7 @@ fn validate_stored_view(id: &ViewId, view: &cc_common::op_store::View) -> Result
 pub struct ServerOpStore {
     store: Arc<CompositeStore>,
     repo_id: String,
+    pinned_project_id: Option<String>,
     root_operation_id: OperationId,
     budget: OpWalkBudget,
     repo_verified: OnceLock<()>,
@@ -210,6 +211,7 @@ impl Debug for ServerOpStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerOpStore")
             .field("repo_id", &self.repo_id)
+            .field("pinned_project_id", &self.pinned_project_id)
             .field("budget_limit", &self.budget.limit())
             .finish()
     }
@@ -224,6 +226,7 @@ impl ServerOpStore {
         Self {
             store,
             repo_id,
+            pinned_project_id: None,
             root_operation_id: OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES),
             budget,
             repo_verified: OnceLock::new(),
@@ -231,9 +234,35 @@ impl ServerOpStore {
         }
     }
 
-    pub(crate) fn with_budget_verified(
+    pub fn with_project_id(
         store: Arc<CompositeStore>,
         repo_id: String,
+        project_id: String,
+    ) -> Self {
+        Self::with_project_id_and_budget(store, repo_id, project_id, OpWalkBudget::default())
+    }
+
+    pub fn with_project_id_and_budget(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
+        budget: OpWalkBudget,
+    ) -> Self {
+        Self {
+            store,
+            repo_id,
+            pinned_project_id: Some(project_id),
+            root_operation_id: OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES),
+            budget,
+            repo_verified: OnceLock::new(),
+            operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
+        }
+    }
+
+    pub(crate) fn with_project_id_and_budget_verified(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
         budget: OpWalkBudget,
     ) -> Self {
         let verified = OnceLock::new();
@@ -241,6 +270,7 @@ impl ServerOpStore {
         Self {
             store,
             repo_id,
+            pinned_project_id: Some(project_id),
             root_operation_id: OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES),
             budget,
             repo_verified: verified,
@@ -256,10 +286,18 @@ impl ServerOpStore {
         if self.repo_verified.get().is_some() {
             return Ok(());
         }
-        self.store
-            .ensure_repo_registered(&self.repo_id, action)
-            .await
-            .map_err(|e| OpStoreError::Other(e.into()))?;
+        match &self.pinned_project_id {
+            Some(pid) => self
+                .store
+                .verify_repo_project(&self.repo_id, pid, action)
+                .await
+                .map_err(|e| OpStoreError::Other(e.into()))?,
+            None => self
+                .store
+                .ensure_repo_registered(&self.repo_id, action)
+                .await
+                .map_err(|e| OpStoreError::Other(e.into()))?,
+        }
         let _ = self.repo_verified.set(());
         Ok(())
     }
@@ -341,8 +379,16 @@ impl OpStore for ServerOpStore {
     async fn write_operation(&self, operation: &Operation) -> OpStoreResult<OperationId> {
         let op_proto = operation_to_proto(operation);
         let op_id_bytes = hash_operation(&op_proto).map_err(|e| OpStoreError::Other(e.into()))?;
+        let project_id = match &self.pinned_project_id {
+            Some(pid) => pid.clone(),
+            None => self
+                .store
+                .resolve_repo_project(&self.repo_id, "writing operations")
+                .await
+                .map_err(|e| OpStoreError::Other(e.into()))?,
+        };
         self.store
-            .put_operation(&self.repo_id, &op_id_bytes, &op_proto)
+            .put_operation_for_project(&self.repo_id, &project_id, &op_id_bytes, &op_proto)
             .await
             .map_err(|e| OpStoreError::Other(e.into()))?;
         let _ = self.repo_verified.set(());
@@ -386,10 +432,20 @@ impl OpStore for ServerOpStore {
     async fn write_view(&self, view: &View) -> OpStoreResult<ViewId> {
         let view_proto = view_to_proto(view);
         let view_id_bytes = hash_view(&view_proto).map_err(|e| OpStoreError::Other(e.into()))?;
-        self.store
-            .put_view(&self.repo_id, &view_id_bytes, &view_proto)
-            .await
-            .map_err(|e| OpStoreError::Other(e.into()))?;
+        match &self.pinned_project_id {
+            Some(pid) => {
+                self.store
+                    .put_view_for_project(&self.repo_id, pid, &view_id_bytes, &view_proto)
+                    .await
+                    .map_err(|e| OpStoreError::Other(e.into()))?;
+            }
+            None => {
+                self.store
+                    .put_view(&self.repo_id, &view_id_bytes, &view_proto)
+                    .await
+                    .map_err(|e| OpStoreError::Other(e.into()))?;
+            }
+        }
         Ok(ViewId::from_bytes(&view_id_bytes))
     }
 
@@ -398,11 +454,18 @@ impl OpStore for ServerOpStore {
         prefix: &HexPrefix,
     ) -> OpStoreResult<PrefixResolution<OperationId>> {
         let hex_str = prefix.hex();
-        let res = self
-            .store
-            .resolve_operation_prefix(&self.repo_id, &hex_str)
-            .await
-            .map_err(|e| OpStoreError::Other(e.into()))?;
+        let res = match &self.pinned_project_id {
+            Some(pid) => self
+                .store
+                .resolve_operation_prefix_for_project(&self.repo_id, pid, &hex_str)
+                .await
+                .map_err(|e| OpStoreError::Other(e.into()))?,
+            None => self
+                .store
+                .resolve_operation_prefix(&self.repo_id, &hex_str)
+                .await
+                .map_err(|e| OpStoreError::Other(e.into()))?,
+        };
         Ok(match res {
             IdPrefixResolution::NoMatch => PrefixResolution::NoMatch,
             IdPrefixResolution::SingleMatch(id) => {

@@ -61,10 +61,11 @@ impl TwoTierCache {
         max_bytes: u64,
     ) -> Result<Option<mpsc::Receiver<Result<Vec<u8>, std::io::Error>>>, CacheRangeError> {
         self.touch_activity();
-        if !is_valid_object_id(file_id) {
+        if !is_valid_object_id(file_id) || self.inner.is_pending_purge(&scope.namespace_hex) {
             return Ok(None);
         }
 
+        let start_epoch = self.purge_epoch();
         let key = CacheInner::l1_key(scope, ObjectKind::File, file_id);
         let in_memory_authorized =
             self.inner
@@ -97,7 +98,10 @@ impl TwoTierCache {
             })
             .await
             .map_err(|err| CacheRangeError::Io(std::io::Error::other(err)))?;
-            if !authorized {
+            if !authorized
+                || self.inner.is_pending_purge(&scope.namespace_hex)
+                || self.purge_epoch() != start_epoch
+            {
                 return Ok(None);
             }
             if let Some(hit) = self
@@ -156,17 +160,20 @@ impl TwoTierCache {
                 maybe_refresh_l2_mtime(&file, &path, &meta);
                 let bytes = Bytes::from(all);
                 // Promote into L1 under `scope_io_lock.read()` only while the scope stays
-                // authorized, so concurrent orphan pruning cannot strand an unauthorized
-                // entry in L1.
+                // authorized and unpurged, so concurrent orphan pruning or namespace purging
+                // cannot strand an unauthorized entry in L1.
                 let _scope_guard = inner_for_read
                     .scope_io_lock
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
-                if inner_for_read.is_authorized_in_memory(
-                    &scope_for_read,
-                    ObjectKind::File,
-                    &id_vec,
-                ) {
+                if !inner_for_read.is_pending_purge(&scope_for_read.namespace_hex)
+                    && inner_for_read.purge_epoch.load(Ordering::Acquire) == start_epoch
+                    && inner_for_read.is_authorized_in_memory(
+                        &scope_for_read,
+                        ObjectKind::File,
+                        &id_vec,
+                    )
+                {
                     inner_for_read
                         .l1
                         .lock()
@@ -188,6 +195,11 @@ impl TwoTierCache {
         let (mut file, path, total_len) = match l2_read {
             L2FileRead::Miss => return Ok(None),
             L2FileRead::Small(bytes) => {
+                if self.inner.is_pending_purge(&scope.namespace_hex)
+                    || self.purge_epoch() != start_epoch
+                {
+                    return Ok(None);
+                }
                 self.inner.l2_hits.fetch_add(1, Ordering::Relaxed);
                 let actual_len = bytes.len() as u64;
                 if offset > actual_len {
@@ -203,6 +215,11 @@ impl TwoTierCache {
                 path,
                 total_len,
             } => {
+                if self.inner.is_pending_purge(&scope.namespace_hex)
+                    || self.purge_epoch() != start_epoch
+                {
+                    return Ok(None);
+                }
                 self.inner.l2_hits.fetch_add(1, Ordering::Relaxed);
                 (tokio::fs::File::from_std(file), path, total_len)
             }
@@ -282,7 +299,7 @@ impl CacheInner {
         id_bytes: &[u8],
     ) -> Option<PathBuf> {
         if kind.is_scoped() {
-            self.scoped_path(&scope.scope_hex, kind, id_bytes)
+            self.scoped_path(scope, kind, id_bytes)
         } else {
             self.shared_object_path(scope, kind, id_bytes)
         }
@@ -309,7 +326,7 @@ impl CacheInner {
 
     pub(super) fn scoped_path(
         &self,
-        scope_hex: &str,
+        scope: &CacheScope,
         kind: ObjectKind,
         id_bytes: &[u8],
     ) -> Option<PathBuf> {
@@ -318,7 +335,8 @@ impl CacheInner {
         Some(
             l2_dir
                 .join("scopes")
-                .join(scope_hex)
+                .join(&scope.namespace_hex)
+                .join(&scope.scope_hex)
                 .join(kind.dir_name())
                 .join(p1)
                 .join(p2)

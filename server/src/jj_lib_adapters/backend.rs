@@ -151,6 +151,7 @@ impl Debug for ServerBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerBackend")
             .field("repo_id", &self.repo_id)
+            .field("project_id", &self.project_id.get())
             .finish()
     }
 }

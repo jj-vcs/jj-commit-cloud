@@ -16,10 +16,12 @@
 //! tree merge algebra against [`CompositeStore`].
 //!
 //! # Authority and Crash-Safety Ordering
-//! `reconcile_repo_op_heads_proto` writes the merged `View` and `Operation` through
-//! [`ServerOpStore`] before atomically swapping the validated head snapshot via pinned
-//! [`ServerOpHeadsStore::with_expected_heads`] CAS. Server-authored merge operations carry
-//! `"jj-cc-server"` hostname and username metadata.
+//! `reconcile_repo_op_heads_proto` resolves `project_id` once per attempt alongside `heads` and
+//! pins all adapters (`ServerBackend`, `ServerOpStore`, `ServerOpHeadsStore`, `ServerIndex`,
+//! `ServerIndexStore`) to that `project_id`, writing the merged `View` and `Operation`
+//! through project-pinned `*_for_project` calls before atomically swapping the validated
+//! head snapshot via [`ServerOpHeadsStore::with_expected_heads_for_project`] CAS. Server-authored
+//! merge operations carry `"jj-cc-server"` hostname and username metadata.
 //!
 //! # Concurrency and Merge Invariants
 //! In-process callers targeting the same `repo_id` serialize behind a per-repository
@@ -126,6 +128,18 @@ fn single_head_response(
     })
 }
 
+pub async fn reconcile_repo_op_heads_proto_with_metrics(
+    store: Arc<CompositeStore>,
+    repo_id: &str,
+    metrics: Option<&crate::metrics::ServerMetrics>,
+) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+    let response = reconcile_repo_op_heads_proto(store, repo_id).await?;
+    if let Some(m) = metrics {
+        m.record_reconcile_op_heads(response.client_resolution_required);
+    }
+    Ok(response)
+}
+
 pub async fn reconcile_repo_op_heads_proto(
     store: Arc<CompositeStore>,
     repo_id: &str,
@@ -171,26 +185,29 @@ pub(crate) async fn reconcile_repo_op_heads_with_budgets(
 
         let store_clone = store.clone();
         let repo_id_owned = repo_id.to_string();
+        let project_id_owned = project_id.clone();
 
         let handle = tokio::task::spawn_blocking(move || {
             pollster::block_on(async move {
                 let op_walk_budget = OpWalkBudget::new(max_op_walk_visited);
-                let op_store: Arc<dyn OpStore> = Arc::new(ServerOpStore::with_budget_verified(
-                    store_clone.clone(),
-                    repo_id_owned.clone(),
-                    op_walk_budget,
-                ));
+                let op_store: Arc<dyn OpStore> =
+                    Arc::new(ServerOpStore::with_project_id_and_budget_verified(
+                        store_clone.clone(),
+                        repo_id_owned.clone(),
+                        project_id_owned.clone(),
+                        op_walk_budget,
+                    ));
                 let walk_budget = IndexWalkBudget::new(walk_limits);
                 let index = ServerIndex::with_budget_and_project(
                     store_clone.clone(),
                     repo_id_owned.clone(),
-                    project_id.clone(),
+                    project_id_owned.clone(),
                     walk_budget,
                 );
                 if requires_client_rewrite_resolution(
                     &store_clone,
                     &repo_id_owned,
-                    &project_id,
+                    &project_id_owned,
                     &op_store,
                     &index,
                     &heads,
@@ -212,14 +229,19 @@ pub(crate) async fn reconcile_repo_op_heads_with_budgets(
                 let server_backend = Box::new(ServerBackend::with_project(
                     store_clone.clone(),
                     repo_id_owned.clone(),
-                    project_id,
+                    project_id_owned.clone(),
                 ));
                 let jj_store = JjStore::new(server_backend, signer, merge_options.clone());
-                // Pin the validated `heads` snapshot so `RepoLoader::load_at_head()` merges only
-                // these heads and atomically CAS-swaps the full snapshot via `compare_and_swap_op_heads`.
-                let op_heads_store: Arc<dyn OpHeadsStore> = Arc::new(
-                    ServerOpHeadsStore::with_expected_heads(store_clone, repo_id_owned, heads),
-                );
+                // Pin both `project_id` and the validated `heads` snapshot so
+                // `RepoLoader::load_at_head()` merges strictly within `project_id` and atomically
+                // CAS-swaps the full snapshot via `compare_and_swap_op_heads_for_project`.
+                let op_heads_store: Arc<dyn OpHeadsStore> =
+                    Arc::new(ServerOpHeadsStore::with_expected_heads_for_project(
+                        store_clone,
+                        repo_id_owned,
+                        project_id_owned,
+                        heads,
+                    ));
 
                 let repo_loader = RepoLoader::new(
                     user_settings.clone(),

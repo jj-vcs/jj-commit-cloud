@@ -3506,6 +3506,13 @@ async fn export_git_propagates_not_found_without_reconciling_registering_or_crea
             ))
         }
 
+        async fn delete_repository(
+            &self,
+            _request: Request<cc_common::backend::DeleteRepositoryRequest>,
+        ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+            Err(Status::unimplemented("delete_repository"))
+        }
+
         async fn read_commit(
             &self,
             _request: Request<ReadCommitRequest>,

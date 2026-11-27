@@ -1984,6 +1984,13 @@ async fn commit_parent_cache_and_publish_prefetch_frontier_concurrently_with_bou
             Err(Status::unimplemented("register_repository"))
         }
 
+        async fn delete_repository(
+            &self,
+            _request: Request<cc_common::backend::DeleteRepositoryRequest>,
+        ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+            Err(Status::unimplemented("delete_repository"))
+        }
+
         async fn read_commit(
             &self,
             request: Request<ReadCommitRequest>,

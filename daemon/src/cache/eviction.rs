@@ -12,23 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Startup staging cleanup and background L2 disk-quota LRU eviction.
+//! Startup staging cleanup, namespace purging, and background L2 disk-quota LRU eviction.
 //!
 //! # Authority and Crash-Safety Ordering
 //! On startup (when L2 disk CAS is enabled), `cleanup_stale_staging_files` unlinks
 //! `.tmp.<pid>.<seq>` files in `<cache_dir>/staging` whose PID is provably dead (`ESRCH` on
-//! Unix). `evict_l2_to_budget` enforces `max_disk_bytes` down to an 85% low watermark,
-//! evicting oversized files (`> low_watermark`) first, then cold non-L1 files
-//! oldest-mtime-first, and L1-resident files last while skipping active `.tmp*` files,
-//! `staging/`, and daemon state files. In RAM-only mode (`l2_dir == None`), eviction and
-//! background task spawning are no-ops that perform zero filesystem I/O.
+//! Unix), and `prune_legacy_flat_scope_dirs` removes pre-v2 scope layouts. `evict_l2_to_budget`
+//! enforces `max_disk_bytes` down to an 85% low watermark, evicting oversized files
+//! (`> low_watermark`) first, then cold non-L1 files oldest-mtime-first, and L1-resident files
+//! last while skipping active `.tmp*` files, `staging/`, and daemon state files. In RAM-only
+//! mode (`l2_dir == None`), eviction and background task spawning are no-ops that perform zero
+//! filesystem I/O.
 //!
 //! # Concurrency and Merge Invariants
-//! L2 eviction resets `l2_bytes_written_since_sweep` before walking, never holds `l1` or
-//! `authorized` across filesystem I/O, preserves lock order `scope_io_lock -> l1 -> authorized`,
-//! verifies via `symlink_metadata` that walked and pruned directories under `<cache_dir>` are
-//! real directories (never traversing or deleting through symlinks), and prunes orphaned scope
-//! auth markers and empty shard/scope directories inside short `scope_io_lock.write()` batches.
+//! `purge_namespace` holds `scope_io_lock.write()` and increments `purge_epoch` before clearing
+//! on-disk and in-memory state. L2 eviction resets `l2_bytes_written_since_sweep` before walking,
+//! never holds `l1` or `authorized` across filesystem I/O, preserves lock order
+//! `scope_io_lock -> l1 -> authorized`, verifies via `symlink_metadata` that walked and pruned
+//! directories under `<cache_dir>` are real directories (never traversing or deleting through
+//! symlinks), and prunes orphaned scope auth markers and empty shard/scope directories inside
+//! short `scope_io_lock.write()` batches so concurrent writes and live L1 entries stay authorized.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Live PIDs' staging files stay untouched for shared `<cache_dir>` safety. Background sweeps
@@ -44,9 +47,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::watch;
 
-use super::l1::AuthKey;
+use super::l1::{AuthKey, L1Partition};
 use super::l2::is_regular_file;
-use super::{ObjectKind, TwoTierCache};
+use super::{CacheInner, CacheScope, ObjectKind, TwoTierCache};
 
 /// Target usage percentage after an L2 disk-quota eviction sweep so sweeps do not thrash
 /// on every subsequent write.
@@ -152,6 +155,111 @@ pub(super) fn is_pid_dead(pid: u32) -> bool {
     rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
+pub(super) const LEGACY_SCOPE_KIND_DIRS: [&str; 6] =
+    ["commits", "trees", "symlinks", "blobs", "views", "ops"];
+
+/// Removes pre-upgrade 1-level `scopes/<scope_hex>/<kind>/...` directories left behind before
+/// the v2 `scopes/<namespace_hex>/<scope_hex>/<kind>/...` layout. New 2-level namespace
+/// directories only contain 64-char hex `<scope_hex>` subdirectories, never direct
+/// `ObjectKind` directory names.
+pub(super) fn prune_legacy_flat_scope_dirs(scopes_dir: &Path) {
+    let Ok(entries) = fs::read_dir(scopes_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        let is_legacy = LEGACY_SCOPE_KIND_DIRS
+            .iter()
+            .any(|kind_dir| fs::symlink_metadata(path.join(kind_dir)).is_ok());
+        if !is_legacy {
+            continue;
+        }
+        match fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    "failed to prune legacy flat scope directory {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+/// RAII guard marking `(upstream_url, namespace_id)` as having an in-flight purge so L1/L2
+/// reads, on-disk authorization lookups, and cache write-backs treat the namespace as uncached
+/// until disk deletion finishes (or the guard drops).
+pub struct PendingPurgeGuard {
+    inner: Arc<CacheInner>,
+    namespace_hex: String,
+    armed: bool,
+}
+
+impl PendingPurgeGuard {
+    fn release(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let mut pending = self
+            .inner
+            .pending_purges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = pending.get_mut(&self.namespace_hex) {
+            if *count <= 1 {
+                pending.remove(&self.namespace_hex);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl Drop for PendingPurgeGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl CacheInner {
+    pub(super) fn purge_namespace_blocking(
+        &self,
+        namespace_hex: &str,
+        mut pending_guard: Option<PendingPurgeGuard>,
+    ) {
+        let _write_guard = self
+            .scope_io_lock
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        self.purge_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Some(l2_dir) = self.l2_dir.as_deref() {
+            let ns_dir = l2_dir.join("scopes").join(namespace_hex);
+            match fs::remove_dir_all(&ns_dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::warn!(
+                        "failed to purge L2 cache scope directory {}: {err}",
+                        ns_dir.display()
+                    );
+                }
+            }
+        }
+        self.evict_namespace_memory(namespace_hex);
+        if let Some(guard) = pending_guard.as_mut() {
+            guard.release();
+        }
+    }
+}
+
 pub(super) struct EvictionCandidate {
     path: PathBuf,
     size_bytes: u64,
@@ -165,6 +273,7 @@ pub(super) struct EvictionCandidate {
 
 pub(super) struct ScopeAuthMarker {
     path: PathBuf,
+    namespace_hex: String,
     scope_hex: String,
     kind: ObjectKind,
     hex_id: String,
@@ -298,7 +407,7 @@ where
 
 pub(super) fn collect_shared_object_candidates<C>(
     objects_dir: &Path,
-    partitions: &mut Vec<String>,
+    partitions: &mut Vec<L1Partition>,
     candidates: &mut Vec<EvictionCandidate>,
     empty_dirs: &mut HashSet<PathBuf>,
     is_cancelled: &C,
@@ -332,7 +441,7 @@ where
             continue;
         }
         let partition_idx = partitions.len();
-        partitions.push(upstream_hex);
+        partitions.push(L1Partition::Shared { upstream_hex });
         let kind_entries = match fs::read_dir(&upstream_path) {
             Ok(rd) => rd,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -385,7 +494,7 @@ where
 
 pub(super) fn collect_scoped_entries<C>(
     scopes_dir: &Path,
-    partitions: &mut Vec<String>,
+    partitions: &mut Vec<L1Partition>,
     candidates: &mut Vec<EvictionCandidate>,
     auth_markers: &mut Vec<ScopeAuthMarker>,
     empty_dirs: &mut HashSet<PathBuf>,
@@ -397,87 +506,119 @@ where
     if is_cancelled() || !is_real_dir(scopes_dir)? {
         return Ok(());
     }
-    let scopes = match fs::read_dir(scopes_dir) {
+    let namespaces = match fs::read_dir(scopes_dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
-    for scope_res in scopes {
+    for ns_res in namespaces {
         if is_cancelled() {
             return Ok(());
         }
-        let Ok(scope_entry) = scope_res else {
+        let Ok(ns_entry) = ns_res else {
             continue;
         };
-        if !scope_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+        if !ns_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
-        let Some(scope_hex) = scope_entry.file_name().to_str().map(ToOwned::to_owned) else {
+        let Some(namespace_hex) = ns_entry.file_name().to_str().map(ToOwned::to_owned) else {
             continue;
         };
-        let scope_path = scope_entry.path();
-        if !is_real_dir(&scope_path)? {
+        let ns_path = ns_entry.path();
+        if !is_real_dir(&ns_path)? {
             continue;
         }
-        let partition_idx = partitions.len();
-        partitions.push(scope_hex.clone());
-        let kinds = match fs::read_dir(&scope_path) {
+        let scopes = match fs::read_dir(&ns_path) {
             Ok(rd) => rd,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         };
-        let mut scope_has_entry = false;
-        for kind_res in kinds {
+        let mut ns_has_entry = false;
+        for scope_res in scopes {
             if is_cancelled() {
                 return Ok(());
             }
-            scope_has_entry = true;
-            let Ok(kind_entry) = kind_res else {
+            ns_has_entry = true;
+            let Ok(scope_entry) = scope_res else {
                 continue;
             };
-            if !kind_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            if !scope_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
                 continue;
             }
-            let kind_name = kind_entry.file_name();
-            let Some(kind) = kind_name.to_str().and_then(ObjectKind::from_dir_name) else {
+            let Some(scope_hex) = scope_entry.file_name().to_str().map(ToOwned::to_owned) else {
                 continue;
             };
-            if kind.is_scoped() {
-                collect_sharded_files(
-                    &kind_entry.path(),
-                    empty_dirs,
-                    is_cancelled,
-                    |path, hex_id, meta| {
-                        candidates.push(EvictionCandidate {
-                            path,
-                            size_bytes: meta.len(),
-                            modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                            partition_idx,
-                            kind,
-                            hex_id,
-                            l1_resident: false,
-                            evicted: false,
-                        });
-                    },
-                )?;
-            } else {
-                collect_sharded_files(
-                    &kind_entry.path(),
-                    empty_dirs,
-                    is_cancelled,
-                    |path, hex_id, _meta| {
-                        auth_markers.push(ScopeAuthMarker {
-                            path,
-                            scope_hex: scope_hex.clone(),
-                            kind,
-                            hex_id,
-                        });
-                    },
-                )?;
+            let scope_path = scope_entry.path();
+            if !is_real_dir(&scope_path)? {
+                continue;
+            }
+            let partition_idx = partitions.len();
+            partitions.push(L1Partition::Scoped {
+                namespace_hex: namespace_hex.clone(),
+                scope_hex: scope_hex.clone(),
+            });
+            let kinds = match fs::read_dir(&scope_path) {
+                Ok(rd) => rd,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let mut scope_has_entry = false;
+            for kind_res in kinds {
+                if is_cancelled() {
+                    return Ok(());
+                }
+                scope_has_entry = true;
+                let Ok(kind_entry) = kind_res else {
+                    continue;
+                };
+                if !kind_entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                let kind_name = kind_entry.file_name();
+                let Some(kind) = kind_name.to_str().and_then(ObjectKind::from_dir_name) else {
+                    continue;
+                };
+                if kind.is_scoped() {
+                    collect_sharded_files(
+                        &kind_entry.path(),
+                        empty_dirs,
+                        is_cancelled,
+                        |path, hex_id, meta| {
+                            candidates.push(EvictionCandidate {
+                                path,
+                                size_bytes: meta.len(),
+                                modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                                partition_idx,
+                                kind,
+                                hex_id,
+                                l1_resident: false,
+                                evicted: false,
+                            });
+                        },
+                    )?;
+                } else {
+                    collect_sharded_files(
+                        &kind_entry.path(),
+                        empty_dirs,
+                        is_cancelled,
+                        |path, hex_id, _meta| {
+                            auth_markers.push(ScopeAuthMarker {
+                                path,
+                                namespace_hex: namespace_hex.clone(),
+                                scope_hex: scope_hex.clone(),
+                                kind,
+                                hex_id,
+                            });
+                        },
+                    )?;
+                }
+            }
+            if !scope_has_entry {
+                empty_dirs.insert(scope_path);
             }
         }
-        if !scope_has_entry {
-            empty_dirs.insert(scope_path);
+        if !ns_has_entry {
+            empty_dirs.insert(ns_path);
         }
     }
     Ok(())
@@ -592,6 +733,90 @@ pub(super) fn shared_object_exists_on_disk(
 }
 
 impl TwoTierCache {
+    /// Synchronously marks `(upstream_url, namespace_id)` as pending purge, advances
+    /// `purge_epoch`, and clears in-memory L1 and authorization entries without blocking on disk
+    /// I/O. Move the returned [`PendingPurgeGuard`] into [`Self::purge_namespace_with_guard`] or
+    /// [`Self::purge_namespace_blocking_with_guard`] so L2 reads remain suppressed until disk
+    /// deletion finishes.
+    pub fn begin_pending_purge(&self, upstream_url: &str, namespace_id: &str) -> PendingPurgeGuard {
+        let namespace_hex = CacheScope::namespace_hex_for(upstream_url, namespace_id);
+        {
+            let mut pending = self
+                .inner
+                .pending_purges
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *pending.entry(namespace_hex.clone()).or_insert(0) += 1;
+        }
+        self.inner.purge_epoch.fetch_add(1, Ordering::AcqRel);
+        self.inner.evict_namespace_memory(&namespace_hex);
+        PendingPurgeGuard {
+            inner: Arc::clone(&self.inner),
+            namespace_hex,
+            armed: true,
+        }
+    }
+
+    /// Synchronously executes full L2 disk and memory namespace cleanup while holding
+    /// `pending_guard` until deletion completes.
+    pub fn purge_namespace_blocking_with_guard(
+        &self,
+        upstream_url: &str,
+        namespace_id: &str,
+        pending_guard: PendingPurgeGuard,
+    ) {
+        self.touch_activity();
+        let namespace_hex = CacheScope::namespace_hex_for(upstream_url, namespace_id);
+        self.inner
+            .purge_namespace_blocking(&namespace_hex, Some(pending_guard));
+    }
+
+    /// Completes an asynchronous namespace purge started with [`Self::begin_pending_purge`],
+    /// keeping L2 reads suppressed until `scopes/<namespace_hex>/` has been removed.
+    pub async fn purge_namespace_with_guard(
+        &self,
+        upstream_url: &str,
+        namespace_id: &str,
+        pending_guard: PendingPurgeGuard,
+    ) {
+        self.touch_activity();
+        let namespace_hex = CacheScope::namespace_hex_for(upstream_url, namespace_id);
+        if self.inner.l2_dir.is_none() {
+            self.inner
+                .purge_namespace_blocking(&namespace_hex, Some(pending_guard));
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            inner.purge_namespace_blocking(&namespace_hex, Some(pending_guard));
+        })
+        .await
+        {
+            tracing::warn!("cache purge_namespace task failed: {err}");
+        }
+    }
+
+    /// Evicts all scoped L1 entries (`Commit`, `View`, `Operation`), in-memory authorization
+    /// markers, and on-disk `scopes/<namespace_hex>/` trees for `(upstream_url, namespace_id)`
+    /// across all caller credentials while preserving shared content-addressed CAS payloads
+    /// under `objects/<upstream_hex>/`.
+    pub async fn purge_namespace(&self, upstream_url: &str, namespace_id: &str) {
+        self.touch_activity();
+        let namespace_hex = CacheScope::namespace_hex_for(upstream_url, namespace_id);
+        if self.inner.l2_dir.is_none() {
+            self.inner.purge_namespace_blocking(&namespace_hex, None);
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            inner.purge_namespace_blocking(&namespace_hex, None);
+        })
+        .await
+        {
+            tracing::warn!("cache purge_namespace task failed: {err}");
+        }
+    }
+
     /// Walks L2 object files under `objects/` and `scopes/` (skipping active `.tmp*` staging
     /// files, `staging/`, `run/`, and top-level daemon state files) and evicts files when total
     /// disk usage exceeds `max_disk_bytes`, prioritizing oversized files (`> 85%` low watermark),
@@ -665,11 +890,11 @@ impl TwoTierCache {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .snapshot_keys();
-            let mut l1_snapshot: HashMap<String, HashMap<ObjectKind, HashSet<String>>> =
+            let mut l1_snapshot: HashMap<L1Partition, HashMap<ObjectKind, HashSet<String>>> =
                 HashMap::new();
-            for (partition_hex, kind, id) in l1_keys {
+            for (partition, kind, id) in l1_keys {
                 l1_snapshot
-                    .entry(partition_hex)
+                    .entry(partition)
                     .or_default()
                     .entry(kind)
                     .or_default()
@@ -765,9 +990,9 @@ impl TwoTierCache {
             }
 
             // Re-verify L1 residency and on-disk existence in short `scope_io_lock.write()`
-            // batches so concurrent `insert_verified` / `commit_staged_disk_file` writes cannot
-            // race with orphan pruning. Never hold `l1` or `authorized` across filesystem I/O
-            // (lock order: `scope_io_lock -> l1 -> authorized`).
+            // batches so concurrent `insert_verified_with_epoch` / `commit_staged_disk_file`
+            // writes cannot race with orphan pruning. Never hold `l1` or `authorized` across
+            // filesystem I/O (lock order: `scope_io_lock -> l1 -> authorized`).
             for batch in orphan_candidates.chunks(ORPHAN_PRUNE_BATCH_SIZE) {
                 if is_cancelled() {
                     break;
@@ -807,6 +1032,7 @@ impl TwoTierCache {
                             }
                             if let Some(id_bytes) = decoded_id {
                                 batch_pruned_auth_keys.push((
+                                    marker.namespace_hex.clone(),
                                     marker.scope_hex.clone(),
                                     marker.kind,
                                     id_bytes.clone(),
@@ -819,6 +1045,7 @@ impl TwoTierCache {
                             }
                             if let Some(id_bytes) = decoded_id {
                                 batch_pruned_auth_keys.push((
+                                    marker.namespace_hex.clone(),
                                     marker.scope_hex.clone(),
                                     marker.kind,
                                     id_bytes.clone(),
