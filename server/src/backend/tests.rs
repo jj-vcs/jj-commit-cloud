@@ -3379,3 +3379,92 @@ async fn test_resolve_change_prefix_verifies_and_evicts_stale_project_cache() {
         Err(StoreError::RepoNotFound { .. })
     ));
 }
+
+#[tokio::test]
+async fn test_spill_and_hash_blocking_tasks_propagate_tracing_span() {
+    use std::sync::Mutex;
+
+    use tracing::Instrument as _;
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[derive(Clone, Default)]
+    struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+    struct GuardWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for GuardWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufferWriter {
+        type Writer = GuardWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            GuardWriter(Arc::clone(&self.0))
+        }
+    }
+
+    let captured = BufferWriter::default();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(captured.clone()),
+    );
+    // Keep a second live `Dispatch` so `tracing-core` disables its `JustOne` fast path and
+    // re-evaluates static callsite interest under this test's scoped subscriber.
+    let _multi_dispatch_guard =
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let dispatch = tracing::Dispatch::new(subscriber);
+
+    let tmp_root = tempfile::tempdir().unwrap();
+    let missing_dir = tmp_root.path().join("does-not-exist-dir");
+    let missing_file = tmp_root.path().join("does-not-exist-file");
+
+    async move {
+        let span = tracing::info_span!(
+            "grpc_rpc",
+            request_id = %"spill-span-req-1",
+            grpc_path = %"/commit_cloud.backend.BackendService/WriteFileStream",
+        );
+        assert!(span.id().is_some(), "grpc_rpc span must be enabled");
+
+        async move {
+            let sem = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = sem.acquire_owned().await.unwrap();
+            let spill_err = create_spill_file(Some(missing_dir), permit)
+                .await
+                .err()
+                .expect("nonexistent spill dir should fail and emit an error log");
+            assert_eq!(spill_err.code(), tonic::Code::Internal);
+
+            let hash_err = compute_git_blob_hash_from_file(missing_file, 16)
+                .await
+                .expect_err("nonexistent spilled file should fail and emit an error log");
+            assert_eq!(hash_err.code(), tonic::Code::Internal);
+        }
+        .instrument(span)
+        .await;
+    }
+    .with_subscriber(dispatch)
+    .await;
+
+    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    for expected_msg in [
+        "Failed to create upload spill file",
+        "Failed to open spilled upload file",
+    ] {
+        let line = logs
+            .lines()
+            .find(|l| l.contains(expected_msg))
+            .unwrap_or_else(|| panic!("missing `{expected_msg}` log in:\n{logs}"));
+        assert!(
+            line.contains("grpc_rpc")
+                && line.contains("request_id=spill-span-req-1")
+                && line.contains("grpc_path=/commit_cloud.backend.BackendService/WriteFileStream"),
+            "blocking task log `{expected_msg}` missing grpc_rpc span fields: {line}"
+        );
+    }
+}

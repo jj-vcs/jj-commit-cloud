@@ -16,26 +16,26 @@
 //! tree merge algebra against [`CompositeStore`].
 //!
 //! # Authority and Crash-Safety Ordering
-//! `reconcile_repo_op_heads_proto` resolves `project_id` once per attempt alongside `heads` and
+//! `reconcile_repo_op_heads_proto` resolves `project_id` once per attempt alongside `heads`,
 //! pins all adapters (`ServerBackend`, `ServerOpStore`, `ServerOpHeadsStore`, `ServerIndex`,
-//! `ServerIndexStore`) to that `project_id`, writing the merged `View` and `Operation`
-//! through project-pinned `*_for_project` calls before atomically swapping the validated
-//! head snapshot via [`ServerOpHeadsStore::with_expected_heads_for_project`] CAS.
+//! `ServerIndexStore`) to it, and writes the merged `View` and `Operation` via project-pinned
+//! `*_for_project` calls before atomically swapping the validated head snapshot via
+//! [`ServerOpHeadsStore::with_expected_heads_for_project`] CAS.
 //!
 //! # Concurrency and Merge Invariants
-//! In-process callers targeting the same `repo_id` serialize behind a per-repository owned
-//! async mutex guard moved into the worker so RPC cancellation never unlocks `repo_id` early,
-//! while cross-process writers retry [`StoreError::CasConflict`] through rewrite-safety checks.
-//! Divergent rewrites, abandons, missing `commit_predecessors`, walks exceeding safety caps, or
-//! [`ReconcileRepoMode::Bypass`] on divergent heads fail closed with
-//! `client_resolution_required = true`. [`ReconcileRepoMode::Quarantine`] fails closed before
-//! store reads or locks with non-retryable `FAILED_PRECONDITION` to shed load during storms.
+//! In-process callers per `repo_id` serialize behind an owned async mutex guard moved into the
+//! worker so RPC cancellation never unlocks `repo_id` early; cross-process writers retry
+//! [`StoreError::CasConflict`] through rewrite-safety checks. Divergent rewrites, abandons,
+//! missing `commit_predecessors`, walks exceeding caps, or [`ReconcileRepoMode::Bypass`] on
+//! divergent heads fail closed (`client_resolution_required = true`).
+//! [`ReconcileRepoMode::Quarantine`] fails closed before reads or locks with non-retryable
+//! `FAILED_PRECONDITION`.
 //!
 //! # Cross-Process and RPC Boundaries
-//! Runs `RepoLoader::load_at_head()` (`!Send` due to `dyn Repo`) via `pollster::block_on` on a
-//! dedicated OS thread bounded by [`DEFAULT_MAX_CONCURRENT_RECONCILES`] and entered into the
-//! Tokio runtime so inner `spawn_blocking` storage calls (such as SQLite) never deadlock the
-//! blocking pool, preserving typed [`StoreError`] statuses with bounded exponential backoff.
+//! Runs `!Send` `RepoLoader::load_at_head()` via `pollster::block_on` on a dedicated OS thread
+//! bounded by [`DEFAULT_MAX_CONCURRENT_RECONCILES`] and entered into Tokio so `spawn_blocking`
+//! stores (e.g. SQLite) never deadlock. Propagates [`crate::resilience::current_rpc_deadline`],
+//! preserves typed [`StoreError`] statuses, and bounds transient backoff to the caller deadline.
 
 #![allow(elided_lifetimes_in_paths)]
 
@@ -259,6 +259,7 @@ pub async fn reconcile_repo_op_heads_proto_with_policy_and_metrics(
         IndexWalkLimits::default(),
         MAX_OP_WALK_VISITED,
         GLOBAL_RECONCILE_SLOTS.clone(),
+        metrics,
     )
     .await
     {
@@ -348,6 +349,7 @@ async fn reconcile_repo_op_heads_with_slots(
         walk_limits,
         max_op_walk_visited,
         reconcile_slots,
+        None,
     )
     .await
     {
@@ -369,6 +371,7 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
     walk_limits: IndexWalkLimits,
     max_op_walk_visited: usize,
     reconcile_slots: Arc<tokio::sync::Semaphore>,
+    metrics: Option<&crate::metrics::ServerMetrics>,
 ) -> Result<ReconcileOutcome, ReconcilePolicyError> {
     const MAX_RETRIES: usize = 6;
     const BASE_BACKOFF_MS: u64 = 20;
@@ -377,6 +380,12 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
     // Shed load before touching MetadataStore when a thrashing repository is quarantined.
     check_quarantine(kill_switch, repo_id, None)?;
 
+    if crate::resilience::remaining_rpc_deadline().is_some_and(|rem| rem.is_zero()) {
+        return Err(StoreError::DeadlineExceeded(
+            "gRPC deadline expired before op-head reconciliation".to_string(),
+        )
+        .into());
+    }
     // Fast path when heads are already converged (single atomic project + op_heads lookup);
     // Quarantine still fails closed first.
     let (_, initial_heads) = store.get_repo_project_and_op_heads(repo_id).await?;
@@ -399,12 +408,35 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
     // never starve other repositories, and moving `repo_guard` into the worker prevents RPC
     // cancellation from unlocking `repo_id` while the worker is still running.
     let repo_lock = repo_reconcile_mutex(repo_id);
-    let mut repo_guard = repo_lock.lock_owned().await;
+    let mut repo_guard = match crate::resilience::remaining_rpc_deadline() {
+        Some(rem) if rem.is_zero() => {
+            return Err(StoreError::DeadlineExceeded(
+                "gRPC deadline expired waiting for reconciliation lock".to_string(),
+            )
+            .into());
+        }
+        Some(rem) => match tokio::time::timeout(rem, repo_lock.lock_owned()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(StoreError::DeadlineExceeded(
+                    "gRPC deadline exceeded waiting for reconciliation lock".to_string(),
+                )
+                .into());
+            }
+        },
+        None => repo_lock.lock_owned().await,
+    };
 
     let mut attempt = 0usize;
     loop {
         check_quarantine(kill_switch, repo_id, Some(attempt))?;
 
+        if crate::resilience::remaining_rpc_deadline().is_some_and(|rem| rem.is_zero()) {
+            return Err(StoreError::DeadlineExceeded(
+                "gRPC deadline expired before op-head reconciliation attempt".to_string(),
+            )
+            .into());
+        }
         let (project_id, heads) = store.get_repo_project_and_op_heads(repo_id).await?;
         let mode = check_quarantine(kill_switch, repo_id, Some(attempt))?;
         if heads.len() <= 1 {
@@ -422,6 +454,13 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
         let store_clone = store.clone();
         let repo_id_owned = repo_id.to_string();
         let project_id_owned = project_id.clone();
+        // Propagate the caller's `RPC_DEADLINE` and `RPC_METRICS` into the dedicated OS worker
+        // thread so Spanner/PostgreSQL/SQLite calls inside
+        // `ServerOpStore`/`ServerBackend`/`ServerOpHeadsStore` inherit them.
+        let rpc_deadline = crate::resilience::current_rpc_deadline();
+        let rpc_metrics = metrics
+            .cloned()
+            .or_else(crate::resilience::current_rpc_metrics);
 
         let global_permit = match acquire_reconcile_slot(&reconcile_slots).await {
             Ok(permit) => permit,
@@ -439,81 +478,115 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
         }
 
         let worker_outcome =
-            spawn_reconcile_worker_with_permit(global_permit, repo_guard, move || {
-                pollster::block_on(async move {
-                    let op_walk_budget = OpWalkBudget::new(max_op_walk_visited);
-                    let op_store: Arc<dyn OpStore> =
-                        Arc::new(ServerOpStore::with_project_id_and_budget_verified(
-                            store_clone.clone(),
-                            repo_id_owned.clone(),
-                            project_id_owned.clone(),
-                            op_walk_budget,
-                        ));
-                    let walk_budget = IndexWalkBudget::new(walk_limits);
-                    let index = ServerIndex::with_budget_and_project(
-                        store_clone.clone(),
-                        repo_id_owned.clone(),
-                        project_id_owned.clone(),
-                        walk_budget,
-                    );
-                    if requires_client_rewrite_resolution(
-                        &store_clone,
-                        &repo_id_owned,
-                        &project_id_owned,
-                        &op_store,
-                        &index,
-                        &heads,
-                        max_op_walk_visited,
-                    )
-                    .await?
-                    {
-                        return Ok(None);
-                    }
+            spawn_reconcile_worker_with_permit(global_permit, repo_guard, metrics, move || {
+                pollster::block_on(crate::resilience::with_rpc_context(
+                    rpc_deadline,
+                    rpc_metrics,
+                    async move {
+                        let work = async move {
+                            let op_walk_budget = OpWalkBudget::new(max_op_walk_visited);
+                            let op_store: Arc<dyn OpStore> =
+                                Arc::new(ServerOpStore::with_project_id_and_budget_verified(
+                                    store_clone.clone(),
+                                    repo_id_owned.clone(),
+                                    project_id_owned.clone(),
+                                    op_walk_budget,
+                                ));
+                            let walk_budget = IndexWalkBudget::new(walk_limits);
+                            let index = ServerIndex::with_budget_and_project(
+                                store_clone.clone(),
+                                repo_id_owned.clone(),
+                                project_id_owned.clone(),
+                                walk_budget,
+                            );
+                            if requires_client_rewrite_resolution(
+                                &store_clone,
+                                &repo_id_owned,
+                                &project_id_owned,
+                                &op_store,
+                                &index,
+                                &heads,
+                                max_op_walk_visited,
+                            )
+                            .await?
+                            {
+                                return Ok(None);
+                            }
 
-                    let (ref user_settings, ref merge_options) = *RECONCILER_ENV;
-                    let signer =
-                        signer_from_settings(user_settings).map_err(|e| ReconcileError {
-                            status: tonic::Status::internal(format!(
-                                "failed to initialize signer: {e}"
-                            )),
-                            transient: false,
-                        })?;
-                    let index_store = Arc::new(ServerIndexStore::from_index(index));
-                    let submodule_store = Arc::new(ServerSubmoduleStore);
+                            let (ref user_settings, ref merge_options) = *RECONCILER_ENV;
+                            let signer = signer_from_settings(user_settings).map_err(|e| {
+                                tracing::error!(
+                                    error = %e,
+                                    "Failed to initialize op-head reconciliation signer"
+                                );
+                                ReconcileError {
+                                    status: tonic::Status::internal("internal server error"),
+                                    transient: false,
+                                }
+                            })?;
+                            let index_store = Arc::new(ServerIndexStore::from_index(index));
+                            let submodule_store = Arc::new(ServerSubmoduleStore);
 
-                    let server_backend = Box::new(ServerBackend::with_project(
-                        store_clone.clone(),
-                        repo_id_owned.clone(),
-                        project_id_owned.clone(),
-                    ));
-                    let jj_store = JjStore::new(server_backend, signer, merge_options.clone());
-                    // Pin both `project_id` and the validated `heads` snapshot so
-                    // `RepoLoader::load_at_head()` merges strictly within `project_id` and atomically
-                    // CAS-swaps the full snapshot via `compare_and_swap_op_heads_for_project`.
-                    let op_heads_store: Arc<dyn OpHeadsStore> =
-                        Arc::new(ServerOpHeadsStore::with_expected_heads_for_project(
-                            store_clone,
-                            repo_id_owned,
-                            project_id_owned,
-                            heads,
-                        ));
+                            let server_backend = Box::new(ServerBackend::with_project(
+                                store_clone.clone(),
+                                repo_id_owned.clone(),
+                                project_id_owned.clone(),
+                            ));
+                            let jj_store =
+                                JjStore::new(server_backend, signer, merge_options.clone());
+                            // Pin both `project_id` and the validated `heads` snapshot so
+                            // `RepoLoader::load_at_head()` merges strictly within `project_id` and
+                            // atomically CAS-swaps the full snapshot via
+                            // `compare_and_swap_op_heads_for_project`.
+                            let op_heads_store: Arc<dyn OpHeadsStore> =
+                                Arc::new(ServerOpHeadsStore::with_expected_heads_for_project(
+                                    store_clone,
+                                    repo_id_owned,
+                                    project_id_owned,
+                                    heads,
+                                ));
 
-                    let repo_loader = RepoLoader::new(
-                        user_settings.clone(),
-                        jj_store,
-                        Arc::new(ServerWorkspaceStore),
-                        op_store,
-                        op_heads_store,
-                        index_store,
-                        submodule_store,
-                    );
+                            let repo_loader = RepoLoader::new(
+                                user_settings.clone(),
+                                jj_store,
+                                Arc::new(ServerWorkspaceStore),
+                                op_store,
+                                op_heads_store,
+                                index_store,
+                                submodule_store,
+                            );
 
-                    match repo_loader.load_at_head(None).await {
-                        Ok(repo) => Ok(Some(repo.op_id().as_bytes().to_vec())),
-                        Err(err) if is_walk_budget_exceeded_in_repo_loader(&err) => Ok(None),
-                        Err(err) => Err(ReconcileError::from_repo_loader(err)),
-                    }
-                })
+                            match repo_loader.load_at_head(None).await {
+                                Ok(repo) => Ok(Some(repo.op_id().as_bytes().to_vec())),
+                                Err(err) if is_walk_budget_exceeded_in_repo_loader(&err) => {
+                                    Ok(None)
+                                }
+                                Err(err) => Err(ReconcileError::from_repo_loader(err)),
+                            }
+                        };
+
+                        // Bound the worker future itself by the active RPC deadline so CPU-heavy or
+                        // Memory/SQLite walks also abort promptly when the caller's budget elapses.
+                        match crate::resilience::remaining_rpc_deadline() {
+                            Some(rem) if rem.is_zero() => {
+                                Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                                    "gRPC deadline expired before op-head reconciliation worker"
+                                        .to_string(),
+                                )))
+                            }
+                            Some(rem) => match tokio::time::timeout(rem, work).await {
+                                Ok(res) => res,
+                                Err(_) => {
+                                    Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                                        "gRPC deadline exceeded during op-head reconciliation"
+                                            .to_string(),
+                                    )))
+                                }
+                            },
+                            None => work.await,
+                        }
+                    },
+                ))
             })
             .await;
 
@@ -563,15 +636,25 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
                     )?));
                 }
                 if attempt + 1 < MAX_RETRIES && err.transient {
+                    let jitter = rand::random::<u64>() % MAX_JITTER_MS;
+                    let sleep_ms = (BASE_BACKOFF_MS << attempt.min(5)) + jitter;
+                    let sleep_dur = Duration::from_millis(sleep_ms);
+                    if let Some(rem) = crate::resilience::remaining_rpc_deadline()
+                        && rem <= sleep_dur
+                    {
+                        return Err(StoreError::DeadlineExceeded(
+                            "gRPC deadline insufficient for op-head reconciliation retry backoff"
+                                .to_string(),
+                        )
+                        .into());
+                    }
                     tracing::warn!(
                         repo_id = %repo_id,
                         attempt = attempt + 1,
                         error = %err.status,
                         "Transient op-head reconciliation failure; retrying"
                     );
-                    let jitter = rand::random::<u64>() % MAX_JITTER_MS;
-                    let sleep_ms = (BASE_BACKOFF_MS << attempt.min(5)) + jitter;
-                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    tokio::time::sleep(sleep_dur).await;
                     attempt += 1;
                 } else {
                     return Err(ReconcilePolicyError::Other(err.status));
@@ -584,20 +667,39 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
 async fn acquire_reconcile_slot(
     reconcile_slots: &Arc<tokio::sync::Semaphore>,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, ReconcileError> {
-    reconcile_slots
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ReconcileError {
-            transient: false,
-            status: tonic::Status::internal("reconciliation concurrency limiter closed"),
-        })
+    match crate::resilience::remaining_rpc_deadline() {
+        Some(rem) if rem.is_zero() => {
+            Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                "gRPC deadline expired waiting for reconciliation worker slot".to_string(),
+            )))
+        }
+        Some(rem) => match tokio::time::timeout(rem, reconcile_slots.clone().acquire_owned()).await
+        {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(ReconcileError {
+                transient: false,
+                status: tonic::Status::internal("reconciliation concurrency limiter closed"),
+            }),
+            Err(_) => Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                "gRPC deadline exceeded waiting for reconciliation worker slot".to_string(),
+            ))),
+        },
+        None => reconcile_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ReconcileError {
+                transient: false,
+                status: tonic::Status::internal("reconciliation concurrency limiter closed"),
+            }),
+    }
 }
 
 #[cfg(test)]
-async fn spawn_reconcile_worker<T, F>(
+async fn spawn_reconcile_worker_with_metrics<T, F>(
     reconcile_slots: &Arc<tokio::sync::Semaphore>,
     repo_guard: tokio::sync::OwnedMutexGuard<()>,
+    metrics: Option<&crate::metrics::ServerMetrics>,
     work: F,
 ) -> Result<(Result<T, ReconcileError>, tokio::sync::OwnedMutexGuard<()>), ReconcileError>
 where
@@ -605,12 +707,13 @@ where
     F: FnOnce() -> Result<T, ReconcileError> + Send + 'static,
 {
     let global_permit = acquire_reconcile_slot(reconcile_slots).await?;
-    spawn_reconcile_worker_with_permit(global_permit, repo_guard, work).await
+    spawn_reconcile_worker_with_permit(global_permit, repo_guard, metrics, work).await
 }
 
 async fn spawn_reconcile_worker_with_permit<T, F>(
     global_permit: tokio::sync::OwnedSemaphorePermit,
     repo_guard: tokio::sync::OwnedMutexGuard<()>,
+    metrics: Option<&crate::metrics::ServerMetrics>,
     work: F,
 ) -> Result<(Result<T, ReconcileError>, tokio::sync::OwnedMutexGuard<()>), ReconcileError>
 where
@@ -618,12 +721,19 @@ where
     F: FnOnce() -> Result<T, ReconcileError> + Send + 'static,
 {
     let rt = tokio::runtime::Handle::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let span = tracing::Span::current();
+    let panic_metrics = metrics
+        .cloned()
+        .or_else(crate::resilience::current_rpc_metrics);
     let (tx, rx) = tokio::sync::oneshot::channel();
     // Run the `!Send` `jj_lib` walk on a bounded OS thread outside Tokio's blocking pool so
     // inner `spawn_blocking` storage calls (e.g. SQLite) can never exhaust or deadlock the pool.
     if let Err(err) = std::thread::Builder::new()
         .name("jj-cc-reconcile".to_string())
         .spawn(move || {
+            let _dispatch = tracing::dispatcher::set_default(&dispatch);
+            let _entered = span.enter();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let _enter = rt.enter();
                 work()
@@ -640,7 +750,14 @@ where
                         let _ = tx.send(Ok((res, repo_guard)));
                     }
                 }
-                Err(_) => {
+                Err(payload) => {
+                    let summary = crate::resilience::extract_panic_summary(&*payload);
+                    tracing::error!(
+                        context = "reconciliation worker",
+                        panic_summary = %summary,
+                        "Caught panic in reconciliation worker thread"
+                    );
+                    crate::resilience::record_panic_with_fallback(panic_metrics.as_ref());
                     drop(global_permit);
                     drop(repo_guard);
                     let _ = tx.send(Err(ReconcileError {
@@ -651,11 +768,13 @@ where
             }
         })
     {
+        tracing::error!(
+            error = %err,
+            "Failed to spawn reconciliation worker thread"
+        );
         return Err(ReconcileError {
             transient: false,
-            status: tonic::Status::internal(format!(
-                "failed to spawn reconciliation worker thread: {err}"
-            )),
+            status: tonic::Status::internal("failed to spawn reconciliation worker thread"),
         });
     }
     run_reconcile_join(rx).await
@@ -664,14 +783,34 @@ where
 async fn run_reconcile_join<T>(
     rx: tokio::sync::oneshot::Receiver<Result<T, ReconcileError>>,
 ) -> Result<T, ReconcileError> {
-    match rx.await {
+    let recv_res = match crate::resilience::remaining_rpc_deadline() {
+        Some(rem) if rem.is_zero() => {
+            return Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                "gRPC deadline expired waiting for reconciliation worker".to_string(),
+            )));
+        }
+        Some(rem) => match tokio::time::timeout(rem, rx).await {
+            Ok(res) => res,
+            Err(_) => {
+                return Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                    "gRPC deadline exceeded waiting for reconciliation worker".to_string(),
+                )));
+            }
+        },
+        None => rx.await,
+    };
+    match recv_res {
         Ok(res) => res,
-        Err(_) => Err(ReconcileError {
-            transient: false,
-            status: tonic::Status::internal(
-                "reconciliation worker failed: channel closed before completing",
-            ),
-        }),
+        Err(_) => {
+            tracing::warn!(
+                context = "reconciliation worker",
+                "Reconciliation worker channel closed before completing"
+            );
+            Err(ReconcileError {
+                transient: false,
+                status: tonic::Status::cancelled("reconciliation worker cancelled"),
+            })
+        }
     }
 }
 
@@ -699,6 +838,11 @@ async fn collect_exclusive_commits(
     let mut visited = HashSet::new();
     let mut exclusive = HashMap::new();
     while let Some(cid) = stack.pop() {
+        if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
+            return Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                "gRPC deadline expired during op-head commit ancestry walk".to_string(),
+            )));
+        }
         if !visited.insert(cid.clone()) {
             continue;
         }
@@ -710,6 +854,11 @@ async fn collect_exclusive_commits(
         }
         let mut in_unwanted = false;
         for u in newly_added_unwanted.iter().chain(unchanged_unwanted.iter()) {
+            if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
+                return Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                    "gRPC deadline expired during op-head commit ancestry walk".to_string(),
+                )));
+            }
             match index.is_ancestor(&cid, u).await {
                 Ok(true) => {
                     in_unwanted = true;
@@ -827,6 +976,11 @@ async fn fetch_op_bounded(
     visited_count: &mut usize,
     max_visited: usize,
 ) -> Result<Option<JjOperation>, ReconcileError> {
+    if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
+        return Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+            "gRPC deadline expired during op-head operation walk".to_string(),
+        )));
+    }
     if let Some(op) = ops.get(id) {
         return Ok(Some(op.clone()));
     }
@@ -1479,6 +1633,11 @@ async fn requires_client_rewrite_resolution(
 
     for i in 0..filtered_vec.len() {
         for j in (i + 1)..filtered_vec.len() {
+            if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
+                return Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                    "gRPC deadline expired during op-head rewrite analysis".to_string(),
+                )));
+            }
             // Evaluate operations exclusive to each branch relative to the other (`::H_i ~ ::H_j`
             // and `::H_j ~ ::H_i`) alongside their closest common ancestors in a single bounded
             // timestamp-independent BFS so skewed timestamps or deep histories cannot blow up.
@@ -1493,7 +1652,6 @@ async fn requires_client_rewrite_resolution(
             else {
                 return Ok(true);
             };
-
             let mut pair_base_views = Vec::with_capacity(pair_base_ops.len());
             for b in &pair_base_ops {
                 let view = match b.view().await {

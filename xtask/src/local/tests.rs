@@ -266,6 +266,8 @@ fn sanitize_server_env_marks_all_server_vars_removed() {
         "K_SERVICE",
         "RECONCILE_BYPASS_REPOS",
         "RECONCILE_QUARANTINE_REPOS",
+        "DEFAULT_RPC_TIMEOUT_SECS",
+        "DEFAULT_STREAM_RPC_TIMEOUT_SECS",
     ] {
         assert!(
             removed.contains(OsStr::new(required)),

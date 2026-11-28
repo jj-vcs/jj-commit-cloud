@@ -61,6 +61,11 @@ package commit_cloud.backend;
 // - `RESOURCE_EXHAUSTED`: `WriteFileStream` upload exceeds the server's maximum
 //   blob size (512 MiB).
 // - `DATA_LOSS`: Stored symlink bytes are not valid UTF-8 or contain NUL bytes.
+// - `DEADLINE_EXCEEDED`: Request exceeded the client's `grpc-timeout` or the
+//   server's default RPC deadline. On mutating RPCs, the outcome is unknown
+//   (the write may still have committed); check state or safely retry
+//   idempotent RPCs (`RegisterProject`, `RegisterRepository`,
+//   `DeleteRepository`, and content-addressed object writes).
 // - `UNAVAILABLE`: Transient storage, authentication backend (OIDC discovery/
 //   JWKS or Kubernetes `TokenReview`), or backend unavailability (including
 //   `DeleteRepository` exceeding its per-call batch cap under sustained

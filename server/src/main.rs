@@ -24,13 +24,13 @@
 //! are configured without local peer blob directories.
 //!
 //! # Security and Network Boundaries
-//! Wires [`ServerAuthLayer`] from optional static Bearer tokens (`--auth-token` /
-//! `--auth-token-file`, scrubbed after building [`BearerAuthInterceptor`]), OIDC JWT
-//! verification (`--auth-oidc-*`, with optional `--auth-enforce-actor-repo-suffix`), and
-//! Kubernetes `TokenReview` (`--auth-k8s-*`). Fails closed on empty or partial auth specs
-//! and unauthenticated non-loopback binds (unless `--allow-unauthenticated`), while keeping
-//! gRPC health probes and optional HTTP `--metrics-listen` (`/healthz`, `/statz`, `/metrics`)
-//! open for readiness checks and telemetry scraping.
+//! Wires [`ResilienceLayer`] outermost (panic unwind, `grpc-message` sanitization,
+//! `x-request-id` correlation, and client/server-default deadline propagation) outside
+//! [`MetricsLayer`] and [`ServerAuthLayer`] (static Bearer tokens, OIDC JWT verification,
+//! Kubernetes `TokenReview`). Fails closed on empty or partial auth specs and
+//! unauthenticated non-loopback binds (unless `--allow-unauthenticated`), while keeping
+//! gRPC health probes and optional HTTP `--metrics-listen` (`/healthz`, `/statz`,
+//! `/metrics`) open for readiness and scraping.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -56,6 +56,9 @@ use jj_commit_cloud_server::backend::{
 use jj_commit_cloud_server::metrics::{MetricsLayer, ServerMetrics, bind_and_serve_metrics};
 use jj_commit_cloud_server::op_store::CommitCloudOpStoreService;
 use jj_commit_cloud_server::reconcile_op_heads::ReconcileKillSwitch;
+use jj_commit_cloud_server::resilience::{
+    DEFAULT_RPC_TIMEOUT_SECS, DEFAULT_STREAM_RPC_TIMEOUT_SECS, ResilienceLayer,
+};
 use jj_commit_cloud_server::store::gcsblob::{normalize_bucket_identifiers, validate_gcs_endpoint};
 use jj_commit_cloud_server::store::postgresstore::postgres_url_has_password;
 use jj_commit_cloud_server::store::s3blob::{
@@ -486,6 +489,25 @@ struct Args {
     /// restart). Applied at startup; live reload / runtime toggling is planned for a follow-up
     #[arg(long, env = "RECONCILE_QUARANTINE_REPOS", value_delimiter = ',')]
     reconcile_quarantine_repos: Vec<String>,
+
+    /// Default server-side deadline in seconds for unary gRPC RPCs when the client does not
+    /// supply a shorter `grpc-timeout` (`0` disables the server default)
+    #[arg(
+        long,
+        env = "DEFAULT_RPC_TIMEOUT_SECS",
+        default_value_t = DEFAULT_RPC_TIMEOUT_SECS
+    )]
+    default_rpc_timeout_secs: u64,
+
+    /// Default server-side deadline in seconds for streaming gRPC RPCs (`ReadFile` and
+    /// `WriteFileStream`) when the client does not supply a shorter `grpc-timeout` (`0`
+    /// disables the server default)
+    #[arg(
+        long,
+        env = "DEFAULT_STREAM_RPC_TIMEOUT_SECS",
+        default_value_t = DEFAULT_STREAM_RPC_TIMEOUT_SECS
+    )]
+    default_stream_rpc_timeout_secs: u64,
 }
 
 fn build_reconcile_kill_switch(args: &Args) -> Result<ReconcileKillSwitch, String> {
@@ -1704,8 +1726,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let workspace_service =
         CommitCloudWorkspaceService::with_authorized_store(authorizer, metrics.clone());
 
+    let default_rpc_timeout = (args.default_rpc_timeout_secs > 0)
+        .then(|| Duration::from_secs(args.default_rpc_timeout_secs));
+    let default_stream_rpc_timeout = (args.default_stream_rpc_timeout_secs > 0)
+        .then(|| Duration::from_secs(args.default_stream_rpc_timeout_secs));
+
+    // Layer ordering (outermost -> innermost):
+    // 1. `ResilienceLayer`: catches panics across metrics, auth, and handlers, attaches
+    //    `x-request-id` correlation spans/headers, enforces server default and client
+    //    `grpc-timeout` deadlines via `RPC_DEADLINE` (leaving `Server::builder().timeout(...)`
+    //    unset so Tonic's outer `GrpcTimeout` never races server defaults with `CANCELLED`),
+    //    fails fast on already-expired deadlines before auth/DB work, and sanitizes every
+    //    outgoing `grpc-message` header.
+    // 2. `MetricsLayer`: measures authenticated RPC latency while ignoring health probes and
+    //    `UNAUTHENTICATED` rejections returned by `ServerAuthLayer`.
+    // 3. `ServerAuthLayer`: validates credentials and injects `CallerIdentity` before services.
     Server::builder()
         .http2_max_header_list_size(64 * 1024)
+        .layer(
+            ResilienceLayer::new(metrics.clone())
+                .with_default_timeouts(default_rpc_timeout, default_stream_rpc_timeout),
+        )
         .layer(MetricsLayer::new(metrics))
         .layer(auth_layer)
         .add_service(health_service)
@@ -3054,5 +3095,30 @@ mod tests {
                 && normalized.contains("inherits the override until restart"),
             "CLI help must document Quarantine outage semantics and repo_id matching:\n{help}"
         );
+    }
+
+    #[test]
+    fn test_cli_default_rpc_timeout_flags_defaults_overrides_and_zero_disable() {
+        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        assert_eq!(default_args.default_rpc_timeout_secs, 60);
+        assert_eq!(default_args.default_stream_rpc_timeout_secs, 600);
+
+        let custom_args = Args::try_parse_from([
+            "jj-cc-server",
+            "--default-rpc-timeout-secs=15",
+            "--default-stream-rpc-timeout-secs=900",
+        ])
+        .unwrap();
+        assert_eq!(custom_args.default_rpc_timeout_secs, 15);
+        assert_eq!(custom_args.default_stream_rpc_timeout_secs, 900);
+
+        let disabled_args = Args::try_parse_from([
+            "jj-cc-server",
+            "--default-rpc-timeout-secs=0",
+            "--default-stream-rpc-timeout-secs=0",
+        ])
+        .unwrap();
+        assert_eq!(disabled_args.default_rpc_timeout_secs, 0);
+        assert_eq!(disabled_args.default_stream_rpc_timeout_secs, 0);
     }
 }

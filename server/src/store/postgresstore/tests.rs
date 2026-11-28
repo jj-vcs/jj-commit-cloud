@@ -1275,6 +1275,7 @@ fn retryable_sqlstate_detects_serialization_and_deadlock_only() {
     assert!(!is_retryable_sqlstate(&SqlState::UNIQUE_VIOLATION));
     assert!(!is_retryable_sqlstate(&SqlState::FOREIGN_KEY_VIOLATION));
     assert!(!is_retryable_sqlstate(&SqlState::INVALID_PASSWORD));
+    assert!(!is_retryable_sqlstate(&SqlState::QUERY_CANCELED));
 
     // Session timeout SQLSTATEs (`statement_timeout`, `lock_timeout`,
     // `idle_in_transaction_session_timeout`) must map to retryable `StoreError::Unavailable`,
@@ -1357,7 +1358,79 @@ fn retryable_sqlstate_detects_serialization_and_deadlock_only() {
         map_sqlstate(&SqlState::TOO_MANY_CONNECTIONS, "busy".to_string()),
         Some(StoreError::ResourceExhausted(_))
     ));
+    let invalid_arg = map_sqlstate(
+        &SqlState::INVALID_TEXT_REPRESENTATION,
+        "invalid input syntax for type bytea: \"secret\"".to_string(),
+    )
+    .expect("INVALID_TEXT_REPRESENTATION must map explicitly");
+    assert!(matches!(invalid_arg, StoreError::InvalidArgument(_)));
+    assert!(
+        !invalid_arg.to_string().contains("secret"),
+        "InvalidArgument must redact raw PostgreSQL error details: {invalid_arg}"
+    );
     assert!(map_sqlstate(&SqlState::UNIQUE_VIOLATION, "dup".to_string()).is_none());
+}
+
+#[test]
+fn pg_statement_timeout_ms_clamps_submillisecond_and_upper_bounds() {
+    assert_eq!(pg_statement_timeout_ms(Duration::from_nanos(1)), 1);
+    assert_eq!(pg_statement_timeout_ms(Duration::from_micros(999)), 1);
+    assert_eq!(pg_statement_timeout_ms(Duration::from_millis(1)), 1);
+    assert_eq!(pg_statement_timeout_ms(Duration::from_millis(2500)), 2500);
+    assert_eq!(
+        pg_statement_timeout_ms(Duration::from_secs(60 * 60 * 24 * 365)),
+        i32::MAX as u64
+    );
+}
+
+#[test]
+fn classify_query_canceled_distinguishes_rpc_deadline_from_session_timeout_and_operator_cancel() {
+    // Session default 60s `statement_timeout` without an expired RPC deadline or tightened local
+    // RPC timeout stays retryable `Unavailable`.
+    assert!(matches!(
+        classify_query_canceled(
+            "canceling statement due to statement timeout".into(),
+            false,
+            false
+        ),
+        StoreError::Unavailable(_)
+    ));
+    // A tightened per-tx RPC `SET LOCAL statement_timeout` firing just ahead of the client timer
+    // maps to `DeadlineExceeded`.
+    assert!(matches!(
+        classify_query_canceled(
+            "canceling statement due to statement timeout".into(),
+            false,
+            true
+        ),
+        StoreError::DeadlineExceeded(_)
+    ));
+    // Any `QUERY_CANCELED` once the caller's RPC deadline has expired maps to `DeadlineExceeded`.
+    assert!(matches!(
+        classify_query_canceled(
+            "canceling statement due to user request".into(),
+            true,
+            false
+        ),
+        StoreError::DeadlineExceeded(_)
+    ));
+    // An operator cancel while the RPC deadline is absent or still active stays `Unavailable`.
+    assert!(matches!(
+        classify_query_canceled(
+            "canceling statement due to user request".into(),
+            false,
+            true
+        ),
+        StoreError::Unavailable(_)
+    ));
+    assert!(matches!(
+        classify_query_canceled(
+            "canceling statement due to user request".into(),
+            false,
+            false
+        ),
+        StoreError::Unavailable(_)
+    ));
 }
 
 #[test]
@@ -2654,4 +2727,244 @@ fn postgres_schema_relation_parser_handles_sql_syntax_and_rejects_drift_risks() 
             "expected parser to reject {label}: {bad_ddl}"
         );
     }
+}
+
+#[tokio::test]
+async fn tx_retry_backoff_increments_counter_once_and_skips_when_deadline_aborts() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // When remaining deadline is shorter than the backoff delay, return DeadlineExceeded and
+    // leave the retry counter untouched.
+    let counter = AtomicU64::new(0);
+    let tight_deadline = std::time::Instant::now() + Duration::from_millis(1);
+    let err = crate::resilience::with_rpc_deadline(
+        Some(tight_deadline),
+        sleep_tx_retry_backoff(Some(&counter), 0),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded when backoff exceeds remaining deadline, got {err:?}"
+    );
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        0,
+        "deadline-aborted retry must not increment tx_retries"
+    );
+
+    // When sufficient deadline budget remains, sleep proceeds and increments tx_retries exactly once.
+    let ample_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    crate::resilience::with_rpc_deadline(
+        Some(ample_deadline),
+        sleep_tx_retry_backoff(Some(&counter), 0),
+    )
+    .await
+    .expect("retry backoff should succeed within ample deadline");
+    assert_eq!(
+        counter.load(Ordering::Relaxed),
+        1,
+        "successful retry backoff must increment tx_retries exactly once"
+    );
+}
+
+#[tokio::test]
+async fn bounded_cancel_request_limits_concurrency_skips_when_saturated_and_releases_permits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{Semaphore, watch};
+
+    let limiter = Arc::new(Semaphore::new(2));
+    let (release_tx, release_rx) = watch::channel(false);
+    let started = Arc::new(AtomicUsize::new(0));
+
+    // Saturate both cancel permits with stalled cancel futures.
+    for _ in 0..2 {
+        let mut rx = release_rx.clone();
+        let started_c = Arc::clone(&started);
+        assert!(spawn_bounded_cancel_request(
+            &limiter,
+            Duration::from_secs(5),
+            async move {
+                started_c.fetch_add(1, Ordering::SeqCst);
+                let _ = rx.wait_for(|&open| open).await;
+                Ok::<(), &'static str>(())
+            },
+        ));
+    }
+    assert_eq!(limiter.available_permits(), 0);
+
+    // While saturated, additional cancel requests are skipped immediately without running.
+    let skipped_ran = Arc::new(AtomicUsize::new(0));
+    let skipped_c = Arc::clone(&skipped_ran);
+    assert!(!spawn_bounded_cancel_request(
+        &limiter,
+        Duration::from_secs(5),
+        async move {
+            skipped_c.fetch_add(1, Ordering::SeqCst);
+            Ok::<(), &'static str>(())
+        },
+    ));
+    tokio::task::yield_now().await;
+    assert_eq!(skipped_ran.load(Ordering::SeqCst), 0);
+
+    // Releasing the in-flight cancels restores all permits.
+    let _ = release_tx.send(true);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while limiter.available_permits() < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(started.load(Ordering::SeqCst), 2);
+
+    // A cancel task that hits its timeout also releases its permit promptly.
+    assert!(spawn_bounded_cancel_request(
+        &limiter,
+        Duration::from_millis(30),
+        async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok::<(), &'static str>(())
+        },
+    ));
+    assert_eq!(limiter.available_permits(), 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while limiter.available_permits() < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn evict_on_incomplete_bounds_cancel_requests_on_drop_and_evicts_all_clients() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::sync::{Semaphore, watch};
+
+    const CANCEL_REQUEST_CODE: [u8; 4] = [0x04, 0xd2, 0x16, 0x2e];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel_requests = Arc::new(AtomicUsize::new(0));
+    let (release_cancel_tx, release_cancel_rx) = watch::channel(false);
+
+    let cancel_count_srv = Arc::clone(&cancel_requests);
+    let mock_pg = tokio::spawn(async move {
+        let mut next_pid = 1000i32;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let cancel_count = Arc::clone(&cancel_count_srv);
+            let mut release_rx = release_cancel_rx.clone();
+            let pid = next_pid;
+            next_pid += 1;
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 8];
+                if stream.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let msg_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                let code = [hdr[4], hdr[5], hdr[6], hdr[7]];
+                let remaining = msg_len.saturating_sub(8);
+                let mut rest = vec![0u8; remaining];
+                if remaining > 0 && stream.read_exact(&mut rest).await.is_err() {
+                    return;
+                }
+                if code == CANCEL_REQUEST_CODE {
+                    cancel_count.fetch_add(1, Ordering::SeqCst);
+                    let _ = release_rx.wait_for(|&open| open).await;
+                    return;
+                }
+                // Minimal PostgreSQL v3 startup handshake: AuthenticationOk + BackendKeyData +
+                // ReadyForQuery ('I'), then keep the socket open until client eviction closes it.
+                let mut handshake = Vec::new();
+                handshake.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+                handshake.push(b'K');
+                handshake.extend_from_slice(&12u32.to_be_bytes());
+                handshake.extend_from_slice(&pid.to_be_bytes());
+                handshake.extend_from_slice(&42i32.to_be_bytes());
+                handshake.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                if stream.write_all(&handshake).await.is_err() {
+                    return;
+                }
+                let mut buf = [0u8; 64];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut pg_cfg = tokio_postgres::Config::new();
+    pg_cfg
+        .host("127.0.0.1")
+        .port(addr.port())
+        .user("jj")
+        .dbname("jj")
+        .ssl_mode(PgSslMode::Disable);
+    let mgr = Manager::from_config(
+        pg_cfg,
+        NoTls,
+        ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        },
+    );
+    let pool = Pool::builder(mgr)
+        .max_size(4)
+        .runtime(Runtime::Tokio1)
+        .build()
+        .unwrap();
+
+    let limiter = Arc::new(Semaphore::new(2));
+    let mut guards = Vec::new();
+    for _ in 0..3 {
+        let mut guard = EvictOnIncomplete::new(
+            pool.get().await.unwrap(),
+            PgCancelTls::NoTls,
+            Arc::clone(&limiter),
+        );
+        guard.arm_cancel_on_drop();
+        guards.push(guard);
+    }
+
+    // Dropping 3 armed guards with only 2 cancel permits evicts all 3 connections from the pool
+    // while bounding concurrent out-of-band CancelRequest tasks to 2.
+    drop(guards);
+    assert_eq!(pool.status().size, 0);
+    assert_eq!(limiter.available_permits(), 0);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while cancel_requests.load(Ordering::SeqCst) < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        cancel_requests.load(Ordering::SeqCst),
+        2,
+        "saturated 3rd guard must skip spawning a CancelRequest"
+    );
+
+    // Releasing the mock cancel handler lets the 2 in-flight cancels complete and free permits.
+    let _ = release_cancel_tx.send(true);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while limiter.available_permits() < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // A subsequent armed drop acquires a freed permit and delivers a 3rd CancelRequest.
+    let mut next_guard = EvictOnIncomplete::new(
+        pool.get().await.unwrap(),
+        PgCancelTls::NoTls,
+        Arc::clone(&limiter),
+    );
+    next_guard.arm_cancel_on_drop();
+    drop(next_guard);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while cancel_requests.load(Ordering::SeqCst) < 3 || limiter.available_permits() < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    mock_pg.abort();
 }

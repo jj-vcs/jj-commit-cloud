@@ -95,6 +95,11 @@ package commit_cloud.workspace;
 // - `ABORTED`: `UpdateWorkspace` specified `expected_operation_id`, and the
 //   persisted workspace record neither matched `expected_operation_id` nor
 //   equaled the normalized target `WorkspaceState` (including `user`).
+// - `DEADLINE_EXCEEDED`: Request exceeded the client's `grpc-timeout` or the
+//   server's default RPC deadline. On mutating or CAS RPCs (`UpdateWorkspace`,
+//   `DeleteWorkspace`), the outcome is unknown (a commit may still have
+//   completed); check state (for example via `GetWorkspace`) or safely retry
+//   idempotent RPCs.
 // - `UNAVAILABLE`: Transient storage or authentication backend (OIDC
 //   discovery/JWKS or Kubernetes `TokenReview`) unavailability; callers may
 //   safely retry idempotent RPCs.

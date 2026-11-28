@@ -51,8 +51,8 @@ use tokio::io::AsyncReadExt as _;
 use super::bearer::{MAX_TOKEN_FILE_BYTES, ScrubbedToken, scrub_bytes};
 use super::{
     CallerIdentity, CallerKind, HTTP_REQUEST_TIMEOUT, MAX_AUTH_TOKEN_BYTES, MAX_HTTP_BODY_BYTES,
-    VerifiedAuth, VerifyError, build_http_client, compute_stable_caller_key, read_bounded_json,
-    validate_endpoint_url, validate_identity_text,
+    VerifiedAuth, VerifyError, build_http_client, compute_stable_caller_key,
+    effective_http_timeout, read_bounded_json, validate_endpoint_url, validate_identity_text,
 };
 
 const DEFAULT_TOKENREVIEW_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -249,6 +249,7 @@ enum TokenReviewFailure {
         detail: String,
     },
     Backend(String),
+    DeadlineExceeded(String),
 }
 
 struct TokenReviewCaches {
@@ -750,7 +751,24 @@ impl K8sTokenReviewValidator {
             }
         }
 
-        let _reload_guard = self.sa_token_reload_lock.lock().await;
+        let _reload_guard = match crate::resilience::remaining_rpc_deadline() {
+            Some(rem) if rem.is_zero() => {
+                return Err(VerifyError::DeadlineExceeded(
+                    "gRPC deadline expired waiting for ServiceAccount token reload lock"
+                        .to_string(),
+                ));
+            }
+            Some(rem) => match tokio::time::timeout(rem, self.sa_token_reload_lock.lock()).await {
+                Ok(guard) => guard,
+                Err(_) => {
+                    return Err(VerifyError::DeadlineExceeded(
+                        "gRPC deadline exceeded waiting for ServiceAccount token reload lock"
+                            .to_string(),
+                    ));
+                }
+            },
+            None => self.sa_token_reload_lock.lock().await,
+        };
         {
             let cache = self
                 .sa_token_cache
@@ -769,7 +787,24 @@ impl K8sTokenReviewValidator {
             }
         }
 
-        match read_sa_token_file_async(sa_path).await {
+        let read_res = match crate::resilience::remaining_rpc_deadline() {
+            Some(rem) if rem.is_zero() => {
+                return Err(VerifyError::DeadlineExceeded(
+                    "gRPC deadline expired reading ServiceAccount token file".to_string(),
+                ));
+            }
+            Some(rem) => match tokio::time::timeout(rem, read_sa_token_file_async(sa_path)).await {
+                Ok(res) => res,
+                Err(_) => {
+                    return Err(VerifyError::DeadlineExceeded(
+                        "gRPC deadline exceeded reading ServiceAccount token file".to_string(),
+                    ));
+                }
+            },
+            None => read_sa_token_file_async(sa_path).await,
+        };
+
+        match read_res {
             Ok(fresh_raw) => {
                 let token = Arc::new(ScrubbedToken::new(fresh_raw));
                 let mut cache = self
@@ -805,17 +840,49 @@ impl K8sTokenReviewValidator {
         payload: &TokenReviewRequest<'_>,
         sa_token: Option<&ScrubbedToken>,
     ) -> Result<reqwest::Response, VerifyError> {
-        let mut req = self.client.post(&self.endpoint_url).json(payload);
+        let timeout = effective_http_timeout(HTTP_REQUEST_TIMEOUT)?;
+        let mut req = self
+            .client
+            .post(&self.endpoint_url)
+            .timeout(timeout)
+            .json(payload);
         if let Some(sa_token) = sa_token {
             req = req.bearer_auth(sa_token.as_str());
         }
-        req.send().await.map_err(|e| {
-            VerifyError::Backend(format!("Kubernetes TokenReview request failed: {e}"))
+        let res = match tokio::time::timeout(timeout, req.send()).await {
+            Ok(res) => res,
+            Err(_) => {
+                return if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
+                    Err(VerifyError::DeadlineExceeded(
+                        "gRPC deadline exceeded during Kubernetes TokenReview request".to_string(),
+                    ))
+                } else {
+                    Err(VerifyError::Backend(
+                        "Kubernetes TokenReview request timed out".to_string(),
+                    ))
+                };
+            }
+        };
+        res.map_err(|e| {
+            if e.is_timeout()
+                && crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero())
+            {
+                VerifyError::DeadlineExceeded(
+                    "gRPC deadline exceeded during Kubernetes TokenReview request".to_string(),
+                )
+            } else {
+                VerifyError::Backend(format!("Kubernetes TokenReview request failed: {e}"))
+            }
         })
     }
 
     async fn execute_tokenreview(&self, token: &str) -> Result<CallerIdentity, TokenReviewFailure> {
-        let map_backend = |err: VerifyError| TokenReviewFailure::Backend(err.into_message());
+        let map_verify_err = |err: VerifyError| match err {
+            VerifyError::DeadlineExceeded(msg) => TokenReviewFailure::DeadlineExceeded(msg),
+            VerifyError::Backend(msg) | VerifyError::InvalidCredential(msg) => {
+                TokenReviewFailure::Backend(msg)
+            }
+        };
         let payload = TokenReviewRequest {
             api_version: "authentication.k8s.io/v1",
             kind: "TokenReview",
@@ -829,20 +896,20 @@ impl K8sTokenReviewValidator {
             let (sa_token, used_cached) = self
                 .load_sa_token(sa_path, None)
                 .await
-                .map_err(map_backend)?;
+                .map_err(map_verify_err)?;
             let first_resp = self
                 .send_tokenreview_request(&payload, Some(sa_token.as_ref()))
                 .await
-                .map_err(map_backend)?;
+                .map_err(map_verify_err)?;
             if first_resp.status() == reqwest::StatusCode::UNAUTHORIZED && used_cached {
                 let (refreshed_token, _) = self
                     .load_sa_token(sa_path, Some(&sa_token))
                     .await
-                    .map_err(map_backend)?;
+                    .map_err(map_verify_err)?;
                 if refreshed_token.as_str() != sa_token.as_str() {
                     self.send_tokenreview_request(&payload, Some(refreshed_token.as_ref()))
                         .await
-                        .map_err(map_backend)?
+                        .map_err(map_verify_err)?
                 } else {
                     first_resp
                 }
@@ -852,7 +919,7 @@ impl K8sTokenReviewValidator {
         } else {
             self.send_tokenreview_request(&payload, None)
                 .await
-                .map_err(map_backend)?
+                .map_err(map_verify_err)?
         };
 
         if !resp.status().is_success() {
@@ -865,7 +932,7 @@ impl K8sTokenReviewValidator {
         let review: TokenReviewResponse =
             read_bounded_json(resp, MAX_HTTP_BODY_BYTES, "Kubernetes TokenReview")
                 .await
-                .map_err(TokenReviewFailure::Backend)?;
+                .map_err(map_verify_err)?;
         let status = review.status.ok_or_else(|| {
             TokenReviewFailure::Backend(
                 "Kubernetes TokenReview response missing status".to_string(),
@@ -939,6 +1006,11 @@ impl K8sTokenReviewValidator {
         }
         let token_digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         loop {
+            if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
+                return Err(VerifyError::DeadlineExceeded(
+                    "gRPC deadline expired before Kubernetes TokenReview".to_string(),
+                ));
+            }
             if let Some(cached) = self.lookup_cached(&token_digest) {
                 return cached;
             }
@@ -971,7 +1043,25 @@ impl K8sTokenReviewValidator {
                         if let Some(res) = rx.borrow_and_update().clone() {
                             break Some(res);
                         }
-                        if rx.changed().await.is_err() {
+                        let changed = match crate::resilience::remaining_rpc_deadline() {
+                            Some(rem) if rem.is_zero() => {
+                                return Err(VerifyError::DeadlineExceeded(
+                                    "gRPC deadline expired waiting for coalesced TokenReview"
+                                        .to_string(),
+                                ));
+                            }
+                            Some(rem) => match tokio::time::timeout(rem, rx.changed()).await {
+                                Ok(res) => res,
+                                Err(_) => {
+                                    return Err(VerifyError::DeadlineExceeded(
+                                        "gRPC deadline exceeded waiting for coalesced TokenReview"
+                                            .to_string(),
+                                    ));
+                                }
+                            },
+                            None => rx.changed().await,
+                        };
+                        if changed.is_err() {
                             break rx.borrow_and_update().clone();
                         }
                     };
@@ -989,9 +1079,18 @@ impl K8sTokenReviewValidator {
                         return cached;
                     }
 
+                    let permit_timeout = match effective_http_timeout(self.permit_acquire_timeout) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            // Drop guard without completing so coalesced waiters with larger
+                            // deadlines promote a new leader instead of inheriting our deadline.
+                            drop(guard);
+                            return Err(err);
+                        }
+                    };
                     let review_started = Instant::now();
                     let result = match tokio::time::timeout(
-                        self.permit_acquire_timeout,
+                        permit_timeout,
                         self.in_flight_semaphore.acquire(),
                     )
                     .await
@@ -1000,9 +1099,21 @@ impl K8sTokenReviewValidator {
                         Ok(Err(_)) => Err(TokenReviewFailure::Backend(
                             "Kubernetes TokenReview concurrency semaphore closed".to_string(),
                         )),
-                        Err(_) => Err(TokenReviewFailure::Backend(
-                            "Kubernetes TokenReview concurrency queue timed out".to_string(),
-                        )),
+                        Err(_) => {
+                            if crate::resilience::remaining_rpc_deadline()
+                                .is_some_and(|r| r.is_zero())
+                            {
+                                Err(TokenReviewFailure::DeadlineExceeded(
+                                    "gRPC deadline exceeded waiting for TokenReview concurrency permit"
+                                        .to_string(),
+                                ))
+                            } else {
+                                Err(TokenReviewFailure::Backend(
+                                    "Kubernetes TokenReview concurrency queue timed out"
+                                        .to_string(),
+                                ))
+                            }
+                        }
                     };
 
                     let verified_result = match result {
@@ -1049,6 +1160,13 @@ impl K8sTokenReviewValidator {
                             // Never cache backend or transport outages negatively so recovery is
                             // immediate once the Kubernetes API server responds again.
                             Err(VerifyError::Backend(reason))
+                        }
+                        Err(TokenReviewFailure::DeadlineExceeded(reason)) => {
+                            // Drop guard without publishing a local deadline error to coalesced
+                            // waiters so they can elect a fresh leader under their own budgets,
+                            // and never cache deadline expiries negatively.
+                            drop(guard);
+                            return Err(VerifyError::DeadlineExceeded(reason));
                         }
                     };
                     guard.complete(verified_result.clone());

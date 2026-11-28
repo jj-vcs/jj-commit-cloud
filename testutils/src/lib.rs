@@ -293,6 +293,8 @@ pub const SANITIZED_SERVER_ENV_VARS: &[&str] = &[
     "K_SERVICE",
     "RECONCILE_BYPASS_REPOS",
     "RECONCILE_QUARANTINE_REPOS",
+    "DEFAULT_RPC_TIMEOUT_SECS",
+    "DEFAULT_STREAM_RPC_TIMEOUT_SECS",
 ];
 
 enum StdoutStartupError {
@@ -1201,6 +1203,8 @@ mod tests {
     fn sanitized_server_env_vars_includes_reconcile_kill_switch_vars() {
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"RECONCILE_BYPASS_REPOS"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"RECONCILE_QUARANTINE_REPOS"));
+        assert!(SANITIZED_SERVER_ENV_VARS.contains(&"DEFAULT_RPC_TIMEOUT_SECS"));
+        assert!(SANITIZED_SERVER_ENV_VARS.contains(&"DEFAULT_STREAM_RPC_TIMEOUT_SECS"));
     }
 
     #[tokio::test]

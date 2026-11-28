@@ -238,10 +238,11 @@ impl S3BlobStore {
             )
             .await?;
         let status = resp.status();
-        let body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
         if status.is_success() {
+            let _ = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
             return Ok(());
         }
+        let body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await?;
         if status == StatusCode::FORBIDDEN {
             return Err(self.map_head_bucket_forbidden_err("HEAD bucket", &body));
         }
@@ -350,7 +351,7 @@ impl S3BlobStore {
             {
                 return Ok(resp);
             }
-            sleep_retry_backoff(attempt).await;
+            sleep_retry_backoff(attempt).await?;
             attempt += 1;
         }
     }
@@ -373,12 +374,14 @@ impl S3BlobStore {
             )
             .await?;
         let status = resp.status();
-        let body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
         if status.is_success() {
+            let _ = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
             Ok(true)
         } else if status == StatusCode::NOT_FOUND {
+            let _ = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
             Ok(false)
         } else {
+            let body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await?;
             Err(map_http_status_err(status, "HEAD object", &body))
         }
     }
@@ -398,45 +401,23 @@ impl S3BlobStore {
             .send_request_once(method, encoded_path, extra_headers, payload_hash, body)
             .await?
         {
-            Ok(resp) => {
-                let status = resp.status();
-                // Quota/rate-limit rejections fail immediately on attempt 1 as ResourceExhausted
-                // without retrying or remapping to another error class.
-                if status == StatusCode::TOO_MANY_REQUESTS {
-                    let err_body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
-                    return Err(map_http_status_err(status, op, &err_body));
-                }
-                // AWS S3 and compatible gateways signal throttling with HTTP 503 and XML codes
-                // such as SlowDown or Throttling; inspect the bounded body so throttling fails
-                // immediately as ResourceExhausted while transient ServiceUnavailable can retry.
-                if status == StatusCode::SERVICE_UNAVAILABLE {
-                    let err_body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
-                    if is_s3_throttling_body(&err_body) {
-                        return Err(map_http_status_err(status, op, &err_body));
-                    }
-                    if retry_allowed {
-                        return Ok(None);
-                    }
-                    return Err(map_http_status_err(status, op, &err_body));
-                }
-                if is_retryable_http_status(status) {
-                    if retry_allowed {
-                        drop(resp);
-                        return Ok(None);
-                    }
-                    let err_body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
-                    return Err(map_http_status_err(status, op, &err_body));
-                }
-                if status == StatusCode::BAD_REQUEST {
-                    let err_body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
-                    if is_s3_request_timeout(&err_body) && retry_allowed {
-                        return Ok(None);
-                    }
-                    return Err(map_http_status_err(status, op, &err_body));
-                }
-                Ok(Some(resp))
+            Ok(resp) => handle_attempt_response(op, resp, retry_allowed).await,
+            Err(err)
+                if err.is_timeout()
+                    && crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) =>
+            {
+                Err(StoreError::DeadlineExceeded(format!(
+                    "gRPC deadline exceeded during S3 {op}"
+                )))
             }
-            Err(err) if is_retryable_reqwest_err(&err) && retry_allowed => Ok(None),
+            Err(err)
+                if is_retryable_reqwest_err(&err)
+                    && retry_allowed
+                    && !crate::resilience::remaining_rpc_deadline()
+                        .is_some_and(|r| r.is_zero()) =>
+            {
+                Ok(None)
+            }
             Err(err) => Err(map_reqwest_err(err)),
         }
     }
@@ -518,7 +499,24 @@ impl S3BlobStore {
             req = req.body(body);
         }
 
-        Ok(req.send().await)
+        match crate::resilience::remaining_rpc_deadline() {
+            Some(rem) if rem.is_zero() => Err(StoreError::DeadlineExceeded(
+                "gRPC deadline expired before sending S3 HTTP request".to_string(),
+            )),
+            Some(rem) => {
+                // `self.client` intentionally omits a flat total request timeout (relying on
+                // `connect_timeout` and per-read `read_timeout` so large streaming objects can
+                // complete as long as bytes keep flowing), so `rem` is passed unclamped.
+                req = req.timeout(rem);
+                match tokio::time::timeout(rem, req.send()).await {
+                    Ok(res) => Ok(res),
+                    Err(_) => Err(StoreError::DeadlineExceeded(
+                        "gRPC deadline exceeded during S3 HTTP request".to_string(),
+                    )),
+                }
+            }
+            None => Ok(req.send().await),
+        }
     }
 
     async fn send_put_blob_with_retry<F, Fut>(
@@ -553,43 +551,52 @@ impl S3BlobStore {
                 )
                 .await?
             else {
-                sleep_retry_backoff(attempt).await;
+                sleep_retry_backoff(attempt).await?;
                 attempt += 1;
                 continue;
             };
 
             let status = resp.status();
-            let err_body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
             match status {
-                StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => return Ok(()),
+                StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
+                    let _ = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
+                    return Ok(());
+                }
                 // Object already exists with identical content-addressed digest.
-                StatusCode::PRECONDITION_FAILED => return Ok(()),
+                StatusCode::PRECONDITION_FAILED => {
+                    let _ = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
+                    return Ok(());
+                }
                 // AWS S3 returns 409 ConditionalRequestConflict when concurrent conditional creates
                 // race on the same key. Verify the winning object is readable or retry until visible.
-                StatusCode::CONFLICT
-                    if String::from_utf8_lossy(&err_body)
-                        .contains("ConditionalRequestConflict") =>
-                {
-                    // Probe existence with full upload retry budget so transient 503s during
-                    // conditional-create reconciliation do not abort an upload when
-                    // `disable_read_retries` is set.
-                    if self
-                        .has_blob_with_attempts(blob_id, MAX_RETRY_ATTEMPTS)
-                        .await?
-                    {
-                        return Ok(());
+                StatusCode::CONFLICT => {
+                    let err_body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await?;
+                    if String::from_utf8_lossy(&err_body).contains("ConditionalRequestConflict") {
+                        // Probe existence with full upload retry budget so transient 503s during
+                        // conditional-create reconciliation do not abort an upload when
+                        // `disable_read_retries` is set.
+                        if self
+                            .has_blob_with_attempts(blob_id, MAX_RETRY_ATTEMPTS)
+                            .await?
+                        {
+                            return Ok(());
+                        }
+                        if retry_allowed {
+                            sleep_retry_backoff(attempt).await?;
+                            attempt += 1;
+                            continue;
+                        }
+                        return Err(StoreError::Unavailable(
+                            "S3 PUT object hit ConditionalRequestConflict and object is not yet visible"
+                                .to_string(),
+                        ));
                     }
-                    if retry_allowed {
-                        sleep_retry_backoff(attempt).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(StoreError::Unavailable(
-                        "S3 PUT object hit ConditionalRequestConflict and object is not yet visible"
-                            .to_string(),
-                    ));
+                    return Err(map_http_status_err(status, "PUT object", &err_body));
                 }
-                _ => return Err(map_http_status_err(status, "PUT object", &err_body)),
+                _ => {
+                    let err_body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await?;
+                    return Err(map_http_status_err(status, "PUT object", &err_body));
+                }
             }
         }
     }
@@ -615,7 +622,7 @@ impl S3BlobStore {
             return Ok(());
         }
         if head_status != StatusCode::NOT_FOUND {
-            let body = read_bounded_body(head_resp, MAX_ERROR_BODY_BYTES).await;
+            let body = read_bounded_body(head_resp, MAX_ERROR_BODY_BYTES).await?;
             if head_status == StatusCode::FORBIDDEN {
                 return Err(self.map_head_bucket_forbidden_err("HEAD bucket", &body));
             }
@@ -646,10 +653,11 @@ impl S3BlobStore {
             )
             .await?;
         let put_status = put_resp.status();
-        let put_body = read_bounded_body(put_resp, MAX_ERROR_BODY_BYTES).await;
         if put_status.is_success() {
+            let _ = read_bounded_body(put_resp, MAX_ERROR_BODY_BYTES).await;
             return Ok(());
         }
+        let put_body = read_bounded_body(put_resp, MAX_ERROR_BODY_BYTES).await?;
         if put_status == StatusCode::CONFLICT {
             let text = String::from_utf8_lossy(&put_body);
             if text.contains("BucketAlreadyOwnedByYou") {
@@ -670,10 +678,11 @@ impl S3BlobStore {
                     )
                     .await?;
                 let verify_status = verify_resp.status();
-                let verify_body = read_bounded_body(verify_resp, MAX_ERROR_BODY_BYTES).await;
                 if verify_status.is_success() {
+                    let _ = read_bounded_body(verify_resp, MAX_ERROR_BODY_BYTES).await;
                     return Ok(());
                 }
+                let verify_body = read_bounded_body(verify_resp, MAX_ERROR_BODY_BYTES).await?;
                 if verify_status == StatusCode::FORBIDDEN {
                     return Err(self.map_head_bucket_forbidden_err(
                         "HEAD bucket after 409 conflict",
@@ -713,7 +722,7 @@ impl S3BlobStore {
             let _ = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
             return Ok(Some(len));
         }
-        let body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await;
+        let body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await?;
         Err(map_http_status_err(status, "HEAD object", &body))
     }
 }
@@ -744,9 +753,103 @@ fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
-async fn read_bounded_body(mut resp: Response, limit: usize) -> Vec<u8> {
+async fn handle_attempt_response(
+    op: &str,
+    resp: Response,
+    retry_allowed: bool,
+) -> StoreResult<Option<Response>> {
+    let status = resp.status();
+    // Quota/rate-limit rejections fail immediately on attempt 1 as ResourceExhausted
+    // without retrying or remapping to another error class.
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let err_body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await?;
+        return Err(map_http_status_err(status, op, &err_body));
+    }
+    // AWS S3 and compatible gateways signal throttling with HTTP 503 and XML codes
+    // such as SlowDown or Throttling; inspect the bounded body so throttling fails
+    // immediately as ResourceExhausted while transient ServiceUnavailable can retry.
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        let err_body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await?;
+        if is_s3_throttling_body(&err_body) {
+            return Err(map_http_status_err(status, op, &err_body));
+        }
+        if retry_allowed {
+            if !crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
+                return Ok(None);
+            }
+            return Err(StoreError::DeadlineExceeded(format!(
+                "gRPC deadline expired during retryable S3 {op} (HTTP {status})"
+            )));
+        }
+        return Err(map_http_status_err(status, op, &err_body));
+    }
+    let deadline_expired = crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero());
+    let can_retry = retry_allowed && !deadline_expired;
+    if is_retryable_http_status(status) {
+        if can_retry {
+            drop(resp);
+            return Ok(None);
+        }
+        if retry_allowed && deadline_expired {
+            drop(resp);
+            return Err(StoreError::DeadlineExceeded(format!(
+                "gRPC deadline expired during retryable S3 {op} (HTTP {status})"
+            )));
+        }
+        let err_body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await?;
+        return Err(map_http_status_err(status, op, &err_body));
+    }
+    if status == StatusCode::BAD_REQUEST {
+        let err_body = read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await?;
+        if is_s3_request_timeout(&err_body) {
+            if retry_allowed
+                && !crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero())
+            {
+                return Ok(None);
+            }
+            if retry_allowed {
+                return Err(StoreError::DeadlineExceeded(format!(
+                    "gRPC deadline expired during retryable S3 {op} (HTTP 400 RequestTimeout)"
+                )));
+            }
+        }
+        return Err(map_http_status_err(status, op, &err_body));
+    }
+    Ok(Some(resp))
+}
+
+async fn read_bounded_body(mut resp: Response, limit: usize) -> StoreResult<Vec<u8>> {
     let mut out = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
+    loop {
+        let next = match crate::resilience::remaining_rpc_deadline() {
+            Some(rem) if rem.is_zero() => {
+                return Err(StoreError::DeadlineExceeded(
+                    "gRPC deadline expired while reading S3 response body".to_string(),
+                ));
+            }
+            Some(rem) => match tokio::time::timeout(rem, resp.chunk()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    return Err(StoreError::DeadlineExceeded(
+                        "gRPC deadline exceeded while reading S3 response body".to_string(),
+                    ));
+                }
+            },
+            None => resp.chunk().await,
+        };
+        let chunk = match next {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(err)
+                if err.is_timeout()
+                    && crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) =>
+            {
+                return Err(StoreError::DeadlineExceeded(
+                    "gRPC deadline exceeded while reading S3 response body".to_string(),
+                ));
+            }
+            Err(_) => break,
+        };
         let remaining = limit.saturating_sub(out.len());
         if remaining == 0 {
             break;
@@ -757,7 +860,24 @@ async fn read_bounded_body(mut resp: Response, limit: usize) -> Vec<u8> {
             break;
         }
     }
-    out
+    Ok(out)
+}
+
+async fn read_response_bytes_with_deadline(
+    resp: Response,
+) -> StoreResult<Result<Bytes, reqwest::Error>> {
+    match crate::resilience::remaining_rpc_deadline() {
+        Some(rem) if rem.is_zero() => Err(StoreError::DeadlineExceeded(
+            "gRPC deadline expired before reading S3 response body".to_string(),
+        )),
+        Some(rem) => match tokio::time::timeout(rem, resp.bytes()).await {
+            Ok(res) => Ok(res),
+            Err(_) => Err(StoreError::DeadlineExceeded(
+                "gRPC deadline exceeded while reading S3 response body".to_string(),
+            )),
+        },
+        None => Ok(resp.bytes().await),
+    }
 }
 
 fn is_log_unsafe_char(c: char) -> bool {
@@ -847,14 +967,26 @@ fn is_s3_throttling_body(body: &[u8]) -> bool {
     is_s3_throttling_error_code(&raw_text)
 }
 
-async fn sleep_retry_backoff(attempt: usize) {
+async fn sleep_retry_backoff(attempt: usize) -> StoreResult<()> {
     let base_ms = RETRY_BASE_DELAY_MS.saturating_mul(1u64 << attempt.min(6));
     let jitter_ms = rand::random::<u64>() % base_ms.max(1);
-    tokio::time::sleep(Duration::from_millis(base_ms + jitter_ms)).await;
+    let delay = Duration::from_millis(base_ms + jitter_ms);
+    if let Some(rem) = crate::resilience::remaining_rpc_deadline()
+        && rem <= delay
+    {
+        return Err(StoreError::DeadlineExceeded(
+            "gRPC deadline insufficient for S3 retry backoff".to_string(),
+        ));
+    }
+    tokio::time::sleep(delay).await;
+    Ok(())
 }
 
 fn map_reqwest_err(err: reqwest::Error) -> StoreError {
-    if err.is_timeout() || err.is_connect() || err.is_body() || err.is_request() {
+    if err.is_timeout() && crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero())
+    {
+        StoreError::DeadlineExceeded(format!("S3 request timed out: {err}"))
+    } else if err.is_timeout() || err.is_connect() || err.is_body() || err.is_request() {
         StoreError::Unavailable(format!("S3 transport error: {err}"))
     } else {
         StoreError::Backend(format!("S3 HTTP client error: {err}"))
@@ -917,7 +1049,10 @@ fn map_http_status_err(status: StatusCode, op: &str, body: &[u8]) -> StoreError 
             } else if raw_text.contains("<Code>RequestTimeout</Code>") {
                 StoreError::Unavailable(detail)
             } else {
-                StoreError::InvalidArgument(detail)
+                tracing::warn!(status = %status, op, detail = %detail, "S3 rejected request");
+                StoreError::InvalidArgument(
+                    "invalid request argument rejected by object store".to_string(),
+                )
             }
         }
         401 | 403 => map_s3_backend_auth_err(status, op, &raw_text, &snippet),
@@ -929,7 +1064,10 @@ fn map_http_status_err(status: StatusCode, op: &str, body: &[u8]) -> StoreError 
             }
         }
         408 | 500 | 502 | 504 => StoreError::Unavailable(detail),
-        416 => StoreError::OutOfRange(detail),
+        416 => {
+            tracing::warn!(status = %status, op, detail = %detail, "S3 rejected range request");
+            StoreError::OutOfRange("requested range out of bounds in object store".to_string())
+        }
         429 => StoreError::ResourceExhausted(detail),
         300..=399 => StoreError::Backend(format!(
             "S3 {op} received unexpected HTTP redirect {status} (check S3 endpoint and region)"

@@ -65,8 +65,13 @@ impl ReconcileError {
             other => {
                 let msg = other.to_string();
                 let transient = is_transient_reconcile_error(&msg);
+                tracing::error!(
+                    error = %msg,
+                    transient,
+                    "Op-head reconciliation op-store error"
+                );
                 Self {
-                    status: tonic::Status::internal(msg),
+                    status: tonic::Status::internal("internal server error"),
                     transient,
                 }
             }
@@ -85,8 +90,13 @@ impl ReconcileError {
         }
         let msg = err.to_string();
         let transient = is_transient_reconcile_error(&msg);
+        tracing::error!(
+            error = %msg,
+            transient,
+            "Op-head reconciliation index error"
+        );
         Self {
-            status: tonic::Status::internal(msg),
+            status: tonic::Status::internal("internal server error"),
             transient,
         }
     }
@@ -117,8 +127,13 @@ impl ReconcileError {
             _ => {
                 let msg = err.to_string();
                 let transient = is_transient_reconcile_error(&msg);
+                tracing::error!(
+                    error = %msg,
+                    transient,
+                    "Op-head reconciliation repo-loader error"
+                );
                 Self {
-                    status: tonic::Status::internal(msg),
+                    status: tonic::Status::internal("internal server error"),
                     transient,
                 }
             }

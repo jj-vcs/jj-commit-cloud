@@ -160,19 +160,65 @@ async fn test_multiregion_cli_checkout_recovers_from_lagging_blob_replica_and_re
         binary_payload
     );
 
-    // Background read-repair populates europe-west1's local blob store.
+    // Locate the exact small (`src_lib.rs`, <= 1 MiB) and large (`model_weights.bin`, 1.5 MiB)
+    // blob paths under `us-central1`'s two-level sharded store (`blobs/<aa>/<bb>/<full_hex>`) so
+    // assertions are exact and independent of shard-prefix collisions.
+    let mut small_rel = None;
+    let mut large_rel = None;
+    for l1 in fs::read_dir(uc1_blob_dir.path().join("blobs")).unwrap() {
+        let l1 = l1.unwrap();
+        if !l1.file_type().unwrap().is_dir() {
+            continue;
+        }
+        for l2 in fs::read_dir(l1.path()).unwrap() {
+            let l2 = l2.unwrap();
+            if !l2.file_type().unwrap().is_dir() {
+                continue;
+            }
+            for obj in fs::read_dir(l2.path()).unwrap() {
+                let obj = obj.unwrap();
+                if !obj.file_type().unwrap().is_file() {
+                    continue;
+                }
+                let len = obj.metadata().unwrap().len();
+                let rel_path = std::path::PathBuf::from(l1.file_name())
+                    .join(l2.file_name())
+                    .join(obj.file_name());
+                if len == "pub fn region() -> &'static str { \"us-central1\" }\n".len() as u64 {
+                    small_rel = Some(rel_path);
+                } else if len == binary_payload.len() as u64 {
+                    large_rel = Some(rel_path);
+                }
+            }
+        }
+    }
+    let ew1_small_blob = ew1_blob_dir
+        .path()
+        .join("blobs")
+        .join(small_rel.expect("small blob should exist in us-central1"));
+    let ew1_large_blob = ew1_blob_dir
+        .path()
+        .join("blobs")
+        .join(large_rel.expect("large blob should exist in us-central1"));
+
+    // Background read-repair populates europe-west1's local blob store for small blobs
+    // (<= SMALL_BLOB_MAX_BYTES = 1 MiB), while large streamed blobs (1.5 MiB) fail over
+    // cross-region without buffering for local read-repair.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let repaired_shards = fs::read_dir(ew1_blob_dir.path().join("blobs"))
-            .unwrap()
-            .count();
-        if repaired_shards >= 2 {
+        if ew1_small_blob.is_file() {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "expected read-repair to populate europe-west1 blob shards"
+            "expected read-repair to populate europe-west1 local blob {}",
+            ew1_small_blob.display()
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert!(
+        !ew1_large_blob.exists(),
+        "large streamed blob (> 1 MiB) should not be buffered for local read-repair: {}",
+        ew1_large_blob.display()
+    );
 }
