@@ -49,7 +49,9 @@ use super::{
 };
 use crate::hash_utils::verify_or_compute_git_commit_hash;
 use crate::metrics::ServerMetrics;
-use crate::reconcile_op_heads::reconcile_repo_op_heads_proto_with_metrics;
+use crate::reconcile_op_heads::{
+    ReconcileKillSwitch, reconcile_repo_op_heads_proto_with_policy_and_metrics,
+};
 use crate::store::{CommitId, CompositeStore, IdPrefixResolution, OpId, StoreResult};
 
 /// Compile-time capability marker permitting only read-only store operations.
@@ -618,10 +620,17 @@ impl AuthorizedStore<'_, WriteAccess> {
     pub async fn reconcile_op_heads(
         &self,
         repo_id: &str,
+        kill_switch: Option<&ReconcileKillSwitch>,
         metrics: Option<&ServerMetrics>,
     ) -> Result<ReconcileOpHeadsResponse, Status> {
         self.ensure_repo_write_authorized(repo_id)?;
-        reconcile_repo_op_heads_proto_with_metrics(Arc::clone(self.store), repo_id, metrics).await
+        reconcile_repo_op_heads_proto_with_policy_and_metrics(
+            Arc::clone(self.store),
+            repo_id,
+            kill_switch,
+            metrics,
+        )
+        .await
     }
 
     pub async fn put_workspace_cas_for_project(

@@ -291,6 +291,8 @@ pub const SANITIZED_SERVER_ENV_VARS: &[&str] = &[
     "JJ_CC_AUTH_K8S_SA_TOKEN_FILE",
     "METRICS_LISTEN",
     "K_SERVICE",
+    "RECONCILE_BYPASS_REPOS",
+    "RECONCILE_QUARANTINE_REPOS",
 ];
 
 enum StdoutStartupError {
@@ -1193,6 +1195,12 @@ mod tests {
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"STREAM_SPILL_BUDGET_MB"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"SPILL_DIR"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"K_SERVICE"));
+    }
+
+    #[test]
+    fn sanitized_server_env_vars_includes_reconcile_kill_switch_vars() {
+        assert!(SANITIZED_SERVER_ENV_VARS.contains(&"RECONCILE_BYPASS_REPOS"));
+        assert!(SANITIZED_SERVER_ENV_VARS.contains(&"RECONCILE_QUARANTINE_REPOS"));
     }
 
     #[tokio::test]

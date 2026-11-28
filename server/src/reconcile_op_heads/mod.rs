@@ -20,15 +20,16 @@
 //! pins all adapters (`ServerBackend`, `ServerOpStore`, `ServerOpHeadsStore`, `ServerIndex`,
 //! `ServerIndexStore`) to that `project_id`, writing the merged `View` and `Operation`
 //! through project-pinned `*_for_project` calls before atomically swapping the validated
-//! head snapshot via [`ServerOpHeadsStore::with_expected_heads_for_project`] CAS. Server-authored
-//! merge operations carry `"jj-cc-server"` hostname and username metadata.
+//! head snapshot via [`ServerOpHeadsStore::with_expected_heads_for_project`] CAS.
 //!
 //! # Concurrency and Merge Invariants
 //! In-process callers targeting the same `repo_id` serialize behind a per-repository owned
 //! async mutex guard moved into the worker so RPC cancellation never unlocks `repo_id` early,
-//! while concurrent cross-process writers fail CAS with [`StoreError::CasConflict`] and retry
-//! through rewrite-safety checks. Divergent rewrites, abandons, missing `commit_predecessors`,
-//! or walks exceeding safety caps fail closed with `client_resolution_required = true`.
+//! while cross-process writers retry [`StoreError::CasConflict`] through rewrite-safety checks.
+//! Divergent rewrites, abandons, missing `commit_predecessors`, walks exceeding safety caps, or
+//! [`ReconcileRepoMode::Bypass`] on divergent heads fail closed with
+//! `client_resolution_required = true`. [`ReconcileRepoMode::Quarantine`] fails closed before
+//! store reads or locks with non-retryable `FAILED_PRECONDITION` to shed load during storms.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Runs `RepoLoader::load_at_head()` (`!Send` due to `dyn Repo`) via `pollster::block_on` on a
@@ -39,8 +40,11 @@
 #![allow(elided_lifetimes_in_paths)]
 
 mod errors;
+mod kill_switch;
 #[cfg(test)]
 mod tests;
+
+pub use kill_switch::{ReconcileKillSwitch, ReconcileRepoMode};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -138,25 +142,172 @@ fn single_head_response(
     })
 }
 
-pub async fn reconcile_repo_op_heads_proto_with_metrics(
+pub(crate) fn quarantine_status(repo_id: &str) -> tonic::Status {
+    tonic::Status::failed_precondition(format!(
+        "repository '{repo_id}' is quarantined by the op-head reconciliation kill switch"
+    ))
+}
+
+enum ReconcileOutcome {
+    Merged(cc_common::op_store::ReconcileOpHeadsResponse),
+    ClientFallback(cc_common::op_store::ReconcileOpHeadsResponse),
+    KillSwitchBypass(cc_common::op_store::ReconcileOpHeadsResponse),
+}
+
+enum ReconcilePolicyError {
+    Quarantined(tonic::Status),
+    Other(tonic::Status),
+}
+
+impl From<tonic::Status> for ReconcilePolicyError {
+    fn from(status: tonic::Status) -> Self {
+        Self::Other(status)
+    }
+}
+
+impl From<StoreError> for ReconcilePolicyError {
+    fn from(err: StoreError) -> Self {
+        Self::Other(err.into())
+    }
+}
+
+fn check_quarantine(
+    kill_switch: Option<&ReconcileKillSwitch>,
+    repo_id: &str,
+    attempt: Option<usize>,
+) -> Result<ReconcileRepoMode, ReconcilePolicyError> {
+    let mode = kill_switch
+        .map(|ks| ks.mode_for(repo_id))
+        .unwrap_or(ReconcileRepoMode::Normal);
+    if mode == ReconcileRepoMode::Quarantine {
+        if let Some(attempt) = attempt {
+            tracing::debug!(
+                repo_id = %repo_id,
+                attempt = attempt + 1,
+                "Server op-head reconciliation quarantined by per-repo kill switch"
+            );
+        } else {
+            tracing::debug!(
+                repo_id = %repo_id,
+                "Server op-head reconciliation quarantined by per-repo kill switch"
+            );
+        }
+        return Err(ReconcilePolicyError::Quarantined(quarantine_status(
+            repo_id,
+        )));
+    }
+    Ok(mode)
+}
+
+fn bypass_response(
+    repo_id: &str,
+    heads: Vec<Vec<u8>>,
+) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+    for head in &heads {
+        if head.len() != cc_common::OPERATION_ID_LENGTH {
+            return Err(StoreError::Corruption(format!(
+                "stored op_head in repo '{repo_id}' must be {} bytes (got {} bytes)",
+                cc_common::OPERATION_ID_LENGTH,
+                head.len()
+            ))
+            .into());
+        }
+    }
+    tracing::debug!(
+        repo_id = %repo_id,
+        head_count = heads.len(),
+        "Server op-head reconciliation bypassed by per-repo kill switch; returning active heads for client resolution"
+    );
+    Ok(cc_common::op_store::ReconcileOpHeadsResponse {
+        op_head: Vec::new(),
+        client_resolution_required: true,
+        current_op_head_ids: heads,
+    })
+}
+
+/// Reconciles operation heads for `repo_id` under an optional per-repository
+/// [`ReconcileKillSwitch`] policy and records outcome metrics when `metrics` is provided.
+///
+/// Mode semantics:
+/// - [`ReconcileRepoMode::Quarantine`]: checked upfront before any store read, per-repo lock,
+///   or global worker slot, re-checked ahead of the pre-lock and in-loop `heads.len() <= 1`
+///   single-head fast paths, after lock and worker-slot acquisition, and before retry backoff
+///   or fallback responses, so dynamic toggles fail closed with non-retryable
+///   `FAILED_PRECONDITION` even on converged repositories. Together with `UpdateOpHeads` and
+///   `PublishOperation` quarantine gating in `CommitCloudOpStoreService`, this intentionally
+///   causes a full `jj` client outage for that repo (including read commands like `jj log` and
+///   `jj st`). Increments `reconcile_kill_switch_quarantine_total` without incrementing
+///   `reconcile_op_heads_total`.
+/// - [`ReconcileRepoMode::Bypass`]: allows already-converged repositories (`heads.len() <= 1`)
+///   to take the zero-merge single-head fast path (`reconcile_merged_total`), and on divergent
+///   heads (`heads.len() > 1`) skips `jj_lib` merging and DB writes to return
+///   `client_resolution_required = true` with validated `current_op_head_ids`, incrementing both
+///   `reconcile_client_fallback_total` and `reconcile_kill_switch_bypass_total`. Re-checked
+///   inside the retry loop after lock and worker-slot acquisition and after transient failures
+///   so dynamic toggles take effect immediately without waiting on backoff sleep. Use `Bypass`
+///   when CLI reads and off-server recovery must remain available.
+pub async fn reconcile_repo_op_heads_proto_with_policy_and_metrics(
     store: Arc<CompositeStore>,
     repo_id: &str,
+    kill_switch: Option<&ReconcileKillSwitch>,
     metrics: Option<&crate::metrics::ServerMetrics>,
 ) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
-    let response = reconcile_repo_op_heads_proto(store, repo_id).await?;
-    if let Some(m) = metrics {
-        m.record_reconcile_op_heads(response.client_resolution_required);
+    match reconcile_repo_op_heads_with_policy_and_budgets(
+        store,
+        repo_id,
+        kill_switch,
+        IndexWalkLimits::default(),
+        MAX_OP_WALK_VISITED,
+        GLOBAL_RECONCILE_SLOTS.clone(),
+    )
+    .await
+    {
+        Ok(ReconcileOutcome::Merged(response)) => {
+            if let Some(m) = metrics {
+                m.record_reconcile_op_heads(false);
+            }
+            Ok(response)
+        }
+        Ok(ReconcileOutcome::ClientFallback(response)) => {
+            if let Some(m) = metrics {
+                m.record_reconcile_op_heads(true);
+            }
+            Ok(response)
+        }
+        Ok(ReconcileOutcome::KillSwitchBypass(response)) => {
+            if let Some(m) = metrics {
+                m.record_reconcile_kill_switch_bypass();
+            }
+            Ok(response)
+        }
+        Err(ReconcilePolicyError::Quarantined(status)) => {
+            if let Some(m) = metrics {
+                m.record_reconcile_kill_switch_quarantine();
+            }
+            Err(status)
+        }
+        Err(ReconcilePolicyError::Other(status)) => Err(status),
     }
-    Ok(response)
 }
 
 pub async fn reconcile_repo_op_heads_proto(
     store: Arc<CompositeStore>,
     repo_id: &str,
 ) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
-    reconcile_repo_op_heads_with_limits(store, repo_id, IndexWalkLimits::default()).await
+    reconcile_repo_op_heads_proto_with_policy(store, repo_id, None).await
 }
 
+/// Reconciles operation heads for `repo_id` while enforcing an optional per-repository
+/// [`ReconcileKillSwitch`] policy.
+pub async fn reconcile_repo_op_heads_proto_with_policy(
+    store: Arc<CompositeStore>,
+    repo_id: &str,
+    kill_switch: Option<&ReconcileKillSwitch>,
+) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+    reconcile_repo_op_heads_proto_with_policy_and_metrics(store, repo_id, kill_switch, None).await
+}
+
+#[cfg(test)]
 pub(crate) async fn reconcile_repo_op_heads_with_limits(
     store: Arc<CompositeStore>,
     repo_id: &str,
@@ -165,6 +316,7 @@ pub(crate) async fn reconcile_repo_op_heads_with_limits(
     reconcile_repo_op_heads_with_budgets(store, repo_id, walk_limits, MAX_OP_WALK_VISITED).await
 }
 
+#[cfg(test)]
 pub(crate) async fn reconcile_repo_op_heads_with_budgets(
     store: Arc<CompositeStore>,
     repo_id: &str,
@@ -181,6 +333,7 @@ pub(crate) async fn reconcile_repo_op_heads_with_budgets(
     .await
 }
 
+#[cfg(test)]
 async fn reconcile_repo_op_heads_with_slots(
     store: Arc<CompositeStore>,
     repo_id: &str,
@@ -188,14 +341,57 @@ async fn reconcile_repo_op_heads_with_slots(
     max_op_walk_visited: usize,
     reconcile_slots: Arc<tokio::sync::Semaphore>,
 ) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+    match reconcile_repo_op_heads_with_policy_and_budgets(
+        store,
+        repo_id,
+        None,
+        walk_limits,
+        max_op_walk_visited,
+        reconcile_slots,
+    )
+    .await
+    {
+        Ok(
+            ReconcileOutcome::Merged(response)
+            | ReconcileOutcome::ClientFallback(response)
+            | ReconcileOutcome::KillSwitchBypass(response),
+        ) => Ok(response),
+        Err(ReconcilePolicyError::Quarantined(status) | ReconcilePolicyError::Other(status)) => {
+            Err(status)
+        }
+    }
+}
+
+async fn reconcile_repo_op_heads_with_policy_and_budgets(
+    store: Arc<CompositeStore>,
+    repo_id: &str,
+    kill_switch: Option<&ReconcileKillSwitch>,
+    walk_limits: IndexWalkLimits,
+    max_op_walk_visited: usize,
+    reconcile_slots: Arc<tokio::sync::Semaphore>,
+) -> Result<ReconcileOutcome, ReconcilePolicyError> {
     const MAX_RETRIES: usize = 6;
     const BASE_BACKOFF_MS: u64 = 20;
     const MAX_JITTER_MS: u64 = 15;
 
-    // Fast path when heads are already converged (single atomic project + op_heads lookup).
+    // Shed load before touching MetadataStore when a thrashing repository is quarantined.
+    check_quarantine(kill_switch, repo_id, None)?;
+
+    // Fast path when heads are already converged (single atomic project + op_heads lookup);
+    // Quarantine still fails closed first.
     let (_, initial_heads) = store.get_repo_project_and_op_heads(repo_id).await?;
+    let mode = check_quarantine(kill_switch, repo_id, None)?;
     if initial_heads.len() <= 1 {
-        return single_head_response(repo_id, initial_heads);
+        return Ok(ReconcileOutcome::Merged(single_head_response(
+            repo_id,
+            initial_heads,
+        )?));
+    }
+    if mode == ReconcileRepoMode::Bypass {
+        return Ok(ReconcileOutcome::KillSwitchBypass(bypass_response(
+            repo_id,
+            initial_heads,
+        )?));
     }
 
     // Coalesce concurrent in-process reconcile calls for the same `repo_id`. Acquiring the
@@ -207,9 +403,19 @@ async fn reconcile_repo_op_heads_with_slots(
 
     let mut attempt = 0usize;
     loop {
+        check_quarantine(kill_switch, repo_id, Some(attempt))?;
+
         let (project_id, heads) = store.get_repo_project_and_op_heads(repo_id).await?;
+        let mode = check_quarantine(kill_switch, repo_id, Some(attempt))?;
         if heads.len() <= 1 {
-            return single_head_response(repo_id, heads);
+            return Ok(ReconcileOutcome::Merged(single_head_response(
+                repo_id, heads,
+            )?));
+        }
+        if mode == ReconcileRepoMode::Bypass {
+            return Ok(ReconcileOutcome::KillSwitchBypass(bypass_response(
+                repo_id, heads,
+            )?));
         }
         let heads_snapshot = heads.clone();
 
@@ -217,123 +423,178 @@ async fn reconcile_repo_op_heads_with_slots(
         let repo_id_owned = repo_id.to_string();
         let project_id_owned = project_id.clone();
 
-        let worker_outcome = spawn_reconcile_worker(&reconcile_slots, repo_guard, move || {
-            pollster::block_on(async move {
-                let op_walk_budget = OpWalkBudget::new(max_op_walk_visited);
-                let op_store: Arc<dyn OpStore> =
-                    Arc::new(ServerOpStore::with_project_id_and_budget_verified(
+        let global_permit = match acquire_reconcile_slot(&reconcile_slots).await {
+            Ok(permit) => permit,
+            Err(err) => {
+                check_quarantine(kill_switch, repo_id, Some(attempt))?;
+                return Err(ReconcilePolicyError::Other(err.status));
+            }
+        };
+        let mode = check_quarantine(kill_switch, repo_id, Some(attempt))?;
+        if mode == ReconcileRepoMode::Bypass {
+            drop(global_permit);
+            return Ok(ReconcileOutcome::KillSwitchBypass(bypass_response(
+                repo_id, heads,
+            )?));
+        }
+
+        let worker_outcome =
+            spawn_reconcile_worker_with_permit(global_permit, repo_guard, move || {
+                pollster::block_on(async move {
+                    let op_walk_budget = OpWalkBudget::new(max_op_walk_visited);
+                    let op_store: Arc<dyn OpStore> =
+                        Arc::new(ServerOpStore::with_project_id_and_budget_verified(
+                            store_clone.clone(),
+                            repo_id_owned.clone(),
+                            project_id_owned.clone(),
+                            op_walk_budget,
+                        ));
+                    let walk_budget = IndexWalkBudget::new(walk_limits);
+                    let index = ServerIndex::with_budget_and_project(
                         store_clone.clone(),
                         repo_id_owned.clone(),
                         project_id_owned.clone(),
-                        op_walk_budget,
+                        walk_budget,
+                    );
+                    if requires_client_rewrite_resolution(
+                        &store_clone,
+                        &repo_id_owned,
+                        &project_id_owned,
+                        &op_store,
+                        &index,
+                        &heads,
+                        max_op_walk_visited,
+                    )
+                    .await?
+                    {
+                        return Ok(None);
+                    }
+
+                    let (ref user_settings, ref merge_options) = *RECONCILER_ENV;
+                    let signer =
+                        signer_from_settings(user_settings).map_err(|e| ReconcileError {
+                            status: tonic::Status::internal(format!(
+                                "failed to initialize signer: {e}"
+                            )),
+                            transient: false,
+                        })?;
+                    let index_store = Arc::new(ServerIndexStore::from_index(index));
+                    let submodule_store = Arc::new(ServerSubmoduleStore);
+
+                    let server_backend = Box::new(ServerBackend::with_project(
+                        store_clone.clone(),
+                        repo_id_owned.clone(),
+                        project_id_owned.clone(),
                     ));
-                let walk_budget = IndexWalkBudget::new(walk_limits);
-                let index = ServerIndex::with_budget_and_project(
-                    store_clone.clone(),
-                    repo_id_owned.clone(),
-                    project_id_owned.clone(),
-                    walk_budget,
-                );
-                if requires_client_rewrite_resolution(
-                    &store_clone,
-                    &repo_id_owned,
-                    &project_id_owned,
-                    &op_store,
-                    &index,
-                    &heads,
-                    max_op_walk_visited,
-                )
-                .await?
-                {
-                    return Ok(None);
-                }
+                    let jj_store = JjStore::new(server_backend, signer, merge_options.clone());
+                    // Pin both `project_id` and the validated `heads` snapshot so
+                    // `RepoLoader::load_at_head()` merges strictly within `project_id` and atomically
+                    // CAS-swaps the full snapshot via `compare_and_swap_op_heads_for_project`.
+                    let op_heads_store: Arc<dyn OpHeadsStore> =
+                        Arc::new(ServerOpHeadsStore::with_expected_heads_for_project(
+                            store_clone,
+                            repo_id_owned,
+                            project_id_owned,
+                            heads,
+                        ));
 
-                let (ref user_settings, ref merge_options) = *RECONCILER_ENV;
-                let signer = signer_from_settings(user_settings).map_err(|e| ReconcileError {
-                    status: tonic::Status::internal(format!("failed to initialize signer: {e}")),
-                    transient: false,
-                })?;
-                let index_store = Arc::new(ServerIndexStore::from_index(index));
-                let submodule_store = Arc::new(ServerSubmoduleStore);
+                    let repo_loader = RepoLoader::new(
+                        user_settings.clone(),
+                        jj_store,
+                        Arc::new(ServerWorkspaceStore),
+                        op_store,
+                        op_heads_store,
+                        index_store,
+                        submodule_store,
+                    );
 
-                let server_backend = Box::new(ServerBackend::with_project(
-                    store_clone.clone(),
-                    repo_id_owned.clone(),
-                    project_id_owned.clone(),
-                ));
-                let jj_store = JjStore::new(server_backend, signer, merge_options.clone());
-                // Pin both `project_id` and the validated `heads` snapshot so
-                // `RepoLoader::load_at_head()` merges strictly within `project_id` and atomically
-                // CAS-swaps the full snapshot via `compare_and_swap_op_heads_for_project`.
-                let op_heads_store: Arc<dyn OpHeadsStore> =
-                    Arc::new(ServerOpHeadsStore::with_expected_heads_for_project(
-                        store_clone,
-                        repo_id_owned,
-                        project_id_owned,
-                        heads,
-                    ));
-
-                let repo_loader = RepoLoader::new(
-                    user_settings.clone(),
-                    jj_store,
-                    Arc::new(ServerWorkspaceStore),
-                    op_store,
-                    op_heads_store,
-                    index_store,
-                    submodule_store,
-                );
-
-                match repo_loader.load_at_head(None).await {
-                    Ok(repo) => Ok(Some(repo.op_id().as_bytes().to_vec())),
-                    Err(err) if is_walk_budget_exceeded_in_repo_loader(&err) => Ok(None),
-                    Err(err) => Err(ReconcileError::from_repo_loader(err)),
-                }
+                    match repo_loader.load_at_head(None).await {
+                        Ok(repo) => Ok(Some(repo.op_id().as_bytes().to_vec())),
+                        Err(err) if is_walk_budget_exceeded_in_repo_loader(&err) => Ok(None),
+                        Err(err) => Err(ReconcileError::from_repo_loader(err)),
+                    }
+                })
             })
-        })
-        .await;
+            .await;
 
         let reconcile_result = match worker_outcome {
             Ok((res, returned_guard)) => {
                 repo_guard = returned_guard;
                 res
             }
-            Err(err) => return Err(err.status),
+            Err(err) => {
+                check_quarantine(kill_switch, repo_id, Some(attempt))?;
+                return Err(ReconcilePolicyError::Other(err.status));
+            }
         };
 
         match reconcile_result {
             Ok(Some(op_id)) => {
-                return Ok(cc_common::op_store::ReconcileOpHeadsResponse {
-                    current_op_head_ids: vec![op_id.clone()],
-                    op_head: op_id,
-                    client_resolution_required: false,
-                });
+                return Ok(ReconcileOutcome::Merged(
+                    cc_common::op_store::ReconcileOpHeadsResponse {
+                        current_op_head_ids: vec![op_id.clone()],
+                        op_head: op_id,
+                        client_resolution_required: false,
+                    },
+                ));
             }
             Ok(None) => {
-                return Ok(cc_common::op_store::ReconcileOpHeadsResponse {
-                    op_head: Vec::new(),
-                    client_resolution_required: true,
-                    current_op_head_ids: heads_snapshot,
-                });
-            }
-            Err(err) if attempt + 1 < MAX_RETRIES && err.transient => {
-                tracing::warn!(
-                    repo_id = %repo_id,
-                    attempt = attempt + 1,
-                    error = %err.status,
-                    "Transient op-head reconciliation failure; retrying"
-                );
-                let jitter = rand::random::<u64>() % MAX_JITTER_MS;
-                let sleep_ms = (BASE_BACKOFF_MS << attempt.min(5)) + jitter;
-                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-                attempt += 1;
+                check_quarantine(kill_switch, repo_id, Some(attempt))?;
+                return Ok(ReconcileOutcome::ClientFallback(
+                    cc_common::op_store::ReconcileOpHeadsResponse {
+                        op_head: Vec::new(),
+                        client_resolution_required: true,
+                        current_op_head_ids: heads_snapshot,
+                    },
+                ));
             }
             Err(err) => {
-                return Err(err.status);
+                let mode = check_quarantine(kill_switch, repo_id, Some(attempt))?;
+                if mode == ReconcileRepoMode::Bypass && err.transient {
+                    let (_, heads) = store.get_repo_project_and_op_heads(repo_id).await?;
+                    check_quarantine(kill_switch, repo_id, Some(attempt))?;
+                    if heads.len() <= 1 {
+                        return Ok(ReconcileOutcome::Merged(single_head_response(
+                            repo_id, heads,
+                        )?));
+                    }
+                    return Ok(ReconcileOutcome::KillSwitchBypass(bypass_response(
+                        repo_id, heads,
+                    )?));
+                }
+                if attempt + 1 < MAX_RETRIES && err.transient {
+                    tracing::warn!(
+                        repo_id = %repo_id,
+                        attempt = attempt + 1,
+                        error = %err.status,
+                        "Transient op-head reconciliation failure; retrying"
+                    );
+                    let jitter = rand::random::<u64>() % MAX_JITTER_MS;
+                    let sleep_ms = (BASE_BACKOFF_MS << attempt.min(5)) + jitter;
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    attempt += 1;
+                } else {
+                    return Err(ReconcilePolicyError::Other(err.status));
+                }
             }
         }
     }
 }
 
+async fn acquire_reconcile_slot(
+    reconcile_slots: &Arc<tokio::sync::Semaphore>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, ReconcileError> {
+    reconcile_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ReconcileError {
+            transient: false,
+            status: tonic::Status::internal("reconciliation concurrency limiter closed"),
+        })
+}
+
+#[cfg(test)]
 async fn spawn_reconcile_worker<T, F>(
     reconcile_slots: &Arc<tokio::sync::Semaphore>,
     repo_guard: tokio::sync::OwnedMutexGuard<()>,
@@ -343,15 +604,19 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ReconcileError> + Send + 'static,
 {
-    let global_permit =
-        reconcile_slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| ReconcileError {
-                transient: false,
-                status: tonic::Status::internal("reconciliation concurrency limiter closed"),
-            })?;
+    let global_permit = acquire_reconcile_slot(reconcile_slots).await?;
+    spawn_reconcile_worker_with_permit(global_permit, repo_guard, work).await
+}
+
+async fn spawn_reconcile_worker_with_permit<T, F>(
+    global_permit: tokio::sync::OwnedSemaphorePermit,
+    repo_guard: tokio::sync::OwnedMutexGuard<()>,
+    work: F,
+) -> Result<(Result<T, ReconcileError>, tokio::sync::OwnedMutexGuard<()>), ReconcileError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ReconcileError> + Send + 'static,
+{
     let rt = tokio::runtime::Handle::current();
     let (tx, rx) = tokio::sync::oneshot::channel();
     // Run the `!Send` `jj_lib` walk on a bounded OS thread outside Tokio's blocking pool so

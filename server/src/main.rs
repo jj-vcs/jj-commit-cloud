@@ -55,6 +55,7 @@ use jj_commit_cloud_server::backend::{
 };
 use jj_commit_cloud_server::metrics::{MetricsLayer, ServerMetrics, bind_and_serve_metrics};
 use jj_commit_cloud_server::op_store::CommitCloudOpStoreService;
+use jj_commit_cloud_server::reconcile_op_heads::ReconcileKillSwitch;
 use jj_commit_cloud_server::store::gcsblob::{normalize_bucket_identifiers, validate_gcs_endpoint};
 use jj_commit_cloud_server::store::postgresstore::postgres_url_has_password;
 use jj_commit_cloud_server::store::s3blob::{
@@ -465,6 +466,33 @@ struct Args {
     /// (`/healthz`, `/statz`, `/metrics`), e.g. `127.0.0.1:9090` (disabled when unset or blank)
     #[arg(long, env = "METRICS_LISTEN")]
     metrics_listen: Option<String>,
+
+    /// Optional comma-separated repository IDs whose server-side op-head reconciliation is
+    /// bypassed (`ReconcileOpHeads` returns `client_resolution_required = true` with active
+    /// heads on divergence, while `UpdateOpHeads` and `PublishOperation` remain enabled so CLI
+    /// reads and off-server recovery stay available). Static overrides match by `repo_id`
+    /// (deleting and recreating a repo with the same `repo_id` inherits the override until
+    /// restart). Applied at startup; live reload / runtime toggling is planned for a follow-up
+    #[arg(long, env = "RECONCILE_BYPASS_REPOS", value_delimiter = ',')]
+    reconcile_bypass_repos: Vec<String>,
+
+    /// Optional comma-separated repository IDs placed in quarantine (`ReconcileOpHeads`,
+    /// `UpdateOpHeads`, and `PublishOperation` fail closed with non-retryable
+    /// `FAILED_PRECONDITION` to halt merge storms and block new divergent heads). Intentionally
+    /// causes a full `jj` client outage for that repo (including read commands such as `jj log`
+    /// and `jj st`, while raw `GetOpHeads` remains unaffected); use `--reconcile-bypass-repos`
+    /// when CLI reads or recovery must stay available. Static overrides match by `repo_id`
+    /// (deleting and recreating a repo with the same `repo_id` inherits the override until
+    /// restart). Applied at startup; live reload / runtime toggling is planned for a follow-up
+    #[arg(long, env = "RECONCILE_QUARANTINE_REPOS", value_delimiter = ',')]
+    reconcile_quarantine_repos: Vec<String>,
+}
+
+fn build_reconcile_kill_switch(args: &Args) -> Result<ReconcileKillSwitch, String> {
+    ReconcileKillSwitch::try_from_repo_lists(
+        &args.reconcile_bypass_repos,
+        &args.reconcile_quarantine_repos,
+    )
 }
 
 fn resolve_blob_cache_capacity_bytes(
@@ -880,6 +908,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             })
         })
         .transpose()?;
+    let reconcile_kill_switch = build_reconcile_kill_switch(&args)?;
+    if !reconcile_kill_switch.is_empty() {
+        let (bypass_count, quarantine_count) = reconcile_kill_switch.counts();
+        warn!(
+            bypass_count,
+            quarantine_count,
+            bypass_repos = ?reconcile_kill_switch.bypass_repos(),
+            quarantine_repos = ?reconcile_kill_switch.quarantine_repos(),
+            "Per-repository op-head reconciliation kill switch enabled"
+        );
+    }
     let mut combined_tokens = std::mem::take(&mut args.auth_tokens);
     if let Some(token_file) = &args.auth_token_file {
         match load_tokens_from_file(token_file) {
@@ -1395,6 +1434,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let metrics = ServerMetrics::new();
+    metrics.attach_reconcile_kill_switch(reconcile_kill_switch.clone());
+
     let metadata_store: Arc<dyn MetadataStore> = match args.store_type {
         StoreType::Memory => Arc::new(MemoryMetadataStore::new()),
         StoreType::Sqlite => {
@@ -1658,7 +1699,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         backend_service = backend_service.with_spill_dir(spill_dir);
     }
     let op_store_service =
-        CommitCloudOpStoreService::with_authorized_store(authorizer.clone(), metrics.clone());
+        CommitCloudOpStoreService::with_authorized_store(authorizer.clone(), metrics.clone())
+            .with_reconcile_kill_switch(reconcile_kill_switch);
     let workspace_service =
         CommitCloudWorkspaceService::with_authorized_store(authorizer, metrics.clone());
 
@@ -2872,7 +2914,6 @@ mod tests {
             "help text must document that non-actor identities can still modify/delete actor repos:\n{help}"
         );
     }
-
     #[test]
     fn test_s3_secret_and_session_token_flags_are_rejected_on_cli_argv() {
         use clap::CommandFactory as _;
@@ -2942,5 +2983,76 @@ mod tests {
             "--",
             "--postgres-url=postgres://alice:secret@db.example.com/jj",
         ]));
+    }
+
+    #[test]
+    fn test_cli_reconcile_kill_switch_flags_parse_and_validate() {
+        use jj_commit_cloud_server::reconcile_op_heads::ReconcileRepoMode;
+
+        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        assert!(default_args.reconcile_bypass_repos.is_empty());
+        assert!(default_args.reconcile_quarantine_repos.is_empty());
+        assert!(
+            build_reconcile_kill_switch(&default_args)
+                .unwrap()
+                .is_empty()
+        );
+
+        let args = Args::try_parse_from([
+            "jj-cc-server",
+            "--reconcile-bypass-repos=repo-a, repo-b",
+            "--reconcile-bypass-repos=repo-c",
+            "--reconcile-quarantine-repos=repo-q1,repo-q2",
+        ])
+        .unwrap();
+        let ks = build_reconcile_kill_switch(&args).unwrap();
+        assert_eq!(ks.counts(), (3, 2));
+        assert_eq!(ks.mode_for("repo-a"), ReconcileRepoMode::Bypass);
+        assert_eq!(ks.mode_for("repo-b"), ReconcileRepoMode::Bypass);
+        assert_eq!(ks.mode_for("repo-c"), ReconcileRepoMode::Bypass);
+        assert_eq!(ks.mode_for("repo-q1"), ReconcileRepoMode::Quarantine);
+        assert_eq!(ks.mode_for("repo-q2"), ReconcileRepoMode::Quarantine);
+        assert_eq!(ks.mode_for("repo-normal"), ReconcileRepoMode::Normal);
+
+        let conflict_args = Args::try_parse_from([
+            "jj-cc-server",
+            "--reconcile-bypass-repos=repo-a,shared-repo",
+            "--reconcile-quarantine-repos=shared-repo",
+        ])
+        .unwrap();
+        let conflict_err = build_reconcile_kill_switch(&conflict_args)
+            .expect_err("overlapping bypass and quarantine repos must be rejected");
+        assert!(
+            conflict_err.contains("cannot be configured in both"),
+            "unexpected conflict error: {conflict_err}"
+        );
+
+        for bad in ["../bad", "repo\nnewline", "repo\ttab"] {
+            let bad_args = Args::try_parse_from([
+                "jj-cc-server",
+                &format!("--reconcile-quarantine-repos={bad}"),
+            ])
+            .unwrap();
+            assert!(
+                build_reconcile_kill_switch(&bad_args).is_err(),
+                "invalid repo_id {bad:?} must fail startup validation"
+            );
+        }
+
+        // Verify `--help` documents Quarantine full-outage semantics and repo_id-keyed matching.
+        use clap::CommandFactory as _;
+        let help = Args::command().render_long_help().to_string();
+        let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalized.contains("UpdateOpHeads")
+                && normalized.contains("PublishOperation")
+                && normalized.contains("full `jj` client outage")
+                && normalized.contains("`jj log`")
+                && normalized.contains("`jj st`")
+                && normalized.contains("--reconcile-bypass-repos")
+                && normalized.contains("match by `repo_id`")
+                && normalized.contains("inherits the override until restart"),
+            "CLI help must document Quarantine outage semantics and repo_id matching:\n{help}"
+        );
     }
 }

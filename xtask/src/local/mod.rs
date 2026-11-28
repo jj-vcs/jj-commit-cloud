@@ -109,6 +109,8 @@ pub const SERVER_SANITIZED_ENV_VARS: &[&str] = &[
     "JJ_CC_AUTH_K8S_SA_TOKEN_FILE",
     "METRICS_LISTEN",
     "K_SERVICE",
+    "RECONCILE_BYPASS_REPOS",
+    "RECONCILE_QUARANTINE_REPOS",
 ];
 
 fn sanitize_server_env(cmd: &mut Command) {
