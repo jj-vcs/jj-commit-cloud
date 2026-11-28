@@ -190,6 +190,20 @@ pub(super) fn parse_pg_xid8(raw: &str, context: &str) -> StoreResult<u64> {
     })
 }
 
+pub(super) fn classify_query_canceled(
+    msg: String,
+    rpc_deadline_expired: bool,
+    rpc_statement_timeout_applied: bool,
+) -> StoreError {
+    if rpc_deadline_expired
+        || (rpc_statement_timeout_applied && msg.to_ascii_lowercase().contains("statement timeout"))
+    {
+        StoreError::DeadlineExceeded(msg)
+    } else {
+        StoreError::Unavailable(msg)
+    }
+}
+
 pub(super) fn is_retryable_sqlstate(code: &SqlState) -> bool {
     *code == SqlState::T_R_SERIALIZATION_FAILURE || *code == SqlState::T_R_DEADLOCK_DETECTED
 }
@@ -230,11 +244,18 @@ pub(super) fn map_pool_err_with_context(err: PoolError, context: &str) -> StoreE
 }
 
 pub(super) fn map_pg_err(err: tokio_postgres::Error) -> StoreError {
-    map_pg_err_inner(err, None)
+    map_pg_err_inner(err, None, false)
+}
+
+pub(super) fn map_pg_err_with_tx_timeout(
+    err: tokio_postgres::Error,
+    rpc_statement_timeout_applied: bool,
+) -> StoreError {
+    map_pg_err_inner(err, None, rpc_statement_timeout_applied)
 }
 
 pub(super) fn map_pg_err_with_context(err: tokio_postgres::Error, context: &str) -> StoreError {
-    map_pg_err_inner(err, Some(context))
+    map_pg_err_inner(err, Some(context), false)
 }
 
 pub(super) fn map_sqlstate(code: &SqlState, msg: String) -> Option<StoreError> {
@@ -273,20 +294,38 @@ pub(super) fn map_sqlstate(code: &SqlState, msg: String) -> Option<StoreError> {
         || *code == SqlState::CHARACTER_NOT_IN_REPERTOIRE
         || *code == SqlState::STRING_DATA_RIGHT_TRUNCATION
     {
-        return Some(StoreError::InvalidArgument(msg));
+        tracing::warn!(
+            sqlstate = code.code(),
+            error = %msg,
+            "PostgreSQL rejected request argument"
+        );
+        return Some(StoreError::InvalidArgument(
+            "invalid request argument rejected by storage backend".to_string(),
+        ));
     }
     None
 }
 
-fn map_pg_err_inner(err: tokio_postgres::Error, context: Option<&str>) -> StoreError {
+fn map_pg_err_inner(
+    err: tokio_postgres::Error,
+    context: Option<&str>,
+    rpc_statement_timeout_applied: bool,
+) -> StoreError {
     let msg = match context {
         Some(ctx) => format!("{ctx}: {err}"),
         None => err.to_string(),
     };
-    if let Some(code) = err.code()
-        && let Some(mapped) = map_sqlstate(code, msg.clone())
-    {
-        return mapped;
+    if let Some(code) = err.code() {
+        if *code == SqlState::QUERY_CANCELED {
+            return classify_query_canceled(
+                msg,
+                crate::resilience::remaining_rpc_deadline().is_some_and(|rem| rem.is_zero()),
+                rpc_statement_timeout_applied,
+            );
+        }
+        if let Some(mapped) = map_sqlstate(code, msg.clone()) {
+            return mapped;
+        }
     }
     if err.is_closed() {
         return StoreError::Unavailable(msg);

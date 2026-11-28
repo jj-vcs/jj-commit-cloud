@@ -62,6 +62,12 @@ package commit_cloud.op_store;
 // - `ABORTED`: `ReconcileOpHeads` exhausted internal compare-and-swap retries
 //   against concurrent operation-head updates (`UpdateOpHeads` and
 //   `PublishOperation` are additive and lock-free and do not return `ABORTED`).
+// - `DEADLINE_EXCEEDED`: Request exceeded the client's `grpc-timeout` or the
+//   server's default RPC deadline. On mutating or CAS RPCs (`WriteView`,
+//   `WriteOperation`, `UpdateOpHeads`, `PublishOperation`,
+//   `ReconcileOpHeads`), the outcome is unknown (a commit may still have
+//   completed); check state (for example via `GetOpHeads`) or safely retry
+//   idempotent RPCs.
 // - `UNAVAILABLE`: Transient storage or authentication backend (OIDC
 //   discovery/JWKS or Kubernetes `TokenReview`) unavailability; callers may
 //   safely retry idempotent RPCs.

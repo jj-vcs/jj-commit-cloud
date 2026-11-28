@@ -918,7 +918,7 @@ async fn test_sqlite_corrupt_tree_ids_json_reports_field_and_repo_name_normalize
     // Rows with empty tree_ids (and empty tree_id) or even-length tree_ids fail closed as
     // StoreError::Corruption rather than surfacing invalid Merge<TreeId> terms.
     {
-        let conn = meta.writer.lock().unwrap();
+        let conn = meta.writer.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO workspaces
              (repo_id, user, workspace_name, commit_id, operation_id, tree_id, tree_ids_json, conflict_labels_json, sparse_patterns_json)
@@ -1022,7 +1022,7 @@ fn test_sqlite_writer_connection_uses_wal_and_full_synchronous() {
     let db_path = dir.path().join("durability.db");
     let store = SqliteMetadataStore::open(&db_path).unwrap();
 
-    let conn = store.writer.lock().unwrap();
+    let conn = store.writer.conn.lock().unwrap();
     let journal_mode: String = conn
         .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
         .unwrap();
@@ -1041,4 +1041,391 @@ fn test_sqlite_writer_connection_uses_wal_and_full_synchronous() {
         .query_row("PRAGMA foreign_keys;", [], |row| row.get(0))
         .unwrap();
     assert_eq!(foreign_keys, 1, "SQLite writer must enable foreign_keys");
+}
+
+#[tokio::test]
+async fn test_sqlite_enforces_rpc_deadline_interrupts_slow_query_and_catches_panic() {
+    use std::time::{Duration, Instant};
+
+    let meta = SqliteMetadataStore::in_memory().unwrap();
+    meta.register_project("proj-dl", None).await.unwrap();
+
+    // Expired deadline fails fast without running the query.
+    let expired = Instant::now()
+        .checked_sub(Duration::from_millis(10))
+        .unwrap_or_else(Instant::now);
+    let expired_err =
+        crate::resilience::with_rpc_deadline(Some(expired), meta.is_project_registered("proj-dl"))
+            .await
+            .unwrap_err();
+    assert!(matches!(expired_err, StoreError::DeadlineExceeded(_)));
+
+    // Long-running SQLite query is actively interrupted via InterruptHandle on short deadline.
+    let short = Instant::now() + Duration::from_millis(40);
+    let start = Instant::now();
+    let slow_err = crate::resilience::with_rpc_deadline(
+        Some(short),
+        meta.with_read_conn(|conn| {
+            let _: i64 = conn
+                .query_row(
+                    "WITH RECURSIVE cnt(x) AS (
+                         SELECT 1
+                         UNION ALL
+                         SELECT x + 1 FROM cnt WHERE x < 50000000
+                     )
+                     SELECT SUM(x) FROM cnt",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| StoreError::Backend(format!("slow query failed: {e}")))?;
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(slow_err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded, got {slow_err:?}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "SQLite InterruptHandle must abort long-running query promptly"
+    );
+
+    // Subsequent query on the same connection succeeds after interrupt.
+    assert!(meta.is_project_registered("proj-dl").await.unwrap());
+
+    // Panic inside blocking SQLite closure does not poison the connection mutex, increments
+    // panics_total, and does not leak panic text through tonic::Status.
+    let metrics = crate::metrics::ServerMetrics::new();
+    let panic_err = crate::resilience::with_rpc_context(
+        None,
+        Some(metrics.clone()),
+        meta.with_read_conn(|_conn| -> StoreResult<()> {
+            panic!("secret sqlite panic payload");
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(panic_err, StoreError::Backend(_)));
+    let status = tonic::Status::from(panic_err);
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert!(!status.message().contains("secret sqlite panic payload"));
+    assert_eq!(metrics.snapshot().panics_total, 1);
+
+    // Store remains usable after catching the panic.
+    assert!(meta.is_project_registered("proj-dl").await.unwrap());
+}
+
+#[tokio::test]
+async fn test_sqlite_clamped_busy_timeout_maps_busy_to_deadline_exceeded_and_restores_default() {
+    use std::time::{Duration, Instant};
+
+    // Sub-millisecond positive deadlines round up to 1ms so `sqlite3_busy_timeout` is never
+    // cleared to 0ms; deadlines >= DEFAULT_SQLITE_BUSY_TIMEOUT do not clamp.
+    assert_eq!(
+        clamp_sqlite_busy_timeout(Duration::from_nanos(1)),
+        Some(Duration::from_millis(1))
+    );
+    assert_eq!(
+        clamp_sqlite_busy_timeout(Duration::from_micros(999)),
+        Some(Duration::from_millis(1))
+    );
+    assert_eq!(
+        clamp_sqlite_busy_timeout(Duration::from_millis(40)),
+        Some(Duration::from_millis(40))
+    );
+    assert_eq!(clamp_sqlite_busy_timeout(DEFAULT_SQLITE_BUSY_TIMEOUT), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("busy_deadline.db");
+    let meta = SqliteMetadataStore::open(&db_path).unwrap();
+
+    // Hold an exclusive write lock on a separate connection to force real SQLITE_BUSY.
+    let locker = Connection::open(&db_path).unwrap();
+    locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+    // Short clamped deadline on a real write maps lock contention to DeadlineExceeded.
+    let short_dl = Instant::now() + Duration::from_millis(40);
+    let short_err = crate::resilience::with_rpc_deadline(
+        Some(short_dl),
+        meta.register_project("proj-busy-short", None),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(short_err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded under short clamped deadline, got {short_err:?}"
+    );
+    assert_eq!(
+        tonic::Status::from(short_err).code(),
+        tonic::Code::DeadlineExceeded
+    );
+
+    // When SQLITE_BUSY returns slightly before `dl` under a clamped busy_timeout (e.g.
+    // due to sub-millisecond truncation or SQLite's stepped busy handler), `with_conn_slot`
+    // still maps it to DeadlineExceeded rather than Backend/Internal.
+    let clamped_dl = Instant::now() + Duration::from_secs(2);
+    let early_busy_err = crate::resilience::with_rpc_deadline(
+        Some(clamped_dl),
+        meta.with_write_conn(|conn| {
+            let active_busy_ms: i64 = conn
+                .query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
+                .map_err(|e| StoreError::Backend(format!("pragma read failed: {e}")))?;
+            assert!(
+                (1..=2000).contains(&active_busy_ms),
+                "expected clamped busy_timeout in 1..=2000ms, got {active_busy_ms}"
+            );
+            // Force immediate SQLITE_BUSY while `Instant::now() < clamped_dl`.
+            conn.busy_timeout(Duration::ZERO)
+                .map_err(|e| StoreError::Backend(format!("set busy_timeout failed: {e}")))?;
+            conn.execute_batch("BEGIN IMMEDIATE;")
+                .map_err(|e| StoreError::Backend(format!("SQLite begin failed: {e}")))?;
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        Instant::now() < clamped_dl,
+        "test expected SQLITE_BUSY before outer deadline elapsed"
+    );
+    assert!(
+        matches!(early_busy_err, StoreError::DeadlineExceeded(_)),
+        "clamped SQLITE_BUSY before deadline must map to DeadlineExceeded, got {early_busy_err:?}"
+    );
+    assert_eq!(
+        tonic::Status::from(early_busy_err).code(),
+        tonic::Code::DeadlineExceeded
+    );
+
+    locker.execute_batch("ROLLBACK;").unwrap();
+    drop(locker);
+
+    // After clamped calls complete, the 5s default `busy_timeout` is restored and writes work.
+    let restored_busy_ms: i64 = meta
+        .with_write_conn(|conn| {
+            conn.query_row("PRAGMA busy_timeout;", [], |row| row.get(0))
+                .map_err(|e| StoreError::Backend(format!("pragma read failed: {e}")))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        restored_busy_ms,
+        DEFAULT_SQLITE_BUSY_TIMEOUT.as_millis() as i64
+    );
+    meta.register_project("proj-after-busy", None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_sqlite_with_conn_slot_rolls_back_leaked_transaction_after_panic_or_early_return() {
+    let meta = SqliteMetadataStore::in_memory().unwrap();
+
+    // Closure opens a raw transaction, inserts a row, and panics: `with_conn_slot` must roll
+    // back so the connection returns to autocommit mode and uncommitted writes disappear.
+    let panic_err = meta
+        .with_write_conn(|conn| -> StoreResult<()> {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE; INSERT INTO projects (project_id, name) VALUES ('panicked-proj', NULL);",
+            )
+            .map_err(|e| StoreError::Backend(format!("begin failed: {e}")))?;
+            assert!(!conn.is_autocommit());
+            panic!("simulated panic with open sqlite transaction");
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(panic_err, StoreError::Backend(_)));
+    assert!(!meta.is_project_registered("panicked-proj").await.unwrap());
+
+    // Subsequent `transaction()` succeeds because the slot is back in autocommit mode.
+    meta.with_write_conn(|conn| {
+        assert!(conn.is_autocommit());
+        let tx = conn
+            .transaction()
+            .map_err(|e| StoreError::Backend(format!("transaction failed: {e}")))?;
+        tx.execute(
+            "INSERT INTO projects (project_id, name) VALUES ('after-panic', NULL)",
+            [],
+        )
+        .map_err(|e| StoreError::Backend(format!("insert failed: {e}")))?;
+        tx.commit()
+            .map_err(|e| StoreError::Backend(format!("commit failed: {e}")))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(meta.is_project_registered("after-panic").await.unwrap());
+
+    // Closure leaving an open transaction on non-panic return is also rolled back cleanly.
+    let early_err = meta
+        .with_write_conn(|conn| -> StoreResult<()> {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE; INSERT INTO projects (project_id, name) VALUES ('leaked-proj', NULL);",
+            )
+            .map_err(|e| StoreError::Backend(format!("begin failed: {e}")))?;
+            Err(StoreError::Unavailable("simulated interrupted query".into()))
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(early_err, StoreError::Unavailable(_)));
+    assert!(!meta.is_project_registered("leaked-proj").await.unwrap());
+    meta.register_project("after-leaked-tx", None)
+        .await
+        .unwrap();
+    assert!(meta.is_project_registered("after-leaked-tx").await.unwrap());
+}
+
+#[tokio::test]
+async fn test_sqlite_commit_hook_aborts_commit_after_deadline_cancellation_and_persists_zero_rows()
+{
+    use rusqlite::TransactionBehavior;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("commit_hook_cancel.db");
+    let meta = SqliteMetadataStore::open(&db_path).unwrap();
+
+    // 1. Deterministic synchronous proof: flipping `cancelled` after an `INSERT` inside a
+    // transaction and right before `tx.commit()` aborts the commit via `commit_hook`, maps
+    // `SQLITE_CONSTRAINT_COMMITHOOK` to `StoreError::DeadlineExceeded`, persists zero rows, and
+    // clears hooks before returning the connection.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_in_tx = Arc::clone(&cancelled);
+    let state = Mutex::new(SqliteExecState::default());
+    let commit_err_code = Arc::new(Mutex::new(None));
+    let commit_err_code_cb = Arc::clone(&commit_err_code);
+
+    let direct_err = run_blocking_on_conn(
+        &meta.writer.conn,
+        "writer",
+        None,
+        &cancelled,
+        &state,
+        None,
+        move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| StoreError::Backend(format!("begin failed: {e}")))?;
+            tx.execute(
+                "INSERT INTO projects (project_id, name) VALUES ('aborted-direct', NULL)",
+                [],
+            )
+            .map_err(|e| StoreError::Backend(format!("insert failed: {e}")))?;
+
+            // Flip cancellation right before `tx.commit()` with no SQL statement active.
+            cancelled_in_tx.store(true, Ordering::Release);
+
+            tx.commit().map_err(|e| {
+                if let rusqlite::Error::SqliteFailure(ffi_err, _) = e {
+                    *commit_err_code_cb.lock().unwrap() = Some(ffi_err.extended_code);
+                }
+                StoreError::Backend(format!("commit failed: {e}"))
+            })?;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(direct_err, StoreError::DeadlineExceeded(_)),
+        "cancelled commit must map to DeadlineExceeded, got {direct_err:?}"
+    );
+    assert_eq!(
+        *commit_err_code.lock().unwrap(),
+        Some(rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK),
+        "commit_hook must reject the commit with SQLITE_CONSTRAINT_COMMITHOOK"
+    );
+    assert!(
+        !meta.is_project_registered("aborted-direct").await.unwrap(),
+        "aborted transaction must persist zero rows"
+    );
+
+    // Subsequent normal write succeeds, proving commit_hook and progress_handler were cleared.
+    meta.register_project("after-direct-abort", None)
+        .await
+        .unwrap();
+    assert!(
+        meta.is_project_registered("after-direct-abort")
+            .await
+            .unwrap()
+    );
+
+    // 2. End-to-end async timeout race: `with_write_conn` times out while paused *between*
+    // `INSERT` and `tx.commit()` (where `sqlite3_interrupt` alone has no active statement to
+    // interrupt). Dropping `SqliteInterruptOnDrop` sets `cancelled`, so when the blocking task
+    // resumes and invokes `tx.commit()`, `commit_hook` aborts it and zero rows persist.
+    let (inserted_tx, inserted_rx) = tokio::sync::oneshot::channel::<()>();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<(), i32>>();
+
+    let meta_for_race = meta.clone();
+    let write_task = tokio::spawn(async move {
+        let short_dl = Instant::now() + Duration::from_millis(30);
+        crate::resilience::with_rpc_deadline(
+            Some(short_dl),
+            meta_for_race.with_write_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| StoreError::Backend(format!("begin failed: {e}")))?;
+                tx.execute(
+                    "INSERT INTO projects (project_id, name) VALUES ('aborted-after-timeout', NULL)",
+                    [],
+                )
+                .map_err(|e| StoreError::Backend(format!("insert failed: {e}")))?;
+
+                let _ = inserted_tx.send(());
+                let _ = proceed_rx.recv();
+
+                let commit_res = tx.commit();
+                match commit_res {
+                    Ok(()) => {
+                        let _ = done_tx.send(Ok(()));
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let code = match e {
+                            rusqlite::Error::SqliteFailure(ffi_err, _) => ffi_err.extended_code,
+                            _ => -1,
+                        };
+                        let _ = done_tx.send(Err(code));
+                        Err(StoreError::Backend(format!("commit failed: {e}")))
+                    }
+                }
+            }),
+        )
+        .await
+    });
+
+    // Wait until INSERT has succeeded, then wait for `with_write_conn` to time out and drop
+    // `SqliteInterruptOnDrop` before allowing `tx.commit()` to execute.
+    inserted_rx.await.unwrap();
+    let rpc_err = write_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(rpc_err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded from timed-out write, got {rpc_err:?}"
+    );
+    proceed_tx.send(()).unwrap();
+    let commit_outcome = done_rx.await.unwrap();
+    assert_eq!(
+        commit_outcome,
+        Err(rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK),
+        "tx.commit() after timeout must be aborted by commit_hook"
+    );
+
+    // Zero rows persisted and writer slot remains healthy with hooks cleared.
+    assert!(
+        !meta
+            .is_project_registered("aborted-after-timeout")
+            .await
+            .unwrap(),
+        "timed-out transaction must persist zero rows"
+    );
+    meta.register_project("after-timeout-abort", None)
+        .await
+        .unwrap();
+    assert!(
+        meta.is_project_registered("after-timeout-abort")
+            .await
+            .unwrap()
+    );
 }

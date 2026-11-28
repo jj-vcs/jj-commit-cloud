@@ -124,6 +124,9 @@ struct ScriptedBlobStore {
     fail_next_reads: Mutex<VecDeque<StoreError>>,
     fail_reads_after: Mutex<Option<StoreError>>,
     miss_first_n_reads: AtomicU64,
+    read_started: Option<Arc<tokio::sync::Notify>>,
+    read_gate: Option<watch::Receiver<bool>>,
+    panic_on_read: std::sync::atomic::AtomicBool,
 }
 
 impl ScriptedBlobStore {
@@ -140,6 +143,9 @@ impl ScriptedBlobStore {
             fail_next_reads: Mutex::new(VecDeque::new()),
             fail_reads_after: Mutex::new(None),
             miss_first_n_reads: AtomicU64::new(0),
+            read_started: None,
+            read_gate: None,
+            panic_on_read: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -186,6 +192,16 @@ impl BlobStore for ScriptedBlobStore {
 
     async fn get_blob(&self, blob_id: &[u8]) -> StoreResult<Option<Bytes>> {
         self.full_read_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(notify) = &self.read_started {
+            notify.notify_one();
+        }
+        if let Some(gate) = &self.read_gate {
+            let mut rx = gate.clone();
+            let _ = rx.wait_for(|&open| open).await;
+        }
+        if self.panic_on_read.load(Ordering::SeqCst) {
+            panic!("secret singleflight fetch panic");
+        }
         if let Some(err) = self.fail_next_reads.lock().unwrap().pop_front() {
             return Err(err);
         }
@@ -3475,4 +3491,522 @@ async fn small_blob_exceeding_cache_capacity_does_not_inflate_cache_misses() {
     );
     assert_eq!(fitting.stats().cache_misses.load(Ordering::Relaxed), 1);
     assert_eq!(fitting.stats().cache_hits.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn local_deadline_exceeded_short_circuits_without_peer_fallback_or_retries() {
+    let local = Arc::new(ScriptedBlobStore::new("gs://local"));
+    let peer = Arc::new(ScriptedBlobStore::new("gs://peer"));
+    let metadata: Arc<dyn MetadataStore> = Arc::new(MemoryMetadataStore::new());
+    metadata.register_project("proj", None).await.unwrap();
+
+    let large_id = vec![0xd4; 20];
+    let large_len = SMALL_BLOB_MAX_BYTES as usize + 128;
+    let large_payload = Bytes::from(vec![0x3c; large_len]);
+    peer.put_blob(&large_id, large_payload).await.unwrap();
+    let large_rec = BlobRecord {
+        blob_id: large_id.clone(),
+        content_size: large_len as u64,
+        inline_content: None,
+        primary_location: Some("gs://peer".to_string()),
+        replicated_locations: vec!["gs://local".to_string(), "gs://peer".to_string()],
+    };
+    metadata.put_blob_record("proj", &large_rec).await.unwrap();
+
+    let small_id = vec![0xd5; 20];
+    let small_payload = Bytes::from_static(b"small peer payload");
+    peer.put_blob(&small_id, small_payload.clone())
+        .await
+        .unwrap();
+    let small_rec = BlobRecord {
+        blob_id: small_id.clone(),
+        content_size: small_payload.len() as u64,
+        inline_content: None,
+        primary_location: Some("gs://peer".to_string()),
+        replicated_locations: vec!["gs://local".to_string(), "gs://peer".to_string()],
+    };
+    metadata.put_blob_record("proj", &small_rec).await.unwrap();
+
+    *local.fail_reads_after.lock().unwrap() = Some(StoreError::DeadlineExceeded(
+        "local store deadline exceeded".into(),
+    ));
+
+    let repl = Arc::new(ReplicatedBlobStore::new(
+        local.clone(),
+        vec![peer.clone()],
+        metadata,
+        ReplicatedBlobStoreConfig {
+            cache_capacity_bytes: 64 * 1024,
+            replication_retry_budget: Duration::from_millis(200),
+            initial_retry_backoff: Duration::from_millis(10),
+            async_write_fanout: false,
+            integrity_verifier: None,
+            ..ReplicatedBlobStoreConfig::default()
+        },
+    ));
+
+    // 1. `read_local` (large ranged read + small full read).
+    assert!(matches!(
+        repl.get_blob_range_with_record(&large_rec, 0, Some(64))
+            .await,
+        Err(StoreError::DeadlineExceeded(_))
+    ));
+    assert!(matches!(
+        repl.get_blob(&small_id).await,
+        Err(StoreError::DeadlineExceeded(_))
+    ));
+
+    // 2. `open_local_stream` (large stream read).
+    assert!(matches!(
+        Arc::clone(&repl)
+            .get_blob_range_stream(large_rec.clone(), 0, Some(64))
+            .await,
+        Err(StoreError::DeadlineExceeded(_))
+    ));
+
+    // 3. `verify_eof_local` (EOF check at offset == content_size).
+    assert!(matches!(
+        repl.verify_eof_with_record(&large_rec).await,
+        Err(StoreError::DeadlineExceeded(_))
+    ));
+
+    // 4. `has_blob_local`.
+    assert!(matches!(
+        repl.has_blob(&large_id).await,
+        Err(StoreError::DeadlineExceeded(_))
+    ));
+
+    assert_eq!(peer.full_read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(peer.range_read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(peer.has_blob_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(repl.stats().origin_fallbacks.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        repl.stats().visibility_lag_retries.load(Ordering::Relaxed),
+        0
+    );
+
+    // An already-expired RPC deadline fails fast before touching either local or peer.
+    *local.fail_reads_after.lock().unwrap() = None;
+    let local_reads_before = local.full_read_calls.load(Ordering::SeqCst)
+        + local.range_read_calls.load(Ordering::SeqCst)
+        + local.has_blob_calls.load(Ordering::SeqCst);
+    let expired = std::time::Instant::now()
+        .checked_sub(Duration::from_millis(10))
+        .unwrap_or_else(std::time::Instant::now);
+    crate::resilience::with_rpc_deadline(Some(expired), async {
+        assert!(matches!(
+            repl.get_blob_range_with_record(&large_rec, 0, Some(64))
+                .await,
+            Err(StoreError::DeadlineExceeded(_))
+        ));
+        assert!(matches!(
+            Arc::clone(&repl)
+                .get_blob_range_stream(large_rec.clone(), 0, Some(64))
+                .await,
+            Err(StoreError::DeadlineExceeded(_))
+        ));
+        assert!(matches!(
+            repl.verify_eof_with_record(&large_rec).await,
+            Err(StoreError::DeadlineExceeded(_))
+        ));
+        assert!(matches!(
+            repl.has_blob(&large_id).await,
+            Err(StoreError::DeadlineExceeded(_))
+        ));
+    })
+    .await;
+    let local_reads_after = local.full_read_calls.load(Ordering::SeqCst)
+        + local.range_read_calls.load(Ordering::SeqCst)
+        + local.has_blob_calls.load(Ordering::SeqCst);
+    assert_eq!(local_reads_after, local_reads_before);
+    assert_eq!(peer.full_read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(peer.range_read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(peer.has_blob_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn singleflight_leader_panic_increments_panics_total_and_wakes_waiters() {
+    let read_started = Arc::new(tokio::sync::Notify::new());
+    let (gate_tx, gate_rx) = watch::channel(false);
+
+    let mut local = ScriptedBlobStore::new("gs://local");
+    local.read_started = Some(Arc::clone(&read_started));
+    local.read_gate = Some(gate_rx);
+    local.panic_on_read.store(true, Ordering::SeqCst);
+    let local = Arc::new(local);
+
+    let blob_id = vec![0xd6; 20];
+    let payload = Bytes::from_static(b"recovered after panic");
+    local.put_blob(&blob_id, payload.clone()).await.unwrap();
+
+    let metadata: Arc<dyn MetadataStore> = Arc::new(MemoryMetadataStore::new());
+    let repl = Arc::new(ReplicatedBlobStore::new(
+        local.clone(),
+        vec![],
+        metadata,
+        ReplicatedBlobStoreConfig::default(),
+    ));
+    let metrics = crate::metrics::ServerMetrics::new();
+
+    let leader = tokio::spawn({
+        let repl = Arc::clone(&repl);
+        let blob_id = blob_id.clone();
+        let metrics = metrics.clone();
+        async move {
+            crate::resilience::with_rpc_context(None, Some(metrics), repl.get_blob(&blob_id)).await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), read_started.notified())
+        .await
+        .expect("singleflight leader should start local read");
+
+    let waiter = tokio::spawn({
+        let repl = Arc::clone(&repl);
+        let blob_id = blob_id.clone();
+        let metrics = metrics.clone();
+        async move {
+            crate::resilience::with_rpc_context(None, Some(metrics), repl.get_blob(&blob_id)).await
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while repl.stats().singleflight_coalesced.load(Ordering::Relaxed) < 1 {
+        assert!(Instant::now() < deadline, "waiter should coalesce");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let _ = gate_tx.send(true);
+    let (leader_res, waiter_res) = tokio::join!(leader, waiter);
+    for (label, res) in [
+        ("leader", leader_res.unwrap()),
+        ("waiter", waiter_res.unwrap()),
+    ] {
+        let err = res.expect_err("panicked singleflight must return Backend error");
+        assert!(
+            matches!(err, StoreError::Backend(_)),
+            "{label}: expected Backend, got {err:?}"
+        );
+        let status = tonic::Status::from(err);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(!status.message().contains("secret singleflight fetch panic"));
+    }
+
+    assert_eq!(metrics.snapshot().panics_total, 1);
+    assert!(repl.inner.inflight.lock().unwrap().is_empty());
+
+    // Subsequent fetch after the panic succeeds normally.
+    local.panic_on_read.store(false, Ordering::SeqCst);
+    assert_eq!(repl.get_blob(&blob_id).await.unwrap(), Some(payload));
+}
+
+#[tokio::test]
+async fn singleflight_tight_caller_deadline_returns_deadline_exceeded_without_cancelling_leader() {
+    let read_started = Arc::new(tokio::sync::Notify::new());
+    let (gate_tx, gate_rx) = watch::channel(false);
+
+    let mut local = ScriptedBlobStore::new("gs://local");
+    local.read_started = Some(Arc::clone(&read_started));
+    local.read_gate = Some(gate_rx);
+    let local = Arc::new(local);
+
+    let blob_a = vec![0xd7; 20];
+    let payload_a = Bytes::from_static(b"shared blob a");
+    local.put_blob(&blob_a, payload_a.clone()).await.unwrap();
+
+    let blob_b = vec![0xd8; 20];
+    let payload_b = Bytes::from_static(b"shared blob b");
+    local.put_blob(&blob_b, payload_b.clone()).await.unwrap();
+
+    let metadata: Arc<dyn MetadataStore> = Arc::new(MemoryMetadataStore::new());
+    let repl = Arc::new(ReplicatedBlobStore::new(
+        local.clone(),
+        vec![],
+        metadata,
+        ReplicatedBlobStoreConfig::default(),
+    ));
+
+    // Scenario A: coalesced waiter hits a tight RPC deadline without cancelling the shared fetch.
+    let long_caller = tokio::spawn({
+        let repl = Arc::clone(&repl);
+        let blob_a = blob_a.clone();
+        async move {
+            crate::resilience::with_rpc_deadline(
+                Some(std::time::Instant::now() + Duration::from_secs(5)),
+                repl.get_blob(&blob_a),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), read_started.notified())
+        .await
+        .expect("leader should start fetch for blob_a");
+
+    let tight_waiter_err = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + Duration::from_millis(40)),
+        repl.get_blob(&blob_a),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(tight_waiter_err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded for tight waiter, got {tight_waiter_err:?}"
+    );
+    assert_eq!(
+        repl.stats().singleflight_coalesced.load(Ordering::Relaxed),
+        1
+    );
+
+    let _ = gate_tx.send(true);
+    assert_eq!(long_caller.await.unwrap().unwrap(), Some(payload_a));
+    assert_eq!(local.full_read_calls.load(Ordering::SeqCst), 1);
+
+    // Scenario B: leader initiator itself has a tight RPC deadline; detached fetch still
+    // completes for the coalesced waiter with a longer deadline.
+    let _ = gate_tx.send(false);
+    let tight_leader = tokio::spawn({
+        let repl = Arc::clone(&repl);
+        let blob_b = blob_b.clone();
+        async move {
+            crate::resilience::with_rpc_deadline(
+                Some(std::time::Instant::now() + Duration::from_millis(200)),
+                repl.get_blob(&blob_b),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), read_started.notified())
+        .await
+        .expect("detached leader should start fetch for blob_b");
+
+    let long_waiter = tokio::spawn({
+        let repl = Arc::clone(&repl);
+        let blob_b = blob_b.clone();
+        async move {
+            crate::resilience::with_rpc_deadline(
+                Some(std::time::Instant::now() + Duration::from_secs(5)),
+                repl.get_blob(&blob_b),
+            )
+            .await
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while repl.stats().singleflight_coalesced.load(Ordering::Relaxed) < 2 {
+        assert!(Instant::now() < deadline, "long waiter should coalesce");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let leader_err = tight_leader.await.unwrap().unwrap_err();
+    assert!(
+        matches!(leader_err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded for tight leader caller, got {leader_err:?}"
+    );
+
+    let _ = gate_tx.send(true);
+    assert_eq!(long_waiter.await.unwrap().unwrap(), Some(payload_b));
+    assert_eq!(
+        local.full_read_calls.load(Ordering::SeqCst),
+        2,
+        "detached singleflight must run exactly once per blob"
+    );
+}
+
+#[tokio::test]
+async fn single_replica_transient_retry_fails_fast_when_rpc_deadline_is_tight() {
+    let local = Arc::new(ScriptedBlobStore::new("gs://local"));
+    let peer = Arc::new(ScriptedBlobStore::new("gs://peer"));
+    let metadata: Arc<dyn MetadataStore> = Arc::new(MemoryMetadataStore::new());
+    metadata.register_project("proj", None).await.unwrap();
+
+    let blob_id = vec![0xda; 20];
+    let large_len = SMALL_BLOB_MAX_BYTES + 128;
+    let record = BlobRecord {
+        blob_id: blob_id.clone(),
+        content_size: large_len,
+        inline_content: None,
+        primary_location: Some("gs://local".to_string()),
+        replicated_locations: vec!["gs://local".to_string()],
+    };
+    metadata.put_blob_record("proj", &record).await.unwrap();
+    *local.fail_reads_after.lock().unwrap() = Some(StoreError::Unavailable("local 503".into()));
+
+    let repl = Arc::new(ReplicatedBlobStore::new(
+        local.clone(),
+        vec![peer.clone()],
+        metadata,
+        ReplicatedBlobStoreConfig::default(),
+    ));
+
+    let tight_budget = Duration::from_millis(35);
+    assert!(tight_budget < SINGLE_REPLICA_TRANSIENT_RETRY_BACKOFF);
+    let started = std::time::Instant::now();
+
+    // 1. `fetch_uncached` (ranged read bypassing singleflight).
+    local.reset_read_counts();
+    let range_res = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + tight_budget),
+        repl.get_blob_range_with_record(&record, 0, Some(64)),
+    )
+    .await;
+    assert!(
+        matches!(range_res, Err(StoreError::DeadlineExceeded(_))),
+        "fetch_uncached: expected DeadlineExceeded, got {range_res:?}"
+    );
+    assert_eq!(local.total_read_attempts(), 1);
+
+    // 2. `verify_eof_with_record`.
+    local.reset_read_counts();
+    let eof_res = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + tight_budget),
+        repl.verify_eof_with_record(&record),
+    )
+    .await;
+    assert!(
+        matches!(eof_res, Err(StoreError::DeadlineExceeded(_))),
+        "verify_eof_with_record: expected DeadlineExceeded, got {eof_res:?}"
+    );
+    assert_eq!(local.total_read_attempts(), 1);
+
+    // 3. `get_blob_range_stream`.
+    local.reset_read_counts();
+    let stream_res = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + tight_budget),
+        Arc::clone(&repl).get_blob_range_stream(record.clone(), 0, Some(64)),
+    )
+    .await;
+    assert!(
+        matches!(stream_res, Err(StoreError::DeadlineExceeded(_))),
+        "get_blob_range_stream: expected DeadlineExceeded, got {stream_res:?}"
+    );
+    assert_eq!(local.total_read_attempts(), 1);
+
+    // 4. `has_blob`.
+    local.reset_read_counts();
+    let has_res = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + tight_budget),
+        repl.has_blob(&blob_id),
+    )
+    .await;
+    assert!(
+        matches!(has_res, Err(StoreError::DeadlineExceeded(_))),
+        "has_blob: expected DeadlineExceeded, got {has_res:?}"
+    );
+    assert_eq!(local.total_read_attempts(), 1);
+
+    assert!(
+        started.elapsed() < SINGLE_REPLICA_TRANSIENT_RETRY_BACKOFF,
+        "tight single-replica retries must fail fast without sleeping {:?}",
+        SINGLE_REPLICA_TRANSIENT_RETRY_BACKOFF
+    );
+    assert_eq!(peer.total_read_attempts(), 0);
+}
+
+#[tokio::test]
+async fn single_replica_peer_transient_retry_fails_fast_when_rpc_deadline_is_tight() {
+    let local = Arc::new(ScriptedBlobStore::new("gs://local"));
+    let peer = Arc::new(ScriptedBlobStore::new("gs://peer"));
+    let metadata: Arc<dyn MetadataStore> = Arc::new(MemoryMetadataStore::new());
+    metadata.register_project("proj", None).await.unwrap();
+
+    let blob_id = vec![0xdb; 20];
+    let large_len = SMALL_BLOB_MAX_BYTES + 128;
+    let record = BlobRecord {
+        blob_id: blob_id.clone(),
+        content_size: large_len,
+        inline_content: None,
+        primary_location: Some("gs://peer".to_string()),
+        replicated_locations: vec!["gs://peer".to_string()],
+    };
+    metadata.put_blob_record("proj", &record).await.unwrap();
+    *peer.fail_reads_after.lock().unwrap() = Some(StoreError::Unavailable("peer 503".into()));
+
+    let repl = Arc::new(ReplicatedBlobStore::new(
+        local.clone(),
+        vec![peer.clone()],
+        metadata,
+        ReplicatedBlobStoreConfig::default(),
+    ));
+
+    let tight_budget = Duration::from_millis(35);
+    assert!(tight_budget < SINGLE_REPLICA_TRANSIENT_RETRY_BACKOFF);
+    let started = std::time::Instant::now();
+
+    // 1. `fetch_uncached` (ranged read bypassing singleflight, plus direct full-span fetch).
+    local.reset_read_counts();
+    peer.reset_read_counts();
+    let range_res = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + tight_budget),
+        repl.get_blob_range_with_record(&record, 0, Some(64)),
+    )
+    .await;
+    assert!(
+        matches!(range_res, Err(StoreError::DeadlineExceeded(_))),
+        "fetch_uncached(range): expected DeadlineExceeded, got {range_res:?}"
+    );
+    assert_eq!(local.total_read_attempts(), 1);
+    assert_eq!(peer.total_read_attempts(), 1);
+
+    local.reset_read_counts();
+    peer.reset_read_counts();
+    let full_res = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + tight_budget),
+        repl.inner
+            .fetch_uncached(&blob_id, Some(&record), ReadSpan::Full),
+    )
+    .await;
+    assert!(
+        matches!(full_res, Err(StoreError::DeadlineExceeded(_))),
+        "fetch_uncached(full): expected DeadlineExceeded, got {full_res:?}"
+    );
+    assert_eq!(local.total_read_attempts(), 1);
+    assert_eq!(peer.total_read_attempts(), 1);
+
+    // 2. `verify_eof_with_record`.
+    local.reset_read_counts();
+    peer.reset_read_counts();
+    let eof_res = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + tight_budget),
+        repl.verify_eof_with_record(&record),
+    )
+    .await;
+    assert!(
+        matches!(eof_res, Err(StoreError::DeadlineExceeded(_))),
+        "verify_eof_with_record: expected DeadlineExceeded, got {eof_res:?}"
+    );
+    assert_eq!(local.total_read_attempts(), 1);
+    assert_eq!(peer.total_read_attempts(), 1);
+
+    // 3. `get_blob_range_stream` (`open_peer_stream`).
+    local.reset_read_counts();
+    peer.reset_read_counts();
+    let stream_res = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + tight_budget),
+        Arc::clone(&repl).get_blob_range_stream(record.clone(), 0, Some(64)),
+    )
+    .await;
+    assert!(
+        matches!(stream_res, Err(StoreError::DeadlineExceeded(_))),
+        "get_blob_range_stream: expected DeadlineExceeded, got {stream_res:?}"
+    );
+    assert_eq!(local.total_read_attempts(), 1);
+    assert_eq!(peer.total_read_attempts(), 1);
+
+    // 4. `has_blob`.
+    local.reset_read_counts();
+    peer.reset_read_counts();
+    let has_res = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + tight_budget),
+        repl.has_blob(&blob_id),
+    )
+    .await;
+    assert!(
+        matches!(has_res, Err(StoreError::DeadlineExceeded(_))),
+        "has_blob: expected DeadlineExceeded, got {has_res:?}"
+    );
+    assert_eq!(local.total_read_attempts(), 1);
+    assert_eq!(peer.total_read_attempts(), 1);
+
+    assert!(
+        started.elapsed() < SINGLE_REPLICA_TRANSIENT_RETRY_BACKOFF,
+        "tight single-replica peer retries must fail fast without sleeping {:?}",
+        SINGLE_REPLICA_TRANSIENT_RETRY_BACKOFF
+    );
 }

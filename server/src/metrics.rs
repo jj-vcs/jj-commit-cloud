@@ -124,6 +124,8 @@ pub struct StatzSnapshot {
     pub blob_visibility_lag_retries_total: u64,
     #[serde(default)]
     pub blob_singleflight_coalesced_total: u64,
+    #[serde(default)]
+    pub panics_total: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -245,6 +247,7 @@ struct ServerMetricsInner {
     latency_ring: Mutex<LatencyRing>,
     histogram_buckets: [AtomicU64; HISTOGRAM_BUCKET_COUNT],
     histogram_sum_micros: AtomicU64,
+    panics_total: AtomicU64,
 }
 
 /// Shared, cheaply clonable telemetry sink attached to gRPC services, stores, and the
@@ -279,6 +282,7 @@ impl ServerMetrics {
                 latency_ring: Mutex::new(LatencyRing::default()),
                 histogram_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
                 histogram_sum_micros: AtomicU64::new(0),
+                panics_total: AtomicU64::new(0),
             }),
         }
     }
@@ -420,6 +424,10 @@ impl ServerMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_panic(&self) {
+        self.inner.panics_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn record_rpc_duration(&self, duration: Duration) {
         let secs = duration.as_secs_f64();
         let ms = secs * 1000.0;
@@ -536,6 +544,7 @@ impl ServerMetrics {
             blob_read_repairs_deduplicated_total: repl.read_repairs_deduplicated,
             blob_visibility_lag_retries_total: repl.visibility_lag_retries,
             blob_singleflight_coalesced_total: repl.singleflight_coalesced,
+            panics_total: self.inner.panics_total.load(Ordering::Relaxed),
         }
     }
 
@@ -570,6 +579,7 @@ impl ServerMetrics {
         let (kill_switch_bypass_repos, kill_switch_quarantine_repos) =
             self.reconcile_kill_switch_counts();
         let repl = self.replication_stats_snapshot();
+        let panics_total = self.inner.panics_total.load(Ordering::Relaxed);
 
         let sum_secs = self.inner.histogram_sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         let raw_buckets: [u64; HISTOGRAM_BUCKET_COUNT] =
@@ -767,6 +777,13 @@ impl ServerMetrics {
             "cloudjj_blob_singleflight_coalesced_total {}",
             repl.singleflight_coalesced
         );
+
+        let _ = writeln!(
+            out,
+            "# HELP cloudjj_panics_total Total number of caught panics in gRPC request handlers."
+        );
+        let _ = writeln!(out, "# TYPE cloudjj_panics_total counter");
+        let _ = writeln!(out, "cloudjj_panics_total {panics_total}");
 
         out
     }
@@ -1216,5 +1233,25 @@ mod tests {
         assert_eq!(decoded.reconcile_kill_switch_quarantine_total, 0);
         assert_eq!(decoded.reconcile_kill_switch_bypass_repos, 0);
         assert_eq!(decoded.reconcile_kill_switch_quarantine_repos, 0);
+    }
+
+    #[test]
+    fn record_panic_updates_statz_and_prometheus() {
+        let metrics = ServerMetrics::new();
+        assert_eq!(metrics.snapshot().panics_total, 0);
+        assert!(
+            metrics
+                .render_prometheus()
+                .contains("cloudjj_panics_total 0\n")
+        );
+
+        metrics.record_panic();
+        metrics.record_panic();
+        assert_eq!(metrics.snapshot().panics_total, 2);
+        assert!(
+            metrics
+                .render_prometheus()
+                .contains("cloudjj_panics_total 2\n")
+        );
     }
 }

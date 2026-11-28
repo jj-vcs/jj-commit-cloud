@@ -406,6 +406,7 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
     assert_eq!(snap.blob_read_repairs_deduplicated_total, 0);
     assert_eq!(snap.blob_visibility_lag_retries_total, 0);
     assert_eq!(snap.blob_singleflight_coalesced_total, 0);
+    assert_eq!(snap.panics_total, 0);
 
     // Prometheus 0.0.4 /metrics output and parity with /statz.
     let (prom_status, prom_headers, prom_body) = http_get(metrics_addr, "/metrics").await;
@@ -476,6 +477,7 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
         samples.get("cloudjj_blob_singleflight_coalesced_total"),
         Some(&0.0)
     );
+    assert_eq!(samples.get("cloudjj_panics_total"), Some(&0.0));
 
     let rpc_count = *samples
         .get("cloudjj_rpc_duration_seconds_count")

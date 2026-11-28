@@ -1228,6 +1228,7 @@ async fn test_reconcile_kill_switch_post_slot_dynamic_toggle_quarantine_and_bypa
                 IndexWalkLimits::default(),
                 MAX_OP_WALK_VISITED,
                 slots_task,
+                None,
             )
             .await
         });
@@ -1324,6 +1325,7 @@ async fn test_reconcile_kill_switch_post_slot_dynamic_toggle_quarantine_and_bypa
                 IndexWalkLimits::default(),
                 MAX_OP_WALK_VISITED,
                 slots_task,
+                None,
             )
             .await
         });

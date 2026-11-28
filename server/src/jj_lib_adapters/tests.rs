@@ -1480,3 +1480,238 @@ async fn test_server_op_store_per_request_cache_isolated_across_delete_and_proje
         Err(StoreError::ObjectNotFound { .. })
     ));
 }
+
+#[tokio::test]
+async fn test_server_op_store_checks_rpc_deadline_before_operation_cache_hit() {
+    use std::time::{Duration, Instant};
+
+    use jj_lib::object_id::{HexPrefix, PrefixResolution};
+
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("dl-op-repo", Some("dl-op-proj"), None)
+        .await
+        .unwrap();
+
+    let view_proto = cc_common::op_store::View {
+        head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        wc_commit_ids: HashMap::new(),
+        local_bookmarks: HashMap::new(),
+        remote_bookmarks: HashMap::new(),
+    };
+    let view_id_bytes = crate::hash_utils::hash_view(&view_proto).unwrap();
+    let jj_view_id = ViewId::from_bytes(&view_id_bytes);
+    store
+        .put_view("dl-op-repo", &view_id_bytes, &view_proto)
+        .await
+        .unwrap();
+
+    let op_proto = ProtoOperation {
+        view_id: view_id_bytes.clone(),
+        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        metadata: None,
+        commit_predecessors: Vec::new(),
+        commit_predecessors_set: true,
+    };
+    let op_id_bytes = hash_operation(&op_proto).unwrap();
+    let jj_op_id = OperationId::from_bytes(&op_id_bytes);
+    let op_prefix = HexPrefix::try_from_hex(&jj_op_id.hex()[..8]).unwrap();
+    store
+        .put_operation("dl-op-repo", &op_id_bytes, &op_proto)
+        .await
+        .unwrap();
+
+    let op_store = ServerOpStore::with_project_id(
+        store.clone(),
+        "dl-op-repo".to_string(),
+        "dl-op-proj".to_string(),
+    );
+    // Warm `operation_cache` with a successful read before deadline expires.
+    let warmed_op = op_store.read_operation(&jj_op_id).await.unwrap();
+    let warmed_view = op_store.read_view(&jj_view_id).await.unwrap();
+    assert_eq!(
+        op_store
+            .resolve_operation_id_prefix(&op_prefix)
+            .await
+            .unwrap(),
+        PrefixResolution::SingleMatch(jj_op_id.clone())
+    );
+    let reads_before_expired = op_store.walk_budget().reads();
+
+    let expired = Instant::now()
+        .checked_sub(Duration::from_millis(10))
+        .unwrap_or_else(Instant::now);
+
+    let assert_deadline_err = |label: &str, err: OpStoreError| match err {
+        OpStoreError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::DeadlineExceeded(_))
+                ),
+                "{label}: expected StoreError::DeadlineExceeded, got {source:?}"
+            );
+        }
+        other => panic!("{label}: expected OpStoreError::Other(DeadlineExceeded), got {other:?}"),
+    };
+
+    // Cached operation must fail with DeadlineExceeded rather than returning a cache hit.
+    let read_op_err =
+        crate::resilience::with_rpc_deadline(Some(expired), op_store.read_operation(&jj_op_id))
+            .await
+            .unwrap_err();
+    assert_deadline_err("cached read_operation", read_op_err);
+    assert_eq!(
+        op_store.walk_budget().reads(),
+        reads_before_expired,
+        "expired deadline check must run before consuming OpWalkBudget"
+    );
+
+    let read_view_err =
+        crate::resilience::with_rpc_deadline(Some(expired), op_store.read_view(&jj_view_id))
+            .await
+            .unwrap_err();
+    assert_deadline_err("read_view", read_view_err);
+
+    let write_op_err =
+        crate::resilience::with_rpc_deadline(Some(expired), op_store.write_operation(&warmed_op))
+            .await
+            .unwrap_err();
+    assert_deadline_err("write_operation", write_op_err);
+
+    let write_view_err =
+        crate::resilience::with_rpc_deadline(Some(expired), op_store.write_view(&warmed_view))
+            .await
+            .unwrap_err();
+    assert_deadline_err("write_view", write_view_err);
+
+    let resolve_prefix_err = crate::resilience::with_rpc_deadline(
+        Some(expired),
+        op_store.resolve_operation_id_prefix(&op_prefix),
+    )
+    .await
+    .unwrap_err();
+    assert_deadline_err("resolve_operation_id_prefix", resolve_prefix_err);
+}
+
+#[tokio::test]
+async fn test_server_index_checks_rpc_deadline_before_commit_cache_hit() {
+    use std::time::{Duration, Instant};
+
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("dl-idx-repo", Some("dl-idx-proj"), None)
+        .await
+        .unwrap();
+
+    let root = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let c1 = vec![0x51; cc_common::COMMIT_ID_LENGTH];
+    let c2 = vec![0x52; cc_common::COMMIT_ID_LENGTH];
+    let c3 = vec![0x53; cc_common::COMMIT_ID_LENGTH];
+    let c_side = vec![0x54; cc_common::COMMIT_ID_LENGTH];
+    for (cid, parent) in [(&c1, &root), (&c2, &c1), (&c3, &c2), (&c_side, &c1)] {
+        store
+            .put_commit(
+                "dl-idx-proj",
+                cid,
+                &dummy_proto_commit(cid, vec![parent.clone()]),
+            )
+            .await
+            .unwrap();
+    }
+
+    let jj_c1 = CommitId::from_bytes(&c1);
+    let jj_c2 = CommitId::from_bytes(&c2);
+    let jj_c3 = CommitId::from_bytes(&c3);
+    let jj_c_side = CommitId::from_bytes(&c_side);
+
+    let idx =
+        ServerIndex::with_project_id(store, "dl-idx-repo".to_string(), "dl-idx-proj".to_string());
+
+    // Warm `commit_graph_cache` across all index operations before the deadline expires.
+    assert!(idx.has_id(&jj_c1).await.unwrap());
+    assert!(idx.has_id(&jj_c2).await.unwrap());
+    assert!(idx.has_id(&jj_c3).await.unwrap());
+    assert!(idx.has_id(&jj_c_side).await.unwrap());
+    assert!(idx.is_ancestor(&jj_c1, &jj_c3).await.unwrap());
+    assert_eq!(
+        idx.heads(&mut [&jj_c1, &jj_c2, &jj_c3, &jj_c_side].into_iter())
+            .await
+            .unwrap(),
+        vec![jj_c3.clone(), jj_c_side.clone()]
+    );
+    assert_eq!(
+        idx.common_ancestors(
+            std::slice::from_ref(&jj_c3),
+            std::slice::from_ref(&jj_c_side),
+        )
+        .await
+        .unwrap(),
+        vec![jj_c1.clone()]
+    );
+
+    let visits_before_expired = idx.walk_budget().total_visits();
+    assert!(
+        visits_before_expired > 0,
+        "warmup calls must have exercised IndexWalkBudget"
+    );
+
+    let expired = Instant::now()
+        .checked_sub(Duration::from_millis(10))
+        .unwrap_or_else(Instant::now);
+
+    let assert_deadline_err = |label: &str, err: IndexError| match err {
+        IndexError::Other(source) => {
+            assert!(
+                matches!(
+                    source.downcast_ref::<StoreError>(),
+                    Some(StoreError::DeadlineExceeded(_))
+                ),
+                "{label}: expected StoreError::DeadlineExceeded, got {source:?}"
+            );
+        }
+        other => panic!("{label}: expected IndexError::Other(DeadlineExceeded), got {other:?}"),
+    };
+
+    let has_id_err = crate::resilience::with_rpc_deadline(Some(expired), idx.has_id(&jj_c3))
+        .await
+        .unwrap_err();
+    assert_deadline_err("cached has_id", has_id_err);
+
+    let is_anc_err =
+        crate::resilience::with_rpc_deadline(Some(expired), idx.is_ancestor(&jj_c1, &jj_c3))
+            .await
+            .unwrap_err();
+    assert_deadline_err("cached is_ancestor", is_anc_err);
+
+    let common_anc_err = crate::resilience::with_rpc_deadline(
+        Some(expired),
+        idx.common_ancestors(
+            std::slice::from_ref(&jj_c3),
+            std::slice::from_ref(&jj_c_side),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_deadline_err("cached common_ancestors", common_anc_err);
+
+    let single_head_err =
+        crate::resilience::with_rpc_deadline(Some(expired), idx.heads(&mut [&jj_c3].into_iter()))
+            .await
+            .unwrap_err();
+    assert_deadline_err("cached single-candidate heads", single_head_err);
+
+    let multi_head_err = crate::resilience::with_rpc_deadline(
+        Some(expired),
+        idx.heads(&mut [&jj_c3, &jj_c_side].into_iter()),
+    )
+    .await
+    .unwrap_err();
+    assert_deadline_err("cached multi-candidate heads", multi_head_err);
+
+    assert_eq!(
+        idx.walk_budget().total_visits(),
+        visits_before_expired,
+        "expired deadline checks must run before consuming IndexWalkBudget visits"
+    );
+}
