@@ -1700,13 +1700,24 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
             .code(),
         Code::PermissionDenied
     );
+    let ks = crate::reconcile_op_heads::ReconcileKillSwitch::try_from_repo_lists(
+        Vec::<&str>::new(),
+        [foreign_repo],
+    )
+    .unwrap();
+    let ks_metrics = crate::metrics::ServerMetrics::new();
     assert_eq!(
         writer
-            .reconcile_op_heads(foreign_repo, None)
+            .reconcile_op_heads(foreign_repo, Some(&ks), Some(&ks_metrics))
             .await
             .unwrap_err()
             .code(),
         Code::PermissionDenied
+    );
+    assert_eq!(
+        ks_metrics.snapshot().reconcile_kill_switch_quarantine_total,
+        0,
+        "authorization must reject foreign repos before kill-switch quarantine runs"
     );
     let foreign_ws = WorkspaceState {
         repo_id: foreign_repo.to_string(),
@@ -1764,8 +1775,28 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
         .await
         .unwrap();
     assert_eq!(pub_heads, vec![op_id.clone()]);
-    let rec = writer.reconcile_op_heads(own_repo, None).await.unwrap();
+    let rec = writer
+        .reconcile_op_heads(own_repo, Some(&ks), Some(&ks_metrics))
+        .await
+        .unwrap();
     assert_eq!(rec.op_head, op_id);
+    ks.set_mode(
+        own_repo,
+        crate::reconcile_op_heads::ReconcileRepoMode::Quarantine,
+    )
+    .unwrap();
+    assert_eq!(
+        writer
+            .reconcile_op_heads(own_repo, Some(&ks), Some(&ks_metrics))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        ks_metrics.snapshot().reconcile_kill_switch_quarantine_total,
+        1
+    );
     let own_ws = WorkspaceState {
         repo_id: own_repo.to_string(),
         ..foreign_ws
@@ -2210,7 +2241,7 @@ async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_s
     );
     assert_eq!(
         writer
-            .reconcile_op_heads(other_actor_repo, None)
+            .reconcile_op_heads(other_actor_repo, None, None)
             .await
             .unwrap_err()
             .code(),

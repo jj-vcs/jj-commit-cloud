@@ -264,6 +264,8 @@ fn sanitize_server_env_marks_all_server_vars_removed() {
         "JJ_CC_AUTH_K8S_SA_TOKEN_FILE",
         "METRICS_LISTEN",
         "K_SERVICE",
+        "RECONCILE_BYPASS_REPOS",
+        "RECONCILE_QUARANTINE_REPOS",
     ] {
         assert!(
             removed.contains(OsStr::new(required)),

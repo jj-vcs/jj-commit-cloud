@@ -849,3 +849,595 @@ async fn test_update_op_heads_rejects_root_operation_id_as_new_head() {
         .op_head_ids;
     assert_eq!(live_heads, vec![op_id]);
 }
+
+#[tokio::test]
+async fn test_op_store_reconcile_kill_switch_and_pure_get_op_heads() {
+    async fn seed_divergent_via_service(
+        store: &CompositeStore,
+        svc: &CommitCloudOpStoreService,
+        repo_id: &str,
+        c1_byte: u8,
+        c2_byte: u8,
+    ) -> (Vec<u8>, Vec<u8>) {
+        store.register_repo(repo_id, None).await.unwrap();
+        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let c1 = vec![c1_byte; cc_common::COMMIT_ID_LENGTH];
+        let c2 = vec![c2_byte; cc_common::COMMIT_ID_LENGTH];
+        for (cid, change_byte) in [(&c1, c1_byte), (&c2, c2_byte)] {
+            store
+                .put_commit(
+                    repo_id,
+                    cid,
+                    &cc_common::backend::Commit {
+                        commit_id: cid.clone(),
+                        change_id: vec![change_byte; cc_common::CHANGE_ID_LENGTH],
+                        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                        description: format!("commit {change_byte}\n"),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let op_a = svc
+            .publish_operation(Request::new(PublishOperationRequest {
+                repo_id: repo_id.to_string(),
+                view: Some(View {
+                    head_ids: vec![c1.clone()],
+                    wc_commit_ids: HashMap::new(),
+                    local_bookmarks: HashMap::new(),
+                    remote_bookmarks: HashMap::new(),
+                }),
+                operation: Some(Operation {
+                    view_id: Vec::new(),
+                    parents: vec![root_op.clone()],
+                    metadata: Some(OperationMetadata {
+                        description: "branch a".to_string(),
+                        ..Default::default()
+                    }),
+                    commit_predecessors: vec![CommitPredecessors {
+                        commit_id: c1,
+                        predecessor_ids: Vec::new(),
+                    }],
+                    commit_predecessors_set: true,
+                }),
+                old_op_head_ids: vec![root_op.clone()],
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .operation_id;
+
+        let op_b = svc
+            .publish_operation(Request::new(PublishOperationRequest {
+                repo_id: repo_id.to_string(),
+                view: Some(View {
+                    head_ids: vec![c2.clone()],
+                    wc_commit_ids: HashMap::new(),
+                    local_bookmarks: HashMap::new(),
+                    remote_bookmarks: HashMap::new(),
+                }),
+                operation: Some(Operation {
+                    view_id: Vec::new(),
+                    parents: vec![root_op],
+                    metadata: Some(OperationMetadata {
+                        description: "branch b".to_string(),
+                        ..Default::default()
+                    }),
+                    commit_predecessors: vec![CommitPredecessors {
+                        commit_id: c2,
+                        predecessor_ids: Vec::new(),
+                    }],
+                    commit_predecessors_set: true,
+                }),
+                old_op_head_ids: Vec::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .operation_id;
+
+        (op_a, op_b)
+    }
+
+    let store = Arc::new(CompositeStore::in_memory());
+    // Seed `"quarantine-repo"` before enabling Quarantine because Quarantine also gates
+    // `PublishOperation` and `UpdateOpHeads`.
+    let seed_svc = CommitCloudOpStoreService::new(store.clone());
+    let (quar_a, quar_b) =
+        seed_divergent_via_service(&store, &seed_svc, "quarantine-repo", 0x21, 0x22).await;
+
+    let metrics = ServerMetrics::new();
+    let kill_switch =
+        ReconcileKillSwitch::try_from_repo_lists(["bypass-repo"], ["quarantine-repo"]).unwrap();
+    let svc = CommitCloudOpStoreService::with_metrics(store.clone(), metrics.clone())
+        .with_reconcile_kill_switch(kill_switch.clone());
+    let cloned = svc.clone();
+
+    let init_snap = metrics.snapshot();
+    assert_eq!(init_snap.reconcile_kill_switch_bypass_repos, 1);
+    assert_eq!(init_snap.reconcile_kill_switch_quarantine_repos, 1);
+
+    let (bypass_a, bypass_b) =
+        seed_divergent_via_service(&store, &svc, "bypass-repo", 0x11, 0x12).await;
+    let (_norm_a, _norm_b) =
+        seed_divergent_via_service(&store, &svc, "normal-repo", 0x31, 0x32).await;
+
+    // Bypass repo returns client_resolution_required = true with active heads intact.
+    let bypass_resp = svc
+        .reconcile_op_heads(Request::new(ReconcileOpHeadsRequest {
+            repo_id: "bypass-repo".to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(bypass_resp.client_resolution_required);
+    assert!(bypass_resp.op_head.is_empty());
+    let expected_bypass: std::collections::HashSet<Vec<u8>> =
+        std::collections::HashSet::from([bypass_a, bypass_b]);
+    assert_eq!(
+        std::collections::HashSet::from_iter(bypass_resp.current_op_head_ids),
+        expected_bypass
+    );
+
+    // Quarantined repo fails ReconcileOpHeads with FAILED_PRECONDITION, while GetOpHeads
+    // remains pure and unaffected.
+    let quar_err = svc
+        .reconcile_op_heads(Request::new(ReconcileOpHeadsRequest {
+            repo_id: "quarantine-repo".to_string(),
+        }))
+        .await
+        .expect_err("quarantined repo must fail ReconcileOpHeads");
+    assert_eq!(quar_err.code(), Code::FailedPrecondition);
+
+    let quar_heads = svc
+        .get_op_heads(Request::new(GetOpHeadsRequest {
+            repo_id: "quarantine-repo".to_string(),
+        }))
+        .await
+        .expect("GetOpHeads must remain pure and succeed on quarantined repos")
+        .into_inner()
+        .op_head_ids;
+    assert_eq!(
+        std::collections::HashSet::from_iter(quar_heads),
+        std::collections::HashSet::from([quar_a, quar_b])
+    );
+
+    // Unaffected sibling repo reconciles normally to a single merged head.
+    let normal_resp = svc
+        .reconcile_op_heads(Request::new(ReconcileOpHeadsRequest {
+            repo_id: "normal-repo".to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!normal_resp.client_resolution_required);
+    assert_eq!(normal_resp.op_head.len(), cc_common::OPERATION_ID_LENGTH);
+    let normal_heads = svc
+        .get_op_heads(Request::new(GetOpHeadsRequest {
+            repo_id: "normal-repo".to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .op_head_ids;
+    assert_eq!(normal_heads, vec![normal_resp.op_head]);
+
+    // Cloned service instances share runtime ReconcileKillSwitch updates immediately.
+    kill_switch
+        .set_mode(
+            "bypass-repo",
+            crate::reconcile_op_heads::ReconcileRepoMode::Quarantine,
+        )
+        .unwrap();
+    let mid_snap = metrics.snapshot();
+    assert_eq!(mid_snap.reconcile_kill_switch_bypass_repos, 0);
+    assert_eq!(mid_snap.reconcile_kill_switch_quarantine_repos, 2);
+    let cloned_quar_err = cloned
+        .reconcile_op_heads(Request::new(ReconcileOpHeadsRequest {
+            repo_id: "bypass-repo".to_string(),
+        }))
+        .await
+        .expect_err("cloned service must observe runtime Quarantine toggle immediately");
+    assert_eq!(cloned_quar_err.code(), Code::FailedPrecondition);
+
+    kill_switch
+        .set_mode(
+            "bypass-repo",
+            crate::reconcile_op_heads::ReconcileRepoMode::Normal,
+        )
+        .unwrap();
+    let cloned_merged = cloned
+        .reconcile_op_heads(Request::new(ReconcileOpHeadsRequest {
+            repo_id: "bypass-repo".to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!cloned_merged.client_resolution_required);
+    assert_eq!(cloned_merged.op_head.len(), cc_common::OPERATION_ID_LENGTH);
+
+    let snap = metrics.snapshot();
+    assert_eq!(snap.reconcile_client_fallback_total, 1);
+    assert_eq!(snap.reconcile_op_heads_total, 3);
+    assert_eq!(snap.reconcile_kill_switch_bypass_total, 1);
+    assert_eq!(snap.reconcile_kill_switch_quarantine_total, 2);
+    assert_eq!(snap.reconcile_kill_switch_bypass_repos, 0);
+    assert_eq!(snap.reconcile_kill_switch_quarantine_repos, 1);
+}
+
+#[tokio::test]
+async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them() {
+    use crate::auth::{CallerIdentity, CallerKind};
+    use crate::reconcile_op_heads::ReconcileRepoMode;
+
+    async fn seed_repo_with_commits(
+        store: &CompositeStore,
+        repo_id: &str,
+        bytes: &[u8],
+    ) -> Vec<Vec<u8>> {
+        store.register_repo(repo_id, None).await.unwrap();
+        let mut commit_ids = Vec::with_capacity(bytes.len());
+        for &b in bytes {
+            let cid = vec![b; cc_common::COMMIT_ID_LENGTH];
+            store
+                .put_commit(
+                    repo_id,
+                    &cid,
+                    &cc_common::backend::Commit {
+                        commit_id: cid.clone(),
+                        change_id: vec![b; cc_common::CHANGE_ID_LENGTH],
+                        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                        description: format!("commit {b:#x}\n"),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            commit_ids.push(cid);
+        }
+        commit_ids
+    }
+
+    async fn persist_unreferenced_op(
+        svc: &CommitCloudOpStoreService,
+        repo_id: &str,
+        commit_id: Vec<u8>,
+        parent_op: Vec<u8>,
+        desc: &str,
+    ) -> Vec<u8> {
+        let view_id = svc
+            .write_view(Request::new(WriteViewRequest {
+                repo_id: repo_id.to_string(),
+                view: Some(View {
+                    head_ids: vec![commit_id.clone()],
+                    wc_commit_ids: HashMap::new(),
+                    local_bookmarks: HashMap::new(),
+                    remote_bookmarks: HashMap::new(),
+                }),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .view_id;
+        svc.write_operation(Request::new(WriteOperationRequest {
+            repo_id: repo_id.to_string(),
+            operation: Some(Operation {
+                view_id,
+                parents: vec![parent_op],
+                metadata: Some(OperationMetadata {
+                    description: desc.to_string(),
+                    ..Default::default()
+                }),
+                commit_predecessors: vec![CommitPredecessors {
+                    commit_id,
+                    predecessor_ids: Vec::new(),
+                }],
+                commit_predecessors_set: true,
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .operation_id
+    }
+
+    let make_publish_req = |repo_id: &str, commit_id: Vec<u8>, parent_op: Vec<u8>, desc: &str| {
+        PublishOperationRequest {
+            repo_id: repo_id.to_string(),
+            view: Some(View {
+                head_ids: vec![commit_id.clone()],
+                wc_commit_ids: HashMap::new(),
+                local_bookmarks: HashMap::new(),
+                remote_bookmarks: HashMap::new(),
+            }),
+            operation: Some(Operation {
+                view_id: Vec::new(),
+                parents: vec![parent_op.clone()],
+                metadata: Some(OperationMetadata {
+                    description: desc.to_string(),
+                    ..Default::default()
+                }),
+                commit_predecessors: vec![CommitPredecessors {
+                    commit_id,
+                    predecessor_ids: Vec::new(),
+                }],
+                commit_predecessors_set: true,
+            }),
+            old_op_head_ids: vec![parent_op],
+        }
+    };
+
+    let store = Arc::new(CompositeStore::in_memory());
+    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let quar_commits = seed_repo_with_commits(&store, "quar-writes", &[0x41, 0x42, 0x43]).await;
+    let bypass_commits = seed_repo_with_commits(&store, "bypass-writes", &[0x51, 0x52, 0x53]).await;
+
+    // Seed an initial published head and a persisted-but-unpublished op on `"quar-writes"`
+    // before enabling Quarantine so both UpdateOpHeads and PublishOperation have valid inputs.
+    let seed_svc = CommitCloudOpStoreService::new(store.clone());
+    let quar_initial_head = seed_svc
+        .publish_operation(Request::new(make_publish_req(
+            "quar-writes",
+            quar_commits[0].clone(),
+            root_op.clone(),
+            "quar initial",
+        )))
+        .await
+        .unwrap()
+        .into_inner()
+        .operation_id;
+    let quar_staged_op = persist_unreferenced_op(
+        &seed_svc,
+        "quar-writes",
+        quar_commits[1].clone(),
+        quar_initial_head.clone(),
+        "quar staged update",
+    )
+    .await;
+
+    let metrics = ServerMetrics::new();
+    let kill_switch =
+        ReconcileKillSwitch::try_from_repo_lists(["bypass-writes"], ["quar-writes"]).unwrap();
+    let svc = CommitCloudOpStoreService::with_metrics(store.clone(), metrics.clone())
+        .with_reconcile_kill_switch(kill_switch.clone());
+    let cloned = svc.clone();
+
+    // Quarantine rejects both UpdateOpHeads and PublishOperation with FAILED_PRECONDITION,
+    // preserves existing op heads untouched, and increments reconcile_kill_switch_quarantine_total.
+    let update_err = svc
+        .update_op_heads(Request::new(UpdateOpHeadsRequest {
+            repo_id: "quar-writes".to_string(),
+            old_op_head_ids: vec![quar_initial_head.clone()],
+            new_op_head_id: quar_staged_op.clone(),
+        }))
+        .await
+        .expect_err("quarantined repo must reject UpdateOpHeads");
+    assert_eq!(update_err.code(), Code::FailedPrecondition);
+    assert!(
+        update_err.message().contains("quarantined"),
+        "unexpected UpdateOpHeads quarantine error: {}",
+        update_err.message()
+    );
+
+    let publish_err = svc
+        .publish_operation(Request::new(make_publish_req(
+            "quar-writes",
+            quar_commits[2].clone(),
+            quar_initial_head.clone(),
+            "quar blocked publish",
+        )))
+        .await
+        .expect_err("quarantined repo must reject PublishOperation");
+    assert_eq!(publish_err.code(), Code::FailedPrecondition);
+    assert!(
+        publish_err.message().contains("quarantined"),
+        "unexpected PublishOperation quarantine error: {}",
+        publish_err.message()
+    );
+
+    assert_eq!(
+        store.get_op_heads("quar-writes").await.unwrap(),
+        vec![quar_initial_head.clone()],
+        "quarantined rejections must not mutate active op heads"
+    );
+    let snap_after_quar = metrics.snapshot();
+    assert_eq!(snap_after_quar.reconcile_kill_switch_quarantine_total, 2);
+    assert_eq!(snap_after_quar.reconcile_op_heads_total, 0);
+
+    // Bypass continues to allow both PublishOperation and UpdateOpHeads for CLI recovery.
+    let bypass_pub = svc
+        .publish_operation(Request::new(make_publish_req(
+            "bypass-writes",
+            bypass_commits[0].clone(),
+            root_op.clone(),
+            "bypass publish",
+        )))
+        .await
+        .expect("Bypass mode must allow PublishOperation")
+        .into_inner();
+    assert_eq!(
+        bypass_pub.current_op_head_ids,
+        vec![bypass_pub.operation_id.clone()]
+    );
+
+    let bypass_staged_op = persist_unreferenced_op(
+        &svc,
+        "bypass-writes",
+        bypass_commits[1].clone(),
+        bypass_pub.operation_id.clone(),
+        "bypass update",
+    )
+    .await;
+    let bypass_upd = svc
+        .update_op_heads(Request::new(UpdateOpHeadsRequest {
+            repo_id: "bypass-writes".to_string(),
+            old_op_head_ids: vec![bypass_pub.operation_id.clone()],
+            new_op_head_id: bypass_staged_op.clone(),
+        }))
+        .await
+        .expect("Bypass mode must allow UpdateOpHeads")
+        .into_inner();
+    assert_eq!(
+        bypass_upd.current_op_head_ids,
+        vec![bypass_staged_op.clone()]
+    );
+    assert_eq!(
+        metrics.snapshot().reconcile_kill_switch_quarantine_total,
+        2,
+        "Bypass writes must not increment quarantine rejections"
+    );
+
+    // Runtime toggle from Quarantine -> Bypass unblocks both UpdateOpHeads and PublishOperation
+    // on cloned services immediately; toggling Bypass -> Quarantine blocks both immediately.
+    kill_switch
+        .set_mode("quar-writes", ReconcileRepoMode::Bypass)
+        .unwrap();
+    let unblocked_upd = cloned
+        .update_op_heads(Request::new(UpdateOpHeadsRequest {
+            repo_id: "quar-writes".to_string(),
+            old_op_head_ids: vec![quar_initial_head],
+            new_op_head_id: quar_staged_op.clone(),
+        }))
+        .await
+        .expect("toggling Quarantine -> Bypass must allow UpdateOpHeads")
+        .into_inner();
+    assert_eq!(
+        unblocked_upd.current_op_head_ids,
+        vec![quar_staged_op.clone()]
+    );
+    let unblocked_pub = cloned
+        .publish_operation(Request::new(make_publish_req(
+            "quar-writes",
+            quar_commits[2].clone(),
+            quar_staged_op,
+            "unblocked publish",
+        )))
+        .await
+        .expect("toggling Quarantine -> Bypass must allow PublishOperation")
+        .into_inner();
+    assert_eq!(
+        unblocked_pub.current_op_head_ids,
+        vec![unblocked_pub.operation_id]
+    );
+
+    kill_switch
+        .set_mode("bypass-writes", ReconcileRepoMode::Quarantine)
+        .unwrap();
+    let cloned_upd_err = cloned
+        .update_op_heads(Request::new(UpdateOpHeadsRequest {
+            repo_id: "bypass-writes".to_string(),
+            old_op_head_ids: vec![bypass_staged_op.clone()],
+            new_op_head_id: bypass_staged_op.clone(),
+        }))
+        .await
+        .expect_err("cloned service must reject UpdateOpHeads after Quarantine toggle");
+    assert_eq!(cloned_upd_err.code(), Code::FailedPrecondition);
+
+    let cloned_pub_err = cloned
+        .publish_operation(Request::new(make_publish_req(
+            "bypass-writes",
+            bypass_commits[2].clone(),
+            bypass_staged_op,
+            "blocked after toggle",
+        )))
+        .await
+        .expect_err("cloned service must reject PublishOperation after Quarantine toggle");
+    assert_eq!(cloned_pub_err.code(), Code::FailedPrecondition);
+    assert_eq!(metrics.snapshot().reconcile_kill_switch_quarantine_total, 4);
+
+    // Authorization (actor repo-suffix policy) runs BEFORE quarantine gating on both
+    // UpdateOpHeads and PublishOperation so unauthorized callers get PERMISSION_DENIED and
+    // do not increment quarantine metrics.
+    let auth_metrics = ServerMetrics::new();
+    let foreign_repo = "proj_space-a_other";
+    let own_repo = "proj_space-a_alice";
+    let auth_ks =
+        ReconcileKillSwitch::try_from_repo_lists(Vec::<&str>::new(), [foreign_repo, own_repo])
+            .unwrap();
+    let auth_svc = CommitCloudOpStoreService::with_metrics(store.clone(), auth_metrics.clone())
+        .with_actor_repo_suffix_enforcement(true)
+        .with_reconcile_kill_switch(auth_ks);
+    let actor = CallerIdentity {
+        subject: "alice".to_string(),
+        actor_uid: Some("uid-alice".to_string()),
+        actor_name: Some("alice".to_string()),
+        atespace: Some("space-a".to_string()),
+        is_worker_for_actor: false,
+        kind: CallerKind::OidcActor,
+    };
+
+    let mut foreign_upd = Request::new(UpdateOpHeadsRequest {
+        repo_id: foreign_repo.to_string(),
+        old_op_head_ids: Vec::new(),
+        new_op_head_id: vec![0x99; cc_common::OPERATION_ID_LENGTH],
+    });
+    foreign_upd.extensions_mut().insert(actor.clone());
+    assert_eq!(
+        auth_svc
+            .update_op_heads(foreign_upd)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+
+    let mut foreign_pub = Request::new(make_publish_req(
+        foreign_repo,
+        vec![0x99; cc_common::COMMIT_ID_LENGTH],
+        root_op.clone(),
+        "foreign publish",
+    ));
+    foreign_pub.extensions_mut().insert(actor.clone());
+    assert_eq!(
+        auth_svc
+            .publish_operation(foreign_pub)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        auth_metrics
+            .snapshot()
+            .reconcile_kill_switch_quarantine_total,
+        0,
+        "authorization must reject foreign repos before quarantine gating"
+    );
+
+    let mut own_upd = Request::new(UpdateOpHeadsRequest {
+        repo_id: own_repo.to_string(),
+        old_op_head_ids: Vec::new(),
+        new_op_head_id: vec![0x99; cc_common::OPERATION_ID_LENGTH],
+    });
+    own_upd.extensions_mut().insert(actor.clone());
+    assert_eq!(
+        auth_svc.update_op_heads(own_upd).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+
+    let mut own_pub = Request::new(make_publish_req(
+        own_repo,
+        vec![0x99; cc_common::COMMIT_ID_LENGTH],
+        root_op,
+        "own publish",
+    ));
+    own_pub.extensions_mut().insert(actor);
+    assert_eq!(
+        auth_svc
+            .publish_operation(own_pub)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
+        auth_metrics
+            .snapshot()
+            .reconcile_kill_switch_quarantine_total,
+        2
+    );
+}
