@@ -282,6 +282,18 @@ impl ServerOpStore {
         &self.budget
     }
 
+    fn check_rpc_deadline() -> OpStoreResult<()> {
+        if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
+            return Err(OpStoreError::Other(
+                StoreError::DeadlineExceeded(
+                    "gRPC deadline expired during server op-store operation".to_string(),
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn ensure_repo_verified(&self, action: &str) -> OpStoreResult<()> {
         if self.repo_verified.get().is_some() {
             return Ok(());
@@ -314,6 +326,7 @@ impl OpStore for ServerOpStore {
     }
 
     async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation> {
+        Self::check_rpc_deadline()?;
         self.budget
             .record_read()
             .map_err(|e| OpStoreError::Other(Box::new(e)))?;
@@ -377,6 +390,7 @@ impl OpStore for ServerOpStore {
     }
 
     async fn write_operation(&self, operation: &Operation) -> OpStoreResult<OperationId> {
+        Self::check_rpc_deadline()?;
         let op_proto = operation_to_proto(operation);
         let op_id_bytes = hash_operation(&op_proto).map_err(|e| OpStoreError::Other(e.into()))?;
         let project_id = match &self.pinned_project_id {
@@ -401,6 +415,7 @@ impl OpStore for ServerOpStore {
     }
 
     async fn read_view(&self, id: &ViewId) -> OpStoreResult<View> {
+        Self::check_rpc_deadline()?;
         self.ensure_repo_verified("reading views").await?;
         if let Some(view) = self
             .store
@@ -430,6 +445,7 @@ impl OpStore for ServerOpStore {
     }
 
     async fn write_view(&self, view: &View) -> OpStoreResult<ViewId> {
+        Self::check_rpc_deadline()?;
         let view_proto = view_to_proto(view);
         let view_id_bytes = hash_view(&view_proto).map_err(|e| OpStoreError::Other(e.into()))?;
         match &self.pinned_project_id {
@@ -453,6 +469,7 @@ impl OpStore for ServerOpStore {
         &self,
         prefix: &HexPrefix,
     ) -> OpStoreResult<PrefixResolution<OperationId>> {
+        Self::check_rpc_deadline()?;
         let hex_str = prefix.hex();
         let res = match &self.pinned_project_id {
             Some(pid) => self

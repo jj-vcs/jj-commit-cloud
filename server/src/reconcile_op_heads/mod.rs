@@ -31,9 +31,10 @@
 //! store reads with non-retryable `FAILED_PRECONDITION` to shed load during merge storms.
 //!
 //! # Cross-Process and RPC Boundaries
-//! Runs `RepoLoader::load_at_head()` (`!Send` due to `dyn Repo`) on Tokio's `spawn_blocking`
-//! pool via `pollster::block_on`, preserving typed [`StoreError`] gRPC status codes and
-//! retrying transient failures with bounded exponential backoff.
+//! Runs `RepoLoader::load_at_head()` (`!Send` due to `dyn Repo`) on Tokio's
+//! `spawn_blocking` pool via `pollster::block_on`, propagating [`crate::resilience::current_rpc_deadline`]
+//! into adapters, preserving typed [`StoreError`] gRPC status codes, and retrying transient
+//! failures with bounded exponential backoff without sleeping past the caller's deadline.
 
 #![allow(elided_lifetimes_in_paths)]
 
@@ -243,6 +244,7 @@ pub async fn reconcile_repo_op_heads_proto_with_policy_and_metrics(
         kill_switch,
         IndexWalkLimits::default(),
         MAX_OP_WALK_VISITED,
+        metrics,
     )
     .await
     {
@@ -313,6 +315,7 @@ pub(crate) async fn reconcile_repo_op_heads_with_budgets(
         None,
         walk_limits,
         max_op_walk_visited,
+        None,
     )
     .await
     {
@@ -333,6 +336,7 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
     kill_switch: Option<&ReconcileKillSwitch>,
     walk_limits: IndexWalkLimits,
     max_op_walk_visited: usize,
+    metrics: Option<&crate::metrics::ServerMetrics>,
 ) -> Result<ReconcileOutcome, ReconcilePolicyError> {
     const MAX_RETRIES: usize = 6;
     const BASE_BACKOFF_MS: u64 = 20;
@@ -341,6 +345,12 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
     // Shed load before touching MetadataStore when a thrashing repository is quarantined.
     check_quarantine(kill_switch, repo_id, None)?;
 
+    if crate::resilience::remaining_rpc_deadline().is_some_and(|rem| rem.is_zero()) {
+        return Err(StoreError::DeadlineExceeded(
+            "gRPC deadline expired before op-head reconciliation".to_string(),
+        )
+        .into());
+    }
     // Fast path when heads are already converged (single atomic project + op_heads lookup);
     // Quarantine still fails closed first.
     let (_, initial_heads) = store.get_repo_project_and_op_heads(repo_id).await?;
@@ -360,12 +370,35 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
 
     // Coalesce concurrent in-process reconcile calls for the same `repo_id`.
     let repo_lock = repo_reconcile_mutex(repo_id);
-    let _guard = repo_lock.lock().await;
+    let _guard = match crate::resilience::remaining_rpc_deadline() {
+        Some(rem) if rem.is_zero() => {
+            return Err(StoreError::DeadlineExceeded(
+                "gRPC deadline expired waiting for reconciliation lock".to_string(),
+            )
+            .into());
+        }
+        Some(rem) => match tokio::time::timeout(rem, repo_lock.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(StoreError::DeadlineExceeded(
+                    "gRPC deadline exceeded waiting for reconciliation lock".to_string(),
+                )
+                .into());
+            }
+        },
+        None => repo_lock.lock().await,
+    };
 
     let mut attempt = 0usize;
     loop {
         check_quarantine(kill_switch, repo_id, Some(attempt))?;
 
+        if crate::resilience::remaining_rpc_deadline().is_some_and(|rem| rem.is_zero()) {
+            return Err(StoreError::DeadlineExceeded(
+                "gRPC deadline expired before op-head reconciliation attempt".to_string(),
+            )
+            .into());
+        }
         let (project_id, heads) = store.get_repo_project_and_op_heads(repo_id).await?;
         let mode = check_quarantine(kill_switch, repo_id, Some(attempt))?;
         if heads.len() <= 1 {
@@ -383,82 +416,123 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
         let store_clone = store.clone();
         let repo_id_owned = repo_id.to_string();
         let project_id_owned = project_id.clone();
+        // Propagate the caller's `RPC_DEADLINE` and `RPC_METRICS` across `spawn_blocking` so
+        // Spanner/PostgreSQL/SQLite calls inside `ServerOpStore`/`ServerBackend`/`ServerOpHeadsStore`
+        // inherit them.
+        let rpc_deadline = crate::resilience::current_rpc_deadline();
+        let rpc_metrics = metrics
+            .cloned()
+            .or_else(crate::resilience::current_rpc_metrics);
 
         let handle = tokio::task::spawn_blocking(move || {
-            pollster::block_on(async move {
-                let op_walk_budget = OpWalkBudget::new(max_op_walk_visited);
-                let op_store: Arc<dyn OpStore> =
-                    Arc::new(ServerOpStore::with_project_id_and_budget_verified(
-                        store_clone.clone(),
-                        repo_id_owned.clone(),
-                        project_id_owned.clone(),
-                        op_walk_budget,
-                    ));
-                let walk_budget = IndexWalkBudget::new(walk_limits);
-                let index = ServerIndex::with_budget_and_project(
-                    store_clone.clone(),
-                    repo_id_owned.clone(),
-                    project_id_owned.clone(),
-                    walk_budget,
-                );
-                if requires_client_rewrite_resolution(
-                    &store_clone,
-                    &repo_id_owned,
-                    &project_id_owned,
-                    &op_store,
-                    &index,
-                    &heads,
-                    max_op_walk_visited,
-                )
-                .await?
-                {
-                    return Ok(None);
-                }
+            pollster::block_on(crate::resilience::with_rpc_context(
+                rpc_deadline,
+                rpc_metrics,
+                async move {
+                    let work = async move {
+                        let op_walk_budget = OpWalkBudget::new(max_op_walk_visited);
+                        let op_store: Arc<dyn OpStore> =
+                            Arc::new(ServerOpStore::with_project_id_and_budget_verified(
+                                store_clone.clone(),
+                                repo_id_owned.clone(),
+                                project_id_owned.clone(),
+                                op_walk_budget,
+                            ));
+                        let walk_budget = IndexWalkBudget::new(walk_limits);
+                        let index = ServerIndex::with_budget_and_project(
+                            store_clone.clone(),
+                            repo_id_owned.clone(),
+                            project_id_owned.clone(),
+                            walk_budget,
+                        );
+                        if requires_client_rewrite_resolution(
+                            &store_clone,
+                            &repo_id_owned,
+                            &project_id_owned,
+                            &op_store,
+                            &index,
+                            &heads,
+                            max_op_walk_visited,
+                        )
+                        .await?
+                        {
+                            return Ok(None);
+                        }
 
-                let (ref user_settings, ref merge_options) = *RECONCILER_ENV;
-                let signer = signer_from_settings(user_settings).map_err(|e| ReconcileError {
-                    status: tonic::Status::internal(format!("failed to initialize signer: {e}")),
-                    transient: false,
-                })?;
-                let index_store = Arc::new(ServerIndexStore::from_index(index));
-                let submodule_store = Arc::new(ServerSubmoduleStore);
+                        let (ref user_settings, ref merge_options) = *RECONCILER_ENV;
+                        let signer = signer_from_settings(user_settings).map_err(|e| {
+                            tracing::error!(
+                                error = %e,
+                                "Failed to initialize op-head reconciliation signer"
+                            );
+                            ReconcileError {
+                                status: tonic::Status::internal("internal server error"),
+                                transient: false,
+                            }
+                        })?;
+                        let index_store = Arc::new(ServerIndexStore::from_index(index));
+                        let submodule_store = Arc::new(ServerSubmoduleStore);
 
-                let server_backend = Box::new(ServerBackend::with_project(
-                    store_clone.clone(),
-                    repo_id_owned.clone(),
-                    project_id_owned.clone(),
-                ));
-                let jj_store = JjStore::new(server_backend, signer, merge_options.clone());
-                // Pin both `project_id` and the validated `heads` snapshot so
-                // `RepoLoader::load_at_head()` merges strictly within `project_id` and atomically
-                // CAS-swaps the full snapshot via `compare_and_swap_op_heads_for_project`.
-                let op_heads_store: Arc<dyn OpHeadsStore> =
-                    Arc::new(ServerOpHeadsStore::with_expected_heads_for_project(
-                        store_clone,
-                        repo_id_owned,
-                        project_id_owned,
-                        heads,
-                    ));
+                        let server_backend = Box::new(ServerBackend::with_project(
+                            store_clone.clone(),
+                            repo_id_owned.clone(),
+                            project_id_owned.clone(),
+                        ));
+                        let jj_store = JjStore::new(server_backend, signer, merge_options.clone());
+                        // Pin both `project_id` and the validated `heads` snapshot so
+                        // `RepoLoader::load_at_head()` merges strictly within `project_id` and
+                        // atomically CAS-swaps the full snapshot via
+                        // `compare_and_swap_op_heads_for_project`.
+                        let op_heads_store: Arc<dyn OpHeadsStore> =
+                            Arc::new(ServerOpHeadsStore::with_expected_heads_for_project(
+                                store_clone,
+                                repo_id_owned,
+                                project_id_owned,
+                                heads,
+                            ));
 
-                let repo_loader = RepoLoader::new(
-                    user_settings.clone(),
-                    jj_store,
-                    Arc::new(ServerWorkspaceStore),
-                    op_store,
-                    op_heads_store,
-                    index_store,
-                    submodule_store,
-                );
+                        let repo_loader = RepoLoader::new(
+                            user_settings.clone(),
+                            jj_store,
+                            Arc::new(ServerWorkspaceStore),
+                            op_store,
+                            op_heads_store,
+                            index_store,
+                            submodule_store,
+                        );
 
-                match repo_loader.load_at_head(None).await {
-                    Ok(repo) => Ok(Some(repo.op_id().as_bytes().to_vec())),
-                    Err(err) if is_walk_budget_exceeded_in_repo_loader(&err) => Ok(None),
-                    Err(err) => Err(ReconcileError::from_repo_loader(err)),
-                }
-            })
+                        match repo_loader.load_at_head(None).await {
+                            Ok(repo) => Ok(Some(repo.op_id().as_bytes().to_vec())),
+                            Err(err) if is_walk_budget_exceeded_in_repo_loader(&err) => Ok(None),
+                            Err(err) => Err(ReconcileError::from_repo_loader(err)),
+                        }
+                    };
+
+                    // Bound the worker future itself by the active RPC deadline so CPU-heavy or
+                    // Memory/SQLite walks also abort promptly when the caller's budget elapses.
+                    match crate::resilience::remaining_rpc_deadline() {
+                        Some(rem) if rem.is_zero() => {
+                            Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                                "gRPC deadline expired before op-head reconciliation worker"
+                                    .to_string(),
+                            )))
+                        }
+                        Some(rem) => match tokio::time::timeout(rem, work).await {
+                            Ok(res) => res,
+                            Err(_) => {
+                                Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                                    "gRPC deadline exceeded during op-head reconciliation"
+                                        .to_string(),
+                                )))
+                            }
+                        },
+                        None => work.await,
+                    }
+                },
+            ))
         });
 
-        let reconcile_result = run_reconcile_join(handle).await;
+        let reconcile_result = run_reconcile_join_with_metrics(handle, metrics).await;
 
         match reconcile_result {
             Ok(Some(op_id)) => {
@@ -495,15 +569,25 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
                     )?));
                 }
                 if attempt + 1 < MAX_RETRIES && err.transient {
+                    let jitter = rand::random::<u64>() % MAX_JITTER_MS;
+                    let sleep_ms = (BASE_BACKOFF_MS << attempt.min(5)) + jitter;
+                    let sleep_dur = Duration::from_millis(sleep_ms);
+                    if let Some(rem) = crate::resilience::remaining_rpc_deadline()
+                        && rem <= sleep_dur
+                    {
+                        return Err(StoreError::DeadlineExceeded(
+                            "gRPC deadline insufficient for op-head reconciliation retry backoff"
+                                .to_string(),
+                        )
+                        .into());
+                    }
                     tracing::warn!(
                         repo_id = %repo_id,
                         attempt = attempt + 1,
                         error = %err.status,
                         "Transient op-head reconciliation failure; retrying"
                     );
-                    let jitter = rand::random::<u64>() % MAX_JITTER_MS;
-                    let sleep_ms = (BASE_BACKOFF_MS << attempt.min(5)) + jitter;
-                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    tokio::time::sleep(sleep_dur).await;
                     attempt += 1;
                 } else {
                     return Err(ReconcilePolicyError::Other(err.status));
@@ -513,15 +597,24 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
     }
 }
 
-async fn run_reconcile_join<T>(
+async fn run_reconcile_join_with_metrics<T>(
     handle: tokio::task::JoinHandle<Result<T, ReconcileError>>,
+    metrics: Option<&crate::metrics::ServerMetrics>,
 ) -> Result<T, ReconcileError> {
     match handle.await {
         Ok(res) => res,
-        Err(join_err) => Err(ReconcileError {
-            transient: false,
-            status: tonic::Status::internal(format!("reconciliation worker failed: {join_err}")),
-        }),
+        Err(join_err) => {
+            let is_cancelled = join_err.is_cancelled();
+            crate::resilience::handle_join_error("reconciliation worker", join_err, metrics);
+            Err(ReconcileError {
+                transient: false,
+                status: if is_cancelled {
+                    tonic::Status::cancelled("reconciliation worker cancelled")
+                } else {
+                    tonic::Status::internal("reconciliation worker failed")
+                },
+            })
+        }
     }
 }
 
@@ -549,6 +642,11 @@ async fn collect_exclusive_commits(
     let mut visited = HashSet::new();
     let mut exclusive = HashMap::new();
     while let Some(cid) = stack.pop() {
+        if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
+            return Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                "gRPC deadline expired during op-head commit ancestry walk".to_string(),
+            )));
+        }
         if !visited.insert(cid.clone()) {
             continue;
         }
@@ -560,6 +658,11 @@ async fn collect_exclusive_commits(
         }
         let mut in_unwanted = false;
         for u in newly_added_unwanted.iter().chain(unchanged_unwanted.iter()) {
+            if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
+                return Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                    "gRPC deadline expired during op-head commit ancestry walk".to_string(),
+                )));
+            }
             match index.is_ancestor(&cid, u).await {
                 Ok(true) => {
                     in_unwanted = true;
@@ -677,6 +780,11 @@ async fn fetch_op_bounded(
     visited_count: &mut usize,
     max_visited: usize,
 ) -> Result<Option<JjOperation>, ReconcileError> {
+    if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
+        return Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+            "gRPC deadline expired during op-head operation walk".to_string(),
+        )));
+    }
     if let Some(op) = ops.get(id) {
         return Ok(Some(op.clone()));
     }
@@ -1329,6 +1437,11 @@ async fn requires_client_rewrite_resolution(
 
     for i in 0..filtered_vec.len() {
         for j in (i + 1)..filtered_vec.len() {
+            if crate::resilience::remaining_rpc_deadline().is_some_and(|r| r.is_zero()) {
+                return Err(ReconcileError::from_store(StoreError::DeadlineExceeded(
+                    "gRPC deadline expired during op-head rewrite analysis".to_string(),
+                )));
+            }
             // Evaluate operations exclusive to each branch relative to the other (`::H_i ~ ::H_j`
             // and `::H_j ~ ::H_i`) alongside their closest common ancestors in a single bounded
             // timestamp-independent BFS so skewed timestamps or deep histories cannot blow up.
@@ -1343,7 +1456,6 @@ async fn requires_client_rewrite_resolution(
             else {
                 return Ok(true);
             };
-
             let mut pair_base_views = Vec::with_capacity(pair_base_ops.len());
             for b in &pair_base_ops {
                 let view = match b.view().await {

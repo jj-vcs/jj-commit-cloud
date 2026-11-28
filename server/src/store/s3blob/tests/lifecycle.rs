@@ -2493,3 +2493,395 @@ async fn s3_blob_store_contract_suite_live() {
     );
     crate::store::tests::run_blob_store_contract_tests(store).await;
 }
+
+#[tokio::test]
+async fn s3_read_bounded_body_propagates_deadline_exceeded_on_expired_or_stalled_stream() {
+    #[derive(Clone, Copy)]
+    enum BodyMode {
+        Immediate,
+        StalledMidStream,
+    }
+
+    let mode = Arc::new(Mutex::new(BodyMode::Immediate));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mode_c = Arc::clone(&mode);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let current_mode = *mode_c.lock().unwrap();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let stream = reader.get_mut();
+                match current_mode {
+                    BodyMode::Immediate => {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                            .await;
+                    }
+                    BodyMode::StalledMidStream => {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\npartial\r\n",
+                            )
+                            .await;
+                        let _ = stream.flush().await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{addr}/body");
+
+    // Already-expired RPC deadline returns DeadlineExceeded rather than a truncated empty body.
+    *mode.lock().unwrap() = BodyMode::Immediate;
+    let resp = client.get(&url).send().await.unwrap();
+    let expired = std::time::Instant::now()
+        .checked_sub(Duration::from_millis(10))
+        .unwrap_or_else(std::time::Instant::now);
+    let err = crate::resilience::with_rpc_deadline(
+        Some(expired),
+        read_bounded_body(resp, MAX_ERROR_BODY_BYTES),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded for expired deadline, got {err:?}"
+    );
+
+    // Mid-stream stall past RPC deadline returns DeadlineExceeded rather than partial bytes.
+    *mode.lock().unwrap() = BodyMode::StalledMidStream;
+    let resp = client.get(&url).send().await.unwrap();
+    let short_dl = std::time::Instant::now() + Duration::from_millis(50);
+    let err = crate::resilience::with_rpc_deadline(
+        Some(short_dl),
+        read_bounded_body(resp, MAX_ERROR_BODY_BYTES),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded for mid-stream stall, got {err:?}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn s3_deadline_expiry_on_400_403_and_retryable_5xx_returns_deadline_exceeded() {
+    #[derive(Clone, Copy)]
+    enum ErrMode {
+        Stalled400,
+        Fast400RequestTimeout,
+        Stalled403,
+        FastRetryable(u16),
+        FastThrottled(u16),
+        StalledRetryable(u16),
+    }
+
+    let mode = Arc::new(Mutex::new(ErrMode::Stalled400));
+    let target_deadline: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mode_c = Arc::clone(&mode);
+    let target_deadline_c = Arc::clone(&target_deadline);
+    let count_c = Arc::clone(&req_count);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let current_mode = *mode_c.lock().unwrap();
+            let dl_target = *target_deadline_c.lock().unwrap();
+            let count = Arc::clone(&count_c);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                let stream = reader.get_mut();
+                match current_mode {
+                    ErrMode::Stalled400 => {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n<Error>\r\n",
+                            )
+                            .await;
+                        let _ = stream.flush().await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    ErrMode::Fast400RequestTimeout => {
+                        if let Some(dl) = dl_target {
+                            let delay = dl
+                                .saturating_duration_since(std::time::Instant::now())
+                                .saturating_sub(Duration::from_millis(10));
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                        }
+                        let body = b"<Error><Code>RequestTimeout</Code></Error>";
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                    ErrMode::Stalled403 => {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n<Error>\r\n",
+                            )
+                            .await;
+                        let _ = stream.flush().await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    ErrMode::FastRetryable(code) => {
+                        if let Some(dl) = dl_target {
+                            let delay = dl
+                                .saturating_duration_since(std::time::Instant::now())
+                                .saturating_sub(Duration::from_millis(10));
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                        }
+                        let body = b"<Error><Code>ServiceUnavailable</Code></Error>";
+                        let resp = format!(
+                            "HTTP/1.1 {code} Retryable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                    ErrMode::FastThrottled(code) => {
+                        let body = if code == 429 {
+                            b"<Error><Code>TooManyRequests</Code></Error>".as_slice()
+                        } else {
+                            b"<Error><Code>SlowDown</Code></Error>".as_slice()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {code} Throttled\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    }
+                    ErrMode::StalledRetryable(code) => {
+                        let resp = format!(
+                            "HTTP/1.1 {code} Retryable\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n<Error>\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let store = S3BlobStore::connect(&S3ConnectConfig {
+        bucket: "deadline-err-bucket".to_string(),
+        endpoint: Some(format!("http://{addr}")),
+        auto_create_bucket: Some(false),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let blob_id = [0xde, 0xad, 0xbe, 0xef];
+    let key = S3BlobStore::object_key(&blob_id).unwrap();
+    let encoded_path = store.object_path(&key);
+
+    // Slow 400 error body stalling past RPC deadline surfaces DeadlineExceeded, not InvalidArgument.
+    *mode.lock().unwrap() = ErrMode::Stalled400;
+    *target_deadline.lock().unwrap() = None;
+    let before = req_count.load(Ordering::SeqCst);
+    let err = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + Duration::from_millis(150)),
+        store.get_blob(&blob_id),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded for stalled 400 body, got {err:?}"
+    );
+    assert_eq!(req_count.load(Ordering::SeqCst) - before, 1);
+
+    // 400 RequestTimeout arriving with < 10ms remaining (less than RETRY_BASE_DELAY_MS) surfaces
+    // DeadlineExceeded rather than InvalidArgument or Unavailable.
+    *mode.lock().unwrap() = ErrMode::Fast400RequestTimeout;
+    let dl = std::time::Instant::now() + Duration::from_millis(200);
+    *target_deadline.lock().unwrap() = Some(dl);
+    let before = req_count.load(Ordering::SeqCst);
+    let err = crate::resilience::with_rpc_deadline(Some(dl), store.get_blob(&blob_id))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded for tight-deadline 400 RequestTimeout, got {err:?}"
+    );
+    assert_eq!(req_count.load(Ordering::SeqCst) - before, 1);
+
+    // Slow 403 error body stalling past RPC deadline surfaces DeadlineExceeded, not PermissionDenied.
+    *mode.lock().unwrap() = ErrMode::Stalled403;
+    *target_deadline.lock().unwrap() = None;
+    let before = req_count.load(Ordering::SeqCst);
+    let err = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + Duration::from_millis(150)),
+        store.get_blob(&blob_id),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StoreError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded for stalled 403 body, got {err:?}"
+    );
+    assert_eq!(req_count.load(Ordering::SeqCst) - before, 1);
+
+    // Retryable 503 ServiceUnavailable and 500 under a tight deadline (retry skipped due to
+    // deadline expiry) and with stalled error bodies on the final attempt both return
+    // DeadlineExceeded, while max-attempts exhaustion without a deadline still returns Unavailable.
+    for code in [503u16, 500u16] {
+        *mode.lock().unwrap() = ErrMode::FastRetryable(code);
+        let dl = std::time::Instant::now() + Duration::from_millis(200);
+        *target_deadline.lock().unwrap() = Some(dl);
+        let before = req_count.load(Ordering::SeqCst);
+        let err = crate::resilience::with_rpc_deadline(Some(dl), store.get_blob(&blob_id))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::DeadlineExceeded(_)),
+            "HTTP {code} under tight deadline must return DeadlineExceeded, got {err:?}"
+        );
+        assert_eq!(req_count.load(Ordering::SeqCst) - before, 1);
+
+        // Final attempt (`retry_allowed = false`) stalling while reading the error body under an
+        // active RPC deadline returns DeadlineExceeded instead of masking with empty-body status.
+        *mode.lock().unwrap() = ErrMode::StalledRetryable(code);
+        *target_deadline.lock().unwrap() = None;
+        let before = req_count.load(Ordering::SeqCst);
+        let err = crate::resilience::with_rpc_deadline(
+            Some(std::time::Instant::now() + Duration::from_millis(150)),
+            store.send_request_attempt(
+                "GET object",
+                Method::GET,
+                &encoded_path,
+                &[],
+                EMPTY_PAYLOAD_SHA256,
+                None,
+                false,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, StoreError::DeadlineExceeded(_)),
+            "stalled final-attempt HTTP {code} must return DeadlineExceeded, got {err:?}"
+        );
+        assert_eq!(req_count.load(Ordering::SeqCst) - before, 1);
+
+        // Without an RPC deadline, exhausting retries still maps to Unavailable.
+        *mode.lock().unwrap() = ErrMode::FastRetryable(code);
+        *target_deadline.lock().unwrap() = None;
+        let err = store
+            .send_request_attempt(
+                "GET object",
+                Method::GET,
+                &encoded_path,
+                &[],
+                EMPTY_PAYLOAD_SHA256,
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::Unavailable(_)),
+            "HTTP {code} without deadline must map to Unavailable, got {err:?}"
+        );
+    }
+
+    // Non-retryable throttling (HTTP 429 and HTTP 503 SlowDown) under an active RPC deadline
+    // fails immediately as ResourceExhausted in 1 attempt without sleeping, while a stalled error
+    // body past the deadline surfaces DeadlineExceeded.
+    for code in [429u16, 503u16] {
+        *mode.lock().unwrap() = ErrMode::FastThrottled(code);
+        *target_deadline.lock().unwrap() = None;
+        let before = req_count.load(Ordering::SeqCst);
+        let err = crate::resilience::with_rpc_deadline(
+            Some(std::time::Instant::now() + Duration::from_secs(2)),
+            store.get_blob(&blob_id),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, StoreError::ResourceExhausted(_)),
+            "fast throttled HTTP {code} must fail immediately as ResourceExhausted, got {err:?}"
+        );
+        assert_eq!(req_count.load(Ordering::SeqCst) - before, 1);
+
+        *mode.lock().unwrap() = ErrMode::StalledRetryable(code);
+        let before = req_count.load(Ordering::SeqCst);
+        let err = crate::resilience::with_rpc_deadline(
+            Some(std::time::Instant::now() + Duration::from_millis(150)),
+            store.get_blob(&blob_id),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, StoreError::DeadlineExceeded(_)),
+            "stalled HTTP {code} error body must return DeadlineExceeded, got {err:?}"
+        );
+        assert_eq!(req_count.load(Ordering::SeqCst) - before, 1);
+    }
+
+    // Directly exercise `handle_attempt_response` with already-received responses under an
+    // already-expired deadline (zero timing race).
+    let raw_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let raw_url = format!("http://{addr}/direct");
+    let expired = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+    *target_deadline.lock().unwrap() = None;
+    for direct_mode in [
+        ErrMode::FastRetryable(503),
+        ErrMode::FastRetryable(500),
+        ErrMode::FastThrottled(429),
+        ErrMode::FastThrottled(503),
+        ErrMode::Fast400RequestTimeout,
+    ] {
+        *mode.lock().unwrap() = direct_mode;
+        let resp = raw_client.get(&raw_url).send().await.unwrap();
+        let err = crate::resilience::with_rpc_deadline(
+            Some(expired),
+            handle_attempt_response("GET object", resp, true),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, StoreError::DeadlineExceeded(_)),
+            "handle_attempt_response with retry_allowed=true and expired deadline must return DeadlineExceeded, got {err:?}"
+        );
+    }
+
+    server.abort();
+}

@@ -1400,7 +1400,6 @@ async fn server_auth_state_rate_limits_oidc_and_k8s_backend_failures_independent
         assert_eq!(state.oidc_backend_warn_limiter.suppressed_count(), 2);
     }
 }
-
 #[test]
 fn compute_stable_caller_key_isolates_claims_and_skips_static_tokens() {
     let base = CallerIdentity {
@@ -1932,4 +1931,311 @@ async fn authorized_store_put_commit_enforces_actor_attribution_unconditionally(
             "non-actor external_ids must be preserved for {desc:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn oidc_jwks_deadline_exceeded_does_not_poison_initial_or_forced_refresh_cooldowns() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+    use jsonwebtoken::jwk::PublicKeyUse;
+    use jsonwebtoken::{EncodingKey, Header};
+
+    let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+    let gen_es256 = |kid: &str| {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let encoding_key = EncodingKey::from_ec_der(pkcs8.as_ref());
+        let mut jwk = Jwk::from_encoding_key(&encoding_key, Algorithm::ES256).unwrap();
+        jwk.common.key_id = Some(kid.to_string());
+        jwk.common.public_key_use = Some(PublicKeyUse::Signature);
+        (encoding_key, jwk)
+    };
+
+    let (enc_k1, jwk_k1) = gen_es256("k1");
+    let (enc_k2, jwk_k2) = gen_es256("k2");
+
+    let jwks_state = Arc::new(std::sync::Mutex::new(JwkSet {
+        keys: vec![jwk_k1.clone()],
+    }));
+    let stall_jwks = Arc::new(AtomicBool::new(true));
+    let jwks_requests = Arc::new(AtomicUsize::new(0));
+
+    let jwks_c = Arc::clone(&jwks_state);
+    let stall_c = Arc::clone(&stall_jwks);
+    let reqs_c = Arc::clone(&jwks_requests);
+    let app = axum::Router::new().route(
+        "/jwks.json",
+        axum::routing::get(move || {
+            let jwks = Arc::clone(&jwks_c);
+            let stall = Arc::clone(&stall_c);
+            let reqs = Arc::clone(&reqs_c);
+            async move {
+                reqs.fetch_add(1, Ordering::SeqCst);
+                if stall.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                let snapshot = jwks.lock().unwrap().clone();
+                axum::Json(snapshot)
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let issuer = format!("http://{addr}");
+    let mut cfg = OidcAuthConfig::new(&issuer, "cloud-jj");
+    cfg.jwks_uri = Some(format!("{issuer}/jwks.json"));
+    // Long 60s cooldown so poisoning either cooldown timestamp would immediately fail the next call.
+    let validator =
+        OidcValidator::with_cache_timings(cfg, Duration::from_secs(60), Duration::from_secs(60))
+            .unwrap();
+
+    let exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    let claims = serde_json::json!({
+        "iss": issuer,
+        "aud": "cloud-jj",
+        "sub": "actor-1",
+        "exp": exp,
+    });
+    let mut h1 = Header::new(Algorithm::ES256);
+    h1.kid = Some("k1".to_string());
+    let token_k1 = jsonwebtoken::encode(&h1, &claims, &enc_k1).unwrap();
+    let mut h2 = Header::new(Algorithm::ES256);
+    h2.kid = Some("k2".to_string());
+    let token_k2 = jsonwebtoken::encode(&h2, &claims, &enc_k2).unwrap();
+
+    // 1. Initial JWKS fetch hitting a tight caller deadline must NOT poison
+    // `last_initial_fetch_failure`.
+    let initial_err = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + Duration::from_millis(200)),
+        validator.verify_detailed(&token_k1),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(initial_err, VerifyError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded on stalled initial fetch, got {initial_err:?}"
+    );
+    assert_eq!(jwks_requests.load(Ordering::SeqCst), 1);
+
+    stall_jwks.store(false, Ordering::SeqCst);
+    let id1 = validator
+        .verify_detailed(&token_k1)
+        .await
+        .expect("initial fetch must not be blocked by cooldown after DeadlineExceeded");
+    assert_eq!(id1.identity.subject, "actor-1");
+    assert_eq!(jwks_requests.load(Ordering::SeqCst), 2);
+
+    // 2. Miss-triggered forced JWKS refresh hitting a tight caller deadline must NOT poison
+    // `last_forced_refresh`.
+    jwks_state.lock().unwrap().keys = vec![jwk_k1, jwk_k2];
+    stall_jwks.store(true, Ordering::SeqCst);
+    let refresh_err = crate::resilience::with_rpc_deadline(
+        Some(std::time::Instant::now() + Duration::from_millis(200)),
+        validator.verify_detailed(&token_k2),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(refresh_err, VerifyError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded on stalled forced refresh, got {refresh_err:?}"
+    );
+    assert_eq!(jwks_requests.load(Ordering::SeqCst), 3);
+
+    stall_jwks.store(false, Ordering::SeqCst);
+    let id2 = validator
+        .verify_detailed(&token_k2)
+        .await
+        .expect("forced refresh must not be blocked by cooldown after DeadlineExceeded");
+    assert_eq!(id2.identity.subject, "actor-1");
+    assert_eq!(jwks_requests.load(Ordering::SeqCst), 4);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn k8s_tokenreview_leader_deadline_exceeded_promotes_coalesced_waiter() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let first_req_started = Arc::new(tokio::sync::Notify::new());
+    let (release_first_tx, release_first_rx) = tokio::sync::watch::channel(false);
+    let requests = Arc::new(AtomicUsize::new(0));
+
+    let started_c = Arc::clone(&first_req_started);
+    let reqs_c = Arc::clone(&requests);
+    let app = axum::Router::new().route(
+        "/apis/authentication.k8s.io/v1/tokenreviews",
+        axum::routing::post(move || {
+            let started = Arc::clone(&started_c);
+            let reqs = Arc::clone(&reqs_c);
+            let mut release_rx = release_first_rx.clone();
+            async move {
+                let attempt = reqs.fetch_add(1, Ordering::SeqCst) + 1;
+                if attempt == 1 {
+                    started.notify_one();
+                    let _ = release_rx.wait_for(|&open| open).await;
+                }
+                (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(serde_json::json!({
+                        "apiVersion": "authentication.k8s.io/v1",
+                        "kind": "TokenReview",
+                        "status": {
+                            "authenticated": true,
+                            "user": {
+                                "username": "system:serviceaccount:ns:promoted-sa",
+                                "uid": "sa-uid-promoted"
+                            }
+                        }
+                    })),
+                )
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let validator = Arc::new(
+        K8sTokenReviewValidator::with_cache_ttl(
+            K8sTokenReviewConfig::new(format!("http://{addr}")),
+            Duration::from_secs(30),
+        )
+        .unwrap(),
+    );
+
+    // Case 1: Leader hits a tight local deadline during outbound TokenReview HTTP call; it must
+    // drop its guard without publishing DeadlineExceeded so a coalesced waiter promotes a new
+    // leader and succeeds.
+    let leader = tokio::spawn({
+        let v = Arc::clone(&validator);
+        async move {
+            crate::resilience::with_rpc_deadline(
+                Some(std::time::Instant::now() + Duration::from_millis(250)),
+                v.verify_detailed("coalesced-token"),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), first_req_started.notified())
+        .await
+        .expect("leader should initiate first TokenReview request");
+
+    let waiter = tokio::spawn({
+        let v = Arc::clone(&validator);
+        async move {
+            crate::resilience::with_rpc_deadline(
+                Some(std::time::Instant::now() + Duration::from_secs(5)),
+                v.verify_detailed("coalesced-token"),
+            )
+            .await
+        }
+    });
+    // Wait briefly to confirm the waiter coalesced onto the leader rather than sending a second
+    // concurrent request immediately.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    let (leader_res, waiter_res) = tokio::join!(leader, waiter);
+    assert!(
+        matches!(leader_res.unwrap(), Err(VerifyError::DeadlineExceeded(_))),
+        "tight leader must fail with DeadlineExceeded"
+    );
+    let waiter_id = waiter_res
+        .unwrap()
+        .expect("coalesced waiter with longer budget must promote and succeed");
+    assert_eq!(
+        waiter_id.identity.subject,
+        "system:serviceaccount:ns:promoted-sa"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(validator.in_flight_len(), 0);
+
+    // Case 2: Leader hits a tight local deadline waiting for a concurrency permit; coalesced
+    // waiter with a longer budget promotes once the permit frees and succeeds.
+    let _ = release_first_tx.send(false);
+    requests.store(0, Ordering::SeqCst);
+    let limited_validator = Arc::new(
+        K8sTokenReviewValidator::with_limits_for_test(
+            K8sTokenReviewConfig::new(format!("http://{addr}")),
+            Duration::from_secs(30),
+            1,
+            4,
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+    );
+
+    let occupier = tokio::spawn({
+        let v = Arc::clone(&limited_validator);
+        async move { v.verify_detailed("occupy-token").await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), first_req_started.notified())
+        .await
+        .expect("occupier should hold the single concurrency permit");
+
+    let queued_leader = tokio::spawn({
+        let v = Arc::clone(&limited_validator);
+        async move {
+            crate::resilience::with_rpc_deadline(
+                Some(std::time::Instant::now() + Duration::from_millis(200)),
+                v.verify_detailed("queued-shared-token"),
+            )
+            .await
+        }
+    });
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while limited_validator.in_flight_len() < 2 {
+        assert!(tokio::time::Instant::now() < wait_deadline);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let queued_waiter = tokio::spawn({
+        let v = Arc::clone(&limited_validator);
+        async move {
+            crate::resilience::with_rpc_deadline(
+                Some(std::time::Instant::now() + Duration::from_secs(5)),
+                v.verify_detailed("queued-shared-token"),
+            )
+            .await
+        }
+    });
+    // Let `queued_waiter` coalesce onto `queued_leader`'s watch channel before the leader's
+    // 200ms deadline elapses.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    assert!(matches!(
+        queued_leader.await.unwrap(),
+        Err(VerifyError::DeadlineExceeded(_))
+    ));
+    let _ = release_first_tx.send(true);
+    let occupier_id = occupier.await.unwrap().expect("occupier should succeed");
+    assert_eq!(
+        occupier_id.identity.subject,
+        "system:serviceaccount:ns:promoted-sa"
+    );
+    let promoted_id = queued_waiter
+        .await
+        .unwrap()
+        .expect("queued waiter must promote after leader's permit wait hits DeadlineExceeded");
+    assert_eq!(
+        promoted_id.identity.subject,
+        "system:serviceaccount:ns:promoted-sa"
+    );
+    assert_eq!(limited_validator.in_flight_len(), 0);
+
+    server.abort();
 }
