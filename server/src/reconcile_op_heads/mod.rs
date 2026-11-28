@@ -20,26 +20,29 @@
 //! pins all adapters (`ServerBackend`, `ServerOpStore`, `ServerOpHeadsStore`, `ServerIndex`,
 //! `ServerIndexStore`) to that `project_id`, writing the merged `View` and `Operation`
 //! through project-pinned `*_for_project` calls before atomically swapping the validated
-//! head snapshot via [`ServerOpHeadsStore::with_expected_heads_for_project`] CAS. Server-authored
-//! merge operations carry `"jj-cc-server"` hostname and username metadata.
+//! head snapshot via [`ServerOpHeadsStore::with_expected_heads_for_project`] CAS.
 //!
 //! # Concurrency and Merge Invariants
-//! In-process callers targeting the same `repo_id` serialize behind a per-repository
-//! async mutex, while concurrent cross-process writers fail CAS with [`StoreError::CasConflict`]
-//! and retry through rewrite-safety checks. Divergent rewrites, abandons, missing
-//! `commit_predecessors`, or walks exceeding safety caps fail closed with
-//! `client_resolution_required = true`.
+//! In-process callers targeting the same `repo_id` serialize behind a per-repository async
+//! mutex, while concurrent cross-process writers retry [`StoreError::CasConflict`] through
+//! rewrite-safety checks. Divergent rewrites, abandons, missing `commit_predecessors`, walks
+//! exceeding safety caps, or [`ReconcileRepoMode::Bypass`] on divergent heads fail closed with
+//! `client_resolution_required = true`. [`ReconcileRepoMode::Quarantine`] fails closed before
+//! store reads with non-retryable `FAILED_PRECONDITION` to shed load during merge storms.
 //!
 //! # Cross-Process and RPC Boundaries
-//! Runs `RepoLoader::load_at_head()` (`!Send` due to `dyn Repo`) on Tokio's
-//! `spawn_blocking` pool via `pollster::block_on`, preserving typed [`StoreError`] gRPC
-//! status codes and retrying transient failures with bounded exponential backoff.
+//! Runs `RepoLoader::load_at_head()` (`!Send` due to `dyn Repo`) on Tokio's `spawn_blocking`
+//! pool via `pollster::block_on`, preserving typed [`StoreError`] gRPC status codes and
+//! retrying transient failures with bounded exponential backoff.
 
 #![allow(elided_lifetimes_in_paths)]
 
 mod errors;
+mod kill_switch;
 #[cfg(test)]
 mod tests;
+
+pub use kill_switch::{ReconcileKillSwitch, ReconcileRepoMode};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -128,25 +131,167 @@ fn single_head_response(
     })
 }
 
-pub async fn reconcile_repo_op_heads_proto_with_metrics(
+fn quarantine_status(repo_id: &str) -> tonic::Status {
+    tonic::Status::failed_precondition(format!(
+        "server op-head reconciliation is quarantined for repository '{repo_id}'"
+    ))
+}
+
+enum ReconcileOutcome {
+    Merged(cc_common::op_store::ReconcileOpHeadsResponse),
+    ClientFallback(cc_common::op_store::ReconcileOpHeadsResponse),
+    KillSwitchBypass(cc_common::op_store::ReconcileOpHeadsResponse),
+}
+
+enum ReconcilePolicyError {
+    Quarantined(tonic::Status),
+    Other(tonic::Status),
+}
+
+impl From<tonic::Status> for ReconcilePolicyError {
+    fn from(status: tonic::Status) -> Self {
+        Self::Other(status)
+    }
+}
+
+impl From<StoreError> for ReconcilePolicyError {
+    fn from(err: StoreError) -> Self {
+        Self::Other(err.into())
+    }
+}
+
+fn check_quarantine(
+    kill_switch: Option<&ReconcileKillSwitch>,
+    repo_id: &str,
+    attempt: Option<usize>,
+) -> Result<ReconcileRepoMode, ReconcilePolicyError> {
+    let mode = kill_switch
+        .map(|ks| ks.mode_for(repo_id))
+        .unwrap_or(ReconcileRepoMode::Normal);
+    if mode == ReconcileRepoMode::Quarantine {
+        if let Some(attempt) = attempt {
+            tracing::warn!(
+                repo_id = %repo_id,
+                attempt = attempt + 1,
+                "Server op-head reconciliation quarantined by per-repo kill switch"
+            );
+        } else {
+            tracing::warn!(
+                repo_id = %repo_id,
+                "Server op-head reconciliation quarantined by per-repo kill switch"
+            );
+        }
+        return Err(ReconcilePolicyError::Quarantined(quarantine_status(
+            repo_id,
+        )));
+    }
+    Ok(mode)
+}
+
+fn bypass_response(
+    repo_id: &str,
+    heads: Vec<Vec<u8>>,
+) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+    for head in &heads {
+        if head.len() != cc_common::OPERATION_ID_LENGTH {
+            return Err(StoreError::Corruption(format!(
+                "stored op_head in repo '{repo_id}' must be {} bytes (got {} bytes)",
+                cc_common::OPERATION_ID_LENGTH,
+                head.len()
+            ))
+            .into());
+        }
+    }
+    tracing::warn!(
+        repo_id = %repo_id,
+        head_count = heads.len(),
+        "Server op-head reconciliation bypassed by per-repo kill switch; returning active heads for client resolution"
+    );
+    Ok(cc_common::op_store::ReconcileOpHeadsResponse {
+        op_head: Vec::new(),
+        client_resolution_required: true,
+        current_op_head_ids: heads,
+    })
+}
+
+/// Reconciles operation heads for `repo_id` under an optional per-repository
+/// [`ReconcileKillSwitch`] policy and records outcome metrics when `metrics` is provided.
+///
+/// Mode semantics:
+/// - [`ReconcileRepoMode::Quarantine`]: checked upfront before any store read or per-repo lock,
+///   re-checked ahead of the pre-lock and in-loop `heads.len() <= 1` single-head fast paths,
+///   after lock acquisition, and before retry backoff or fallback responses, so dynamic toggles
+///   fail closed with non-retryable `FAILED_PRECONDITION` even on converged repositories.
+///   Increments `reconcile_kill_switch_quarantine_total` without incrementing
+///   `reconcile_op_heads_total`.
+/// - [`ReconcileRepoMode::Bypass`]: allows already-converged repositories (`heads.len() <= 1`)
+///   to take the zero-merge single-head fast path (`reconcile_merged_total`), and on divergent
+///   heads (`heads.len() > 1`) skips `jj_lib` merging and DB writes to return
+///   `client_resolution_required = true` with validated `current_op_head_ids`, incrementing both
+///   `reconcile_client_fallback_total` and `reconcile_kill_switch_bypass_total`. Re-checked
+///   inside the retry loop after lock acquisition and after transient failures so dynamic toggles
+///   take effect immediately without waiting on backoff sleep.
+pub async fn reconcile_repo_op_heads_proto_with_policy_and_metrics(
     store: Arc<CompositeStore>,
     repo_id: &str,
+    kill_switch: Option<&ReconcileKillSwitch>,
     metrics: Option<&crate::metrics::ServerMetrics>,
 ) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
-    let response = reconcile_repo_op_heads_proto(store, repo_id).await?;
-    if let Some(m) = metrics {
-        m.record_reconcile_op_heads(response.client_resolution_required);
+    match reconcile_repo_op_heads_with_policy_and_budgets(
+        store,
+        repo_id,
+        kill_switch,
+        IndexWalkLimits::default(),
+        MAX_OP_WALK_VISITED,
+    )
+    .await
+    {
+        Ok(ReconcileOutcome::Merged(response)) => {
+            if let Some(m) = metrics {
+                m.record_reconcile_op_heads(false);
+            }
+            Ok(response)
+        }
+        Ok(ReconcileOutcome::ClientFallback(response)) => {
+            if let Some(m) = metrics {
+                m.record_reconcile_op_heads(true);
+            }
+            Ok(response)
+        }
+        Ok(ReconcileOutcome::KillSwitchBypass(response)) => {
+            if let Some(m) = metrics {
+                m.record_reconcile_kill_switch_bypass();
+            }
+            Ok(response)
+        }
+        Err(ReconcilePolicyError::Quarantined(status)) => {
+            if let Some(m) = metrics {
+                m.record_reconcile_kill_switch_quarantine();
+            }
+            Err(status)
+        }
+        Err(ReconcilePolicyError::Other(status)) => Err(status),
     }
-    Ok(response)
 }
 
 pub async fn reconcile_repo_op_heads_proto(
     store: Arc<CompositeStore>,
     repo_id: &str,
 ) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
-    reconcile_repo_op_heads_with_limits(store, repo_id, IndexWalkLimits::default()).await
+    reconcile_repo_op_heads_proto_with_policy(store, repo_id, None).await
 }
 
+/// Reconciles operation heads for `repo_id` while enforcing an optional per-repository
+/// [`ReconcileKillSwitch`] policy.
+pub async fn reconcile_repo_op_heads_proto_with_policy(
+    store: Arc<CompositeStore>,
+    repo_id: &str,
+    kill_switch: Option<&ReconcileKillSwitch>,
+) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+    reconcile_repo_op_heads_proto_with_policy_and_metrics(store, repo_id, kill_switch, None).await
+}
+
+#[cfg(test)]
 pub(crate) async fn reconcile_repo_op_heads_with_limits(
     store: Arc<CompositeStore>,
     repo_id: &str,
@@ -155,20 +300,62 @@ pub(crate) async fn reconcile_repo_op_heads_with_limits(
     reconcile_repo_op_heads_with_budgets(store, repo_id, walk_limits, MAX_OP_WALK_VISITED).await
 }
 
+#[cfg(test)]
 pub(crate) async fn reconcile_repo_op_heads_with_budgets(
     store: Arc<CompositeStore>,
     repo_id: &str,
     walk_limits: IndexWalkLimits,
     max_op_walk_visited: usize,
 ) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+    match reconcile_repo_op_heads_with_policy_and_budgets(
+        store,
+        repo_id,
+        None,
+        walk_limits,
+        max_op_walk_visited,
+    )
+    .await
+    {
+        Ok(
+            ReconcileOutcome::Merged(response)
+            | ReconcileOutcome::ClientFallback(response)
+            | ReconcileOutcome::KillSwitchBypass(response),
+        ) => Ok(response),
+        Err(ReconcilePolicyError::Quarantined(status) | ReconcilePolicyError::Other(status)) => {
+            Err(status)
+        }
+    }
+}
+
+async fn reconcile_repo_op_heads_with_policy_and_budgets(
+    store: Arc<CompositeStore>,
+    repo_id: &str,
+    kill_switch: Option<&ReconcileKillSwitch>,
+    walk_limits: IndexWalkLimits,
+    max_op_walk_visited: usize,
+) -> Result<ReconcileOutcome, ReconcilePolicyError> {
     const MAX_RETRIES: usize = 6;
     const BASE_BACKOFF_MS: u64 = 20;
     const MAX_JITTER_MS: u64 = 15;
 
-    // Fast path when heads are already converged (single atomic project + op_heads lookup).
+    // Shed load before touching MetadataStore when a thrashing repository is quarantined.
+    check_quarantine(kill_switch, repo_id, None)?;
+
+    // Fast path when heads are already converged (single atomic project + op_heads lookup);
+    // Quarantine still fails closed first.
     let (_, initial_heads) = store.get_repo_project_and_op_heads(repo_id).await?;
+    let mode = check_quarantine(kill_switch, repo_id, None)?;
     if initial_heads.len() <= 1 {
-        return single_head_response(repo_id, initial_heads);
+        return Ok(ReconcileOutcome::Merged(single_head_response(
+            repo_id,
+            initial_heads,
+        )?));
+    }
+    if mode == ReconcileRepoMode::Bypass {
+        return Ok(ReconcileOutcome::KillSwitchBypass(bypass_response(
+            repo_id,
+            initial_heads,
+        )?));
     }
 
     // Coalesce concurrent in-process reconcile calls for the same `repo_id`.
@@ -177,9 +364,19 @@ pub(crate) async fn reconcile_repo_op_heads_with_budgets(
 
     let mut attempt = 0usize;
     loop {
+        check_quarantine(kill_switch, repo_id, Some(attempt))?;
+
         let (project_id, heads) = store.get_repo_project_and_op_heads(repo_id).await?;
+        let mode = check_quarantine(kill_switch, repo_id, Some(attempt))?;
         if heads.len() <= 1 {
-            return single_head_response(repo_id, heads);
+            return Ok(ReconcileOutcome::Merged(single_head_response(
+                repo_id, heads,
+            )?));
+        }
+        if mode == ReconcileRepoMode::Bypass {
+            return Ok(ReconcileOutcome::KillSwitchBypass(bypass_response(
+                repo_id, heads,
+            )?));
         }
         let heads_snapshot = heads.clone();
 
@@ -265,33 +462,52 @@ pub(crate) async fn reconcile_repo_op_heads_with_budgets(
 
         match reconcile_result {
             Ok(Some(op_id)) => {
-                return Ok(cc_common::op_store::ReconcileOpHeadsResponse {
-                    current_op_head_ids: vec![op_id.clone()],
-                    op_head: op_id,
-                    client_resolution_required: false,
-                });
+                return Ok(ReconcileOutcome::Merged(
+                    cc_common::op_store::ReconcileOpHeadsResponse {
+                        current_op_head_ids: vec![op_id.clone()],
+                        op_head: op_id,
+                        client_resolution_required: false,
+                    },
+                ));
             }
             Ok(None) => {
-                return Ok(cc_common::op_store::ReconcileOpHeadsResponse {
-                    op_head: Vec::new(),
-                    client_resolution_required: true,
-                    current_op_head_ids: heads_snapshot,
-                });
-            }
-            Err(err) if attempt + 1 < MAX_RETRIES && err.transient => {
-                tracing::warn!(
-                    repo_id = %repo_id,
-                    attempt = attempt + 1,
-                    error = %err.status,
-                    "Transient op-head reconciliation failure; retrying"
-                );
-                let jitter = rand::random::<u64>() % MAX_JITTER_MS;
-                let sleep_ms = (BASE_BACKOFF_MS << attempt.min(5)) + jitter;
-                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-                attempt += 1;
+                check_quarantine(kill_switch, repo_id, Some(attempt))?;
+                return Ok(ReconcileOutcome::ClientFallback(
+                    cc_common::op_store::ReconcileOpHeadsResponse {
+                        op_head: Vec::new(),
+                        client_resolution_required: true,
+                        current_op_head_ids: heads_snapshot,
+                    },
+                ));
             }
             Err(err) => {
-                return Err(err.status);
+                let mode = check_quarantine(kill_switch, repo_id, Some(attempt))?;
+                if mode == ReconcileRepoMode::Bypass && err.transient {
+                    let (_, heads) = store.get_repo_project_and_op_heads(repo_id).await?;
+                    check_quarantine(kill_switch, repo_id, Some(attempt))?;
+                    if heads.len() <= 1 {
+                        return Ok(ReconcileOutcome::Merged(single_head_response(
+                            repo_id, heads,
+                        )?));
+                    }
+                    return Ok(ReconcileOutcome::KillSwitchBypass(bypass_response(
+                        repo_id, heads,
+                    )?));
+                }
+                if attempt + 1 < MAX_RETRIES && err.transient {
+                    tracing::warn!(
+                        repo_id = %repo_id,
+                        attempt = attempt + 1,
+                        error = %err.status,
+                        "Transient op-head reconciliation failure; retrying"
+                    );
+                    let jitter = rand::random::<u64>() % MAX_JITTER_MS;
+                    let sleep_ms = (BASE_BACKOFF_MS << attempt.min(5)) + jitter;
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    attempt += 1;
+                } else {
+                    return Err(ReconcilePolicyError::Other(err.status));
+                }
             }
         }
     }

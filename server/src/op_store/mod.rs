@@ -25,7 +25,9 @@
 //! # Concurrency and Merge Invariants
 //! `UpdateOpHeads` delegates to `MetadataStore::update_op_heads` in an atomic
 //! per-repository transaction, removing superseded `old_op_head_ids` while preserving
-//! concurrent sibling heads for lock-free client-side reconciliation.
+//! concurrent sibling heads for lock-free client-side reconciliation. `ReconcileOpHeads`
+//! enforces optional per-repository [`ReconcileKillSwitch`] policies (`Bypass` and
+//! `Quarantine`) while keeping `GetOpHeads` pure and unaffected.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Synthesizes the all-zero root `Operation` and root `View` on read without requiring
@@ -43,6 +45,7 @@ use crate::auth::AuthorizedStoreFactory;
 use crate::backend::{validate_digest_len, validate_identifier};
 use crate::hash_utils::{hash_operation, hash_view};
 use crate::metrics::ServerMetrics;
+use crate::reconcile_op_heads::ReconcileKillSwitch;
 use crate::store::{CompositeStore, IdPrefixResolution};
 
 fn validate_ref_target(
@@ -171,6 +174,7 @@ fn validate_operation(op: &Operation) -> Result<(), tonic::Status> {
 pub struct CommitCloudOpStoreService {
     authorizer: AuthorizedStoreFactory,
     metrics: ServerMetrics,
+    reconcile_kill_switch: ReconcileKillSwitch,
 }
 
 impl CommitCloudOpStoreService {
@@ -189,11 +193,19 @@ impl CommitCloudOpStoreService {
         Self {
             authorizer,
             metrics,
+            reconcile_kill_switch: ReconcileKillSwitch::new(),
         }
     }
 
     pub fn with_actor_repo_suffix_enforcement(mut self, enforce: bool) -> Self {
         self.authorizer = self.authorizer.with_actor_repo_suffix_enforcement(enforce);
+        self
+    }
+
+    pub fn with_reconcile_kill_switch(mut self, kill_switch: ReconcileKillSwitch) -> Self {
+        self.metrics
+            .attach_reconcile_kill_switch(kill_switch.clone());
+        self.reconcile_kill_switch = kill_switch;
         self
     }
 }
@@ -420,7 +432,11 @@ impl OpStoreService for CommitCloudOpStoreService {
         validate_identifier(&req.repo_id, "repo_id")?;
         info!("Reconcile op heads for repo: {}", req.repo_id);
         let response = store
-            .reconcile_op_heads(&req.repo_id, Some(&self.metrics))
+            .reconcile_op_heads(
+                &req.repo_id,
+                Some(&self.reconcile_kill_switch),
+                Some(&self.metrics),
+            )
             .await?;
         Ok(tonic::Response::new(response))
     }

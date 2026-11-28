@@ -46,6 +46,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tower::{Layer, Service};
 
+use crate::reconcile_op_heads::ReconcileKillSwitch;
 use crate::store::ReplicationStats;
 
 const COMMIT_RATE_WINDOW_SECS: usize = 10;
@@ -78,6 +79,14 @@ const HISTOGRAM_BUCKET_COUNT: usize = HISTOGRAM_BOUNDS_SECS.len() + 1;
 /// - `db_tx_retries_total`: cumulative metadata database transaction retries across
 ///   `SpannerMetadataStore` and SQL-backed metadata stores; exported as
 ///   `cloudjj_sql_tx_retries_total` in Prometheus for dashboard/scraper compatibility.
+/// - `reconcile_kill_switch_bypass_total`: subset of `reconcile_client_fallback_total` caused by
+///   per-repository `Bypass` mode (so `reconcile_op_heads_total` remains
+///   `merged + reconcile_client_fallback_total`, and organic fallbacks equal
+///   `reconcile_client_fallback_total - reconcile_kill_switch_bypass_total`).
+/// - `reconcile_kill_switch_quarantine_total`: cumulative `FAILED_PRECONDITION` rejections from
+///   per-repository `Quarantine` mode; does not increment `reconcile_op_heads_total`.
+/// - `reconcile_kill_switch_bypass_repos` / `reconcile_kill_switch_quarantine_repos`: current
+///   count of repositories configured in each kill-switch override mode.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct StatzSnapshot {
     pub total_commits: i64,
@@ -89,6 +98,14 @@ pub struct StatzSnapshot {
     pub db_tx_retries_total: u64,
     pub reconcile_op_heads_total: u64,
     pub reconcile_client_fallback_total: u64,
+    #[serde(default)]
+    pub reconcile_kill_switch_bypass_total: u64,
+    #[serde(default)]
+    pub reconcile_kill_switch_quarantine_total: u64,
+    #[serde(default)]
+    pub reconcile_kill_switch_bypass_repos: u64,
+    #[serde(default)]
+    pub reconcile_kill_switch_quarantine_repos: u64,
     pub blob_cache_hits: u64,
     pub blob_cache_misses: u64,
 }
@@ -189,7 +206,12 @@ struct ServerMetricsInner {
     workspace_tracker: Mutex<ActiveWorkspaceTracker>,
     db_tx_retries_total: Arc<AtomicU64>,
     reconcile_merged_total: AtomicU64,
-    reconcile_client_fallback_total: AtomicU64,
+    // Disjoint from `reconcile_kill_switch_bypass_total` so snapshots and Prometheus scrapes
+    // derive `client_fallback = organic + bypass` without torn-scrape inversions.
+    reconcile_organic_client_fallback_total: AtomicU64,
+    reconcile_kill_switch_bypass_total: AtomicU64,
+    reconcile_kill_switch_quarantine_total: AtomicU64,
+    reconcile_kill_switch: Mutex<Option<ReconcileKillSwitch>>,
     replication_stats: Mutex<Option<Arc<ReplicationStats>>>,
     latency_ring: Mutex<LatencyRing>,
     histogram_buckets: [AtomicU64; HISTOGRAM_BUCKET_COUNT],
@@ -220,7 +242,10 @@ impl ServerMetrics {
                 workspace_tracker: Mutex::new(ActiveWorkspaceTracker::default()),
                 db_tx_retries_total: Arc::new(AtomicU64::new(0)),
                 reconcile_merged_total: AtomicU64::new(0),
-                reconcile_client_fallback_total: AtomicU64::new(0),
+                reconcile_organic_client_fallback_total: AtomicU64::new(0),
+                reconcile_kill_switch_bypass_total: AtomicU64::new(0),
+                reconcile_kill_switch_quarantine_total: AtomicU64::new(0),
+                reconcile_kill_switch: Mutex::new(None),
                 replication_stats: Mutex::new(None),
                 latency_ring: Mutex::new(LatencyRing::default()),
                 histogram_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -243,6 +268,16 @@ impl ServerMetrics {
             .replication_stats
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(stats);
+    }
+
+    /// Connects the server's [`ReconcileKillSwitch`] so active bypass and quarantine repository
+    /// counts appear automatically in `/statz` and `/metrics`.
+    pub fn attach_reconcile_kill_switch(&self, kill_switch: ReconcileKillSwitch) {
+        *self
+            .inner
+            .reconcile_kill_switch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(kill_switch);
     }
 
     pub fn record_commit(&self) {
@@ -323,16 +358,36 @@ impl ServerMetrics {
             .store(active, Ordering::Relaxed);
     }
 
+    /// Records a normal `ReconcileOpHeads` outcome (merged when `client_resolution_required` is
+    /// `false`, or organic client fallback when `true`). For kill-switch bypass outcomes, call
+    /// [`ServerMetrics::record_reconcile_kill_switch_bypass`] instead.
     pub fn record_reconcile_op_heads(&self, client_resolution_required: bool) {
         if client_resolution_required {
             self.inner
-                .reconcile_client_fallback_total
+                .reconcile_organic_client_fallback_total
                 .fetch_add(1, Ordering::Relaxed);
         } else {
             self.inner
                 .reconcile_merged_total
                 .fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Records a complete `ReconcileOpHeads` outcome bypassed by the per-repository kill switch.
+    ///
+    /// Automatically counts toward `reconcile_kill_switch_bypass_total`,
+    /// `reconcile_client_fallback_total`, and `reconcile_op_heads_total` without a separate
+    /// [`ServerMetrics::record_reconcile_op_heads`] call.
+    pub fn record_reconcile_kill_switch_bypass(&self) {
+        self.inner
+            .reconcile_kill_switch_bypass_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_reconcile_kill_switch_quarantine(&self) {
+        self.inner
+            .reconcile_kill_switch_quarantine_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_rpc_duration(&self, duration: Duration) {
@@ -379,6 +434,21 @@ impl ServerMetrics {
         }
     }
 
+    fn reconcile_kill_switch_counts(&self) -> (u64, u64) {
+        let kill_switch = self
+            .inner
+            .reconcile_kill_switch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ks) = kill_switch {
+            let (bypass, quarantine) = ks.counts();
+            (bypass as u64, quarantine as u64)
+        } else {
+            (0, 0)
+        }
+    }
+
     pub fn snapshot(&self) -> StatzSnapshot {
         let elapsed_secs = self.inner.start_instant.elapsed().as_secs();
         let samples = self
@@ -390,10 +460,22 @@ impl ServerMetrics {
         let (rpc_p50_ms, rpc_p95_ms) = compute_percentiles(samples);
         let (blob_cache_hits, blob_cache_misses) = self.blob_cache_counts();
         let reconcile_merged = self.inner.reconcile_merged_total.load(Ordering::Relaxed);
-        let reconcile_fallback = self
+        let reconcile_organic_fallback = self
             .inner
-            .reconcile_client_fallback_total
+            .reconcile_organic_client_fallback_total
             .load(Ordering::Relaxed);
+        let reconcile_kill_switch_bypass_total = self
+            .inner
+            .reconcile_kill_switch_bypass_total
+            .load(Ordering::Relaxed);
+        let reconcile_fallback =
+            reconcile_organic_fallback.saturating_add(reconcile_kill_switch_bypass_total);
+        let reconcile_kill_switch_quarantine_total = self
+            .inner
+            .reconcile_kill_switch_quarantine_total
+            .load(Ordering::Relaxed);
+        let (reconcile_kill_switch_bypass_repos, reconcile_kill_switch_quarantine_repos) =
+            self.reconcile_kill_switch_counts();
         StatzSnapshot {
             total_commits: self.inner.total_commits.load(Ordering::Relaxed),
             commits_per_second: self.commits_per_second_at(elapsed_secs),
@@ -404,6 +486,10 @@ impl ServerMetrics {
             db_tx_retries_total: self.inner.db_tx_retries_total.load(Ordering::Relaxed),
             reconcile_op_heads_total: reconcile_merged.saturating_add(reconcile_fallback),
             reconcile_client_fallback_total: reconcile_fallback,
+            reconcile_kill_switch_bypass_total,
+            reconcile_kill_switch_quarantine_total,
+            reconcile_kill_switch_bypass_repos,
+            reconcile_kill_switch_quarantine_repos,
             blob_cache_hits,
             blob_cache_misses,
         }
@@ -422,17 +508,29 @@ impl ServerMetrics {
         let cas_mirror_dropped = 0i64;
         let db_tx_retries = self.inner.db_tx_retries_total.load(Ordering::Relaxed);
         let reconcile_merged = self.inner.reconcile_merged_total.load(Ordering::Relaxed);
-        let reconcile_fallback = self
+        let reconcile_organic_fallback = self
             .inner
-            .reconcile_client_fallback_total
+            .reconcile_organic_client_fallback_total
             .load(Ordering::Relaxed);
+        let reconcile_kill_switch_bypass = self
+            .inner
+            .reconcile_kill_switch_bypass_total
+            .load(Ordering::Relaxed);
+        let reconcile_fallback =
+            reconcile_organic_fallback.saturating_add(reconcile_kill_switch_bypass);
+        let reconcile_kill_switch_quarantine = self
+            .inner
+            .reconcile_kill_switch_quarantine_total
+            .load(Ordering::Relaxed);
+        let (kill_switch_bypass_repos, kill_switch_quarantine_repos) =
+            self.reconcile_kill_switch_counts();
         let (blob_hits, blob_misses) = self.blob_cache_counts();
 
         let sum_secs = self.inner.histogram_sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         let raw_buckets: [u64; HISTOGRAM_BUCKET_COUNT] =
             std::array::from_fn(|i| self.inner.histogram_buckets[i].load(Ordering::Relaxed));
 
-        let mut out = String::with_capacity(1536);
+        let mut out = String::with_capacity(2048);
         let _ = writeln!(
             out,
             "# HELP cloudjj_commits_total Total number of commits written via WriteCommit."
@@ -494,6 +592,46 @@ impl ServerMetrics {
         let _ = writeln!(
             out,
             "cloudjj_reconcile_op_heads_total{{outcome=\"client_fallback\"}} {reconcile_fallback}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP cloudjj_reconcile_kill_switch_bypass_total Total number of ReconcileOpHeads calls bypassed by the per-repo kill switch (subset of client_fallback)."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE cloudjj_reconcile_kill_switch_bypass_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "cloudjj_reconcile_kill_switch_bypass_total {reconcile_kill_switch_bypass}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP cloudjj_reconcile_kill_switch_quarantine_total Total number of ReconcileOpHeads calls rejected with FAILED_PRECONDITION by the per-repo quarantine kill switch."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE cloudjj_reconcile_kill_switch_quarantine_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "cloudjj_reconcile_kill_switch_quarantine_total {reconcile_kill_switch_quarantine}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP cloudjj_reconcile_kill_switch_active_repos Current number of repositories overridden by the per-repo reconciliation kill switch."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE cloudjj_reconcile_kill_switch_active_repos gauge"
+        );
+        let _ = writeln!(
+            out,
+            "cloudjj_reconcile_kill_switch_active_repos{{mode=\"bypass\"}} {kill_switch_bypass_repos}"
+        );
+        let _ = writeln!(
+            out,
+            "cloudjj_reconcile_kill_switch_active_repos{{mode=\"quarantine\"}} {kill_switch_quarantine_repos}"
         );
 
         let _ = writeln!(
@@ -815,5 +953,89 @@ mod tests {
                 .contains("cloudjj_rpc_duration_seconds_count 3\n"),
             "authenticated Commit Cloud service responses must be recorded"
         );
+    }
+
+    #[test]
+    fn reconcile_kill_switch_metrics_and_active_counts_track_live_updates() {
+        use crate::reconcile_op_heads::ReconcileRepoMode;
+
+        let metrics = ServerMetrics::new();
+        let initial = metrics.snapshot();
+        assert_eq!(initial.reconcile_kill_switch_bypass_total, 0);
+        assert_eq!(initial.reconcile_kill_switch_quarantine_total, 0);
+        assert_eq!(initial.reconcile_kill_switch_bypass_repos, 0);
+        assert_eq!(initial.reconcile_kill_switch_quarantine_repos, 0);
+
+        let ks =
+            ReconcileKillSwitch::try_from_repo_lists(["repo-b1", "repo-b2"], ["repo-q1"]).unwrap();
+        metrics.attach_reconcile_kill_switch(ks.clone());
+
+        // Record one organic client fallback and one kill-switch bypass; the two disjoint
+        // counters sum cleanly into `reconcile_client_fallback_total` and
+        // `reconcile_op_heads_total`.
+        metrics.record_reconcile_op_heads(true);
+        metrics.record_reconcile_kill_switch_bypass();
+        metrics.record_reconcile_kill_switch_quarantine();
+        metrics.record_reconcile_kill_switch_quarantine();
+
+        let snap = metrics.snapshot();
+        assert_eq!(snap.reconcile_op_heads_total, 2);
+        assert_eq!(snap.reconcile_client_fallback_total, 2);
+        assert_eq!(snap.reconcile_kill_switch_bypass_total, 1);
+        assert_eq!(snap.reconcile_kill_switch_quarantine_total, 2);
+        assert_eq!(snap.reconcile_kill_switch_bypass_repos, 2);
+        assert_eq!(snap.reconcile_kill_switch_quarantine_repos, 1);
+
+        let prom = metrics.render_prometheus();
+        assert!(prom.contains("cloudjj_reconcile_op_heads_total{outcome=\"merged\"} 0\n"));
+        assert!(prom.contains("cloudjj_reconcile_op_heads_total{outcome=\"client_fallback\"} 2\n"));
+        assert!(prom.contains("cloudjj_reconcile_kill_switch_bypass_total 1\n"));
+        assert!(prom.contains("cloudjj_reconcile_kill_switch_quarantine_total 2\n"));
+        assert!(prom.contains("cloudjj_reconcile_kill_switch_active_repos{mode=\"bypass\"} 2\n"));
+        assert!(
+            prom.contains("cloudjj_reconcile_kill_switch_active_repos{mode=\"quarantine\"} 1\n")
+        );
+        assert!(
+            !prom.contains("\n\n"),
+            "Prometheus exposition must not contain blank lines"
+        );
+
+        // Live runtime `set_mode` mutations appear immediately in both `/statz` and `/metrics`.
+        ks.set_mode("repo-b1", ReconcileRepoMode::Quarantine)
+            .unwrap();
+        ks.set_mode("repo-b2", ReconcileRepoMode::Normal).unwrap();
+        let updated = metrics.snapshot();
+        assert_eq!(updated.reconcile_kill_switch_bypass_repos, 0);
+        assert_eq!(updated.reconcile_kill_switch_quarantine_repos, 2);
+
+        let updated_prom = metrics.render_prometheus();
+        assert!(
+            updated_prom
+                .contains("cloudjj_reconcile_kill_switch_active_repos{mode=\"bypass\"} 0\n")
+        );
+        assert!(
+            updated_prom
+                .contains("cloudjj_reconcile_kill_switch_active_repos{mode=\"quarantine\"} 2\n")
+        );
+
+        // Legacy `/statz` JSON without the kill-switch fields deserializes cleanly via serde(default).
+        let legacy_json = r#"{
+            "total_commits": 4,
+            "commits_per_second": 0.5,
+            "active_workspaces": 1,
+            "rpc_p50_ms": 1.0,
+            "rpc_p95_ms": 2.0,
+            "cas_mirror_dropped_total": 0,
+            "db_tx_retries_total": 0,
+            "reconcile_op_heads_total": 3,
+            "reconcile_client_fallback_total": 1,
+            "blob_cache_hits": 2,
+            "blob_cache_misses": 1
+        }"#;
+        let decoded: StatzSnapshot = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(decoded.reconcile_kill_switch_bypass_total, 0);
+        assert_eq!(decoded.reconcile_kill_switch_quarantine_total, 0);
+        assert_eq!(decoded.reconcile_kill_switch_bypass_repos, 0);
+        assert_eq!(decoded.reconcile_kill_switch_quarantine_repos, 0);
     }
 }

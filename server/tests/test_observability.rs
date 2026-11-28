@@ -393,6 +393,10 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
     assert_eq!(snap.db_tx_retries_total, 2);
     assert_eq!(snap.reconcile_op_heads_total, 2);
     assert_eq!(snap.reconcile_client_fallback_total, 1);
+    assert_eq!(snap.reconcile_kill_switch_bypass_total, 0);
+    assert_eq!(snap.reconcile_kill_switch_quarantine_total, 0);
+    assert_eq!(snap.reconcile_kill_switch_bypass_repos, 0);
+    assert_eq!(snap.reconcile_kill_switch_quarantine_repos, 0);
     assert_eq!(snap.blob_cache_hits, 1);
     assert_eq!(snap.blob_cache_misses, 1);
 
@@ -415,6 +419,22 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
     assert_eq!(
         samples.get("cloudjj_reconcile_op_heads_total{outcome=\"client_fallback\"}"),
         Some(&1.0)
+    );
+    assert_eq!(
+        samples.get("cloudjj_reconcile_kill_switch_bypass_total"),
+        Some(&0.0)
+    );
+    assert_eq!(
+        samples.get("cloudjj_reconcile_kill_switch_quarantine_total"),
+        Some(&0.0)
+    );
+    assert_eq!(
+        samples.get("cloudjj_reconcile_kill_switch_active_repos{mode=\"bypass\"}"),
+        Some(&0.0)
+    );
+    assert_eq!(
+        samples.get("cloudjj_reconcile_kill_switch_active_repos{mode=\"quarantine\"}"),
+        Some(&0.0)
     );
     assert_eq!(
         samples.get("cloudjj_blob_cache_requests_total{result=\"hit\"}"),
@@ -630,6 +650,10 @@ async fn test_server_cli_metrics_listen_unauthenticated_and_fail_fast() {
         db_tx_retries_total: 0,
         reconcile_op_heads_total: 0,
         reconcile_client_fallback_total: 0,
+        reconcile_kill_switch_bypass_total: 0,
+        reconcile_kill_switch_quarantine_total: 0,
+        reconcile_kill_switch_bypass_repos: 0,
+        reconcile_kill_switch_quarantine_repos: 0,
         blob_cache_hits: 0,
         blob_cache_misses: 0,
     };
