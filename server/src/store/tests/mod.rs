@@ -14,6 +14,7 @@
 
 mod objects;
 mod ops;
+mod ranges;
 mod repos;
 
 use std::sync::Arc;

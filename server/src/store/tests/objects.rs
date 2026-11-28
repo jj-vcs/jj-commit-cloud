@@ -1180,4 +1180,6 @@ pub(crate) async fn run_blob_store_contract_tests(blobs: Arc<dyn BlobStore>) {
             .as_ref(),
         file_bytes
     );
+
+    super::ranges::run_blob_range_contract_tests(blobs).await;
 }
