@@ -707,7 +707,8 @@ pub trait BlobStore: Send + Sync + 'static {
         self.get_blob_range(&record.blob_id, offset, length).await
     }
 
-    /// Streams a byte range of `record` in bounded 64 KiB frames into a bounded channel.
+    /// Streams a byte range of `record` in non-empty frames of at most 64 KiB into a bounded
+    /// channel.
     ///
     /// The default implementation fetches at most 4 MiB per window via
     /// [`BlobStore::get_blob_range_with_record`], validates returned byte counts against
