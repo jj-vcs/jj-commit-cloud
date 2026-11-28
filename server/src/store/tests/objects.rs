@@ -780,23 +780,25 @@ async fn test_get_commit_with_generation_memory_and_sqlite() {
 }
 
 #[tokio::test]
-async fn test_put_file_from_temp_file_bounds_inline_reads_by_stream_memory_budget() {
+async fn test_put_file_from_temp_file_bounds_inline_reads_by_upload_budget() {
     let dir = tempfile::tempdir().unwrap();
+    // LocalFs uploads from disk natively, so a file larger than the budget can still be stored.
     let store = Arc::new(
         CompositeStore::with_config(
             Arc::new(MemoryMetadataStore::new()),
-            Arc::new(MemoryBlobStore::new()),
+            Arc::new(LocalFsBlobStore::open(dir.path().join("blobs")).unwrap()),
             CompositeStoreConfig {
                 inline_blob_threshold: 1024,
                 validate_dependencies: true,
                 ..Default::default()
             },
         )
-        .with_stream_memory_budget(256),
+        .with_upload_budget(UploadBudget::try_new(256).unwrap())
+        .unwrap(),
     );
     store.register_project("proj-budget", None).await.unwrap();
 
-    // Spilled inline-eligible file <= budget waits for stream_memory_budget permits,
+    // Spilled inline-eligible file <= budget waits for upload budget permits,
     // then completes inline and releases permits.
     let small_path = dir.path().join("small.bin");
     let small_bytes = [0xabu8; 128];
@@ -821,11 +823,11 @@ async fn test_put_file_from_temp_file_bounds_inline_reads_by_stream_memory_budge
     tokio::task::yield_now().await;
     assert!(
         !task.is_finished(),
-        "inline finalize must wait when stream_memory_budget has insufficient permits"
+        "inline finalize must wait when the upload budget has insufficient permits"
     );
     drop(held);
     task.await.unwrap().unwrap();
-    assert_eq!(store.stream_memory_budget().available_permits(), 256);
+    assert_eq!(store.upload_budget().available_bytes(), 256);
     let small_rec = store
         .metadata()
         .get_blob_record("proj-budget", &small_id)
@@ -837,7 +839,7 @@ async fn test_put_file_from_temp_file_bounds_inline_reads_by_stream_memory_budge
         "file within both inline threshold and budget should store inline"
     );
 
-    // Spilled file larger than total stream_memory_budget (even if <= inline_blob_threshold)
+    // Spilled file larger than the whole upload budget (even if <= inline_blob_threshold)
     // must not deadlock and instead falls back to external BlobStore.
     let medium_path = dir.path().join("medium.bin");
     let medium_bytes = [0xcdu8; 512];
@@ -860,7 +862,7 @@ async fn test_put_file_from_temp_file_bounds_inline_reads_by_stream_memory_budge
         .unwrap();
     assert!(
         medium_rec.inline_content.is_none(),
-        "file exceeding stream_memory_budget must fall back to external BlobStore"
+        "file exceeding the upload budget must fall back to external BlobStore"
     );
     assert_eq!(
         store

@@ -104,20 +104,12 @@ impl CompositeStore {
             return Ok(());
         }
         if content_size <= self.config.inline_blob_threshold as u64
-            && content_size <= self.stream_memory_budget_bytes as u64
-            && let Ok(permits) = u32::try_from(content_size)
+            && content_size <= self.upload_budget.bytes()
         {
-            // Guard materializing spilled inline-eligible files against the same global memory
-            // budget that triggered spilling; payloads larger than the total budget fall through
-            // to external BlobStore streaming instead of blocking indefinitely.
-            let _permit = self
-                .stream_memory_budget
-                .clone()
-                .acquire_many_owned(permits)
-                .await
-                .map_err(|_| {
-                    StoreError::ResourceExhausted("stream memory budget closed".to_string())
-                })?;
+            // Guard materializing spilled inline-eligible files against the same memory budget
+            // that triggered spilling; payloads larger than the total budget fall through to
+            // external BlobStore streaming instead of blocking indefinitely.
+            let _permit = self.upload_budget.acquire(content_size).await?;
             let content = read_bounded_file(temp_path, content_size).await?;
             let record = BlobRecord {
                 blob_id: file_id.to_vec(),

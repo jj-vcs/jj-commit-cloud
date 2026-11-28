@@ -38,7 +38,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -47,11 +47,12 @@ use cc_common::op_store::*;
 use cc_common::workspace::WorkspaceState;
 use prost::Message as _;
 use tokio::io::AsyncReadExt as _;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 
 mod composite;
 pub mod error;
 pub mod gcsblob;
+mod limits;
 pub mod localblob;
 pub mod memorystore;
 pub mod postgresstore;
@@ -462,18 +463,12 @@ pub trait MetadataStore: Send + Sync {
     async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool>;
 }
 
-/// Bounded read window (4 MiB) used by the default [`BlobStore::get_blob_range_stream`]
-/// implementation when streaming blobs from backends without a native streaming reader.
-pub const BLOB_READ_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Default server-wide memory budget (256 MiB) for in-memory streaming upload staging buffers
-/// and fallback blob reads.
-pub const DEFAULT_STREAM_MEMORY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+pub use limits::{
+    BlobLimits, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_STREAM_MEMORY_BUDGET_BYTES,
+    DEFAULT_STREAM_WINDOW_BYTES, MetadataLimits, UploadBudget,
+};
 
 const MAX_WATERMARK_BYTES: usize = 256;
-
-static FALLBACK_BLOB_UPLOAD_BUDGET: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(DEFAULT_STREAM_MEMORY_BUDGET_BYTES)));
 
 pub(crate) fn expected_range_len(content_size: u64, offset: u64, length: Option<u64>) -> u64 {
     let remaining = content_size.saturating_sub(offset);
@@ -555,38 +550,58 @@ async fn read_bounded_file(path: &Path, expected_size: u64) -> StoreResult<Bytes
 pub trait BlobStore: Send + Sync + 'static {
     fn location_id(&self) -> &str;
 
+    /// Limits used by this store's default methods. The default is [`BlobLimits::default`], the
+    /// values that were constants before. A wrapping backend must forward this to the store it
+    /// wraps.
+    #[must_use]
+    fn limits(&self) -> BlobLimits {
+        BlobLimits::default()
+    }
+
+    /// Memory budget used by the default [`BlobStore::put_blob_from_file`].
+    ///
+    /// For a store without a native `put_blob_from_file`, `CompositeStore` uses this same
+    /// budget for its staging buffers, so the server counts that memory once. The default is the process-wide budget
+    /// shared by every store that does not configure its own. A wrapping backend must forward
+    /// this to the store it wraps.
+    #[must_use]
+    fn upload_budget(&self) -> UploadBudget {
+        UploadBudget::global()
+    }
+
+    /// Whether this store's [`BlobStore::put_blob_from_file`] reads the file without holding
+    /// the whole blob in memory. When it does not, an upload larger than
+    /// [`BlobStore::upload_budget`] cannot be stored, and `WriteFileStream` refuses it.
+    ///
+    /// The default is `false`, matching the default `put_blob_from_file`. A backend that
+    /// overrides `put_blob_from_file` to stream from disk returns `true`; a wrapping backend
+    /// forwards this to the store it writes to.
+    #[must_use]
+    fn has_native_file_upload(&self) -> bool {
+        false
+    }
+
     async fn put_blob(&self, blob_id: &[u8], data: Bytes) -> StoreResult<()>;
 
     /// Persists a blob staged in a local temporary file of exact byte length `size`.
     ///
-    /// The default implementation guards reading into memory with a bounded permit budget
-    /// before delegating to [`BlobStore::put_blob`]. Backends that can stream or persist
-    /// directly from disk should override this method to avoid full-blob heap allocation.
+    /// The default implementation guards reading into memory with
+    /// [`BlobStore::upload_budget`] before delegating to [`BlobStore::put_blob`]. A blob larger
+    /// than the whole budget fails with `ResourceExhausted` at once. Backends that can stream or
+    /// persist directly from disk should override this method to avoid full-blob heap
+    /// allocation.
     async fn put_blob_from_file(
         &self,
         blob_id: &[u8],
         temp_path: &Path,
         size: u64,
     ) -> StoreResult<()> {
-        if size > DEFAULT_STREAM_MEMORY_BUDGET_BYTES as u64 {
-            return Err(StoreError::ResourceExhausted(format!(
-                "blob size {size} exceeds in-memory fallback upload budget ({DEFAULT_STREAM_MEMORY_BUDGET_BYTES} bytes)"
-            )));
-        }
-        let permits = u32::try_from(size).map_err(|_| {
-            StoreError::ResourceExhausted(format!(
-                "blob size {size} exceeds permit budget capacity"
-            ))
-        })?;
-        let _permit =
-            crate::resilience::run_with_rpc_deadline("blob upload staging permit", async move {
-                FALLBACK_BLOB_UPLOAD_BUDGET
-                    .clone()
-                    .acquire_many_owned(permits)
-                    .await
-                    .map_err(|_| StoreError::ResourceExhausted("upload budget closed".to_string()))
-            })
-            .await?;
+        let budget = self.upload_budget();
+        let _permit = crate::resilience::run_with_rpc_deadline(
+            "blob upload staging permit",
+            budget.acquire(size),
+        )
+        .await?;
         let data = crate::resilience::run_with_rpc_deadline(
             "blob upload staging read",
             read_bounded_file(temp_path, size),
@@ -631,7 +646,11 @@ pub trait BlobStore: Send + Sync + 'static {
 
     /// Streams a byte range of `record` in bounded 64 KiB frames into a bounded channel.
     ///
-    /// The default implementation fetches at most 4 MiB per window via
+    /// Inline blobs are streamed from the record without windows. Otherwise the default
+    /// implementation requests at most [`BlobLimits::stream_window_bytes`] (4 MiB by default)
+    /// per window, plus one probe byte on the last window when `length` is `None` or
+    /// `Some(0)`, and a single one-byte request for an empty range at the end of the blob,
+    /// via
     /// [`BlobStore::get_blob_range_with_record`], validates returned byte counts against
     /// `record.content_size` to detect truncation or oversized payloads as
     /// [`StoreError::Corruption`], and terminates immediately if the receiver drops.
@@ -657,13 +676,21 @@ pub trait BlobStore: Send + Sync + 'static {
             );
         }
 
+        let window_bytes = self.limits().stream_window_bytes;
+        // `BlobLimits::validate` refuses zero, but a backend's own `limits()` may skip it,
+        // and a zero window would never make progress.
+        if window_bytes == 0 {
+            return Err(StoreError::InvalidArgument(
+                "stream_window_bytes must be positive".to_string(),
+            ));
+        }
         let expected_len = expected_range_len(record.content_size, offset, length);
         let reading_to_eof = offset.saturating_add(expected_len) == record.content_size
             && matches!(length, None | Some(0));
 
         // Fetch the first bounded window up front so missing or immediately-truncated blobs
         // fail synchronously before the caller commits streaming response headers.
-        let first_window_expected = expected_len.min(BLOB_READ_WINDOW_BYTES);
+        let first_window_expected = expected_len.min(window_bytes);
         let first_req_len = if first_window_expected == expected_len && reading_to_eof {
             Some(first_window_expected.saturating_add(1))
         } else if first_window_expected == 0 {
@@ -714,7 +741,7 @@ pub trait BlobStore: Send + Sync + 'static {
                 let mut cur_offset = offset + first_window_expected;
                 let mut remaining = expected_len - first_window_expected;
                 while remaining > 0 {
-                    let win_expected = remaining.min(BLOB_READ_WINDOW_BYTES);
+                    let win_expected = remaining.min(window_bytes);
                     let is_final_eof_window = win_expected == remaining && reading_to_eof;
                     let req_len = if is_final_eof_window {
                         Some(win_expected.saturating_add(1))

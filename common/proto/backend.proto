@@ -53,8 +53,11 @@ package commit_cloud.backend;
 // - `OUT_OF_RANGE`: `ReadFile` byte `offset > stored file length` (`offset ==
 //   stored file length` returns an empty stream, including `offset == 0` for
 //   empty files).
-// - `RESOURCE_EXHAUSTED`: `WriteFileStream` upload exceeds the server's maximum
-//   blob size (512 MiB).
+// - `RESOURCE_EXHAUSTED`: `WriteFileStream` upload exceeds the server's
+//   configured upload cap (`--max-upload-bytes`, 512 MiB by default). On a
+//   blob store that buffers uploads in memory (the memory store), the cap is
+//   lowered to the upload memory budget (`--upload-memory-budget-bytes`,
+//   256 MiB by default), since a larger upload could not be stored.
 // - `DATA_LOSS`: Stored symlink bytes are not valid UTF-8 or contain NUL bytes.
 // - `UNAVAILABLE`: Transient storage or backend unavailability (including
 //   `DeleteRepository` exceeding its per-call batch cap under sustained
@@ -161,11 +164,11 @@ service BackendService {
   // for large files.
   rpc WriteFile(WriteFileRequest) returns (WriteFileResponse);
 
-  // Streams file uploads in chunks (up to the server's 512 MiB cap, returning
-  // `RESOURCE_EXHAUSTED` above it) and returns the canonical Git blob
-  // `file_id` (20 bytes for SHA-1). When the first chunk supplies
-  // `total_size`, the server hashes `"blob <total_size>\0"` in a single
-  // streaming pass and rejects truncated or overlong streams; when
+  // Streams file uploads in chunks (up to the server's configured upload cap,
+  // 512 MiB by default, returning `RESOURCE_EXHAUSTED` above it) and returns
+  // the canonical Git blob `file_id` (20 bytes for SHA-1). When the first
+  // chunk supplies `total_size`, the server hashes `"blob <total_size>\0"` in a
+  // single streaming pass and rejects truncated or overlong streams; when
   // `expected_file_id` is supplied, the server verifies digest parity before
   // publishing. Idempotent across concurrent uploads.
   rpc WriteFileStream(stream WriteFileChunk) returns (WriteFileResponse);

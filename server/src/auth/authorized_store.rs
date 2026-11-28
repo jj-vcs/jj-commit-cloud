@@ -443,6 +443,12 @@ impl AuthorizedStore<'_, WriteAccess> {
         self.store.try_acquire_stream_memory_permit(bytes)
     }
 
+    /// Largest file `WriteFileStream` accepts; see [`CompositeStore::max_upload_bytes`].
+    #[must_use]
+    pub fn max_upload_bytes(&self) -> u64 {
+        self.store.max_upload_bytes()
+    }
+
     pub async fn register_project(
         &self,
         project_id: &str,

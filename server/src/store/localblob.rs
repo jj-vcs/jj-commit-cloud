@@ -303,6 +303,10 @@ impl BlobStore for LocalFsBlobStore {
         &self.location_uri
     }
 
+    fn has_native_file_upload(&self) -> bool {
+        true
+    }
+
     async fn put_blob(&self, blob_id: &[u8], data: Bytes) -> StoreResult<()> {
         let target = self.object_path(blob_id)?;
         let deadline = crate::resilience::current_rpc_deadline();

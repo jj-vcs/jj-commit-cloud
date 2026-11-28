@@ -235,6 +235,10 @@ impl BlobStore for S3BlobStore {
         &self.inner.location_uri
     }
 
+    fn has_native_file_upload(&self) -> bool {
+        true
+    }
+
     async fn put_blob(&self, blob_id: &[u8], data: Bytes) -> StoreResult<()> {
         let key = Self::object_key(blob_id)?;
         let encoded_path = self.object_path(&key);

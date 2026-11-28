@@ -29,12 +29,14 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use super::FileId;
-use crate::store::{BlobStore, StoreResult};
+use crate::store::{BlobLimits, BlobStore, StoreResult, UploadBudget};
 
 #[derive(Debug)]
 pub struct MemoryBlobStore {
     location: String,
     blobs: Mutex<HashMap<FileId, Bytes>>,
+    limits: BlobLimits,
+    upload_budget: UploadBudget,
 }
 
 impl Default for MemoryBlobStore {
@@ -52,7 +54,27 @@ impl MemoryBlobStore {
         Self {
             location: location.into(),
             blobs: Mutex::new(HashMap::new()),
+            limits: BlobLimits::default(),
+            upload_budget: UploadBudget::global(),
         }
+    }
+
+    /// Sets this store's limits, after checking them.
+    pub fn with_limits(mut self, limits: BlobLimits) -> StoreResult<Self> {
+        limits.validate()?;
+        self.limits = limits;
+        Ok(self)
+    }
+
+    /// Gives this store `budget` for its `put_blob_from_file`.
+    ///
+    /// Stores built only with `new` or `with_location` share the process-wide budget. Pass the
+    /// server's budget here, so uploads to this store and `CompositeStore`'s staging buffers
+    /// draw from one budget.
+    #[must_use]
+    pub fn with_upload_budget(mut self, budget: UploadBudget) -> Self {
+        self.upload_budget = budget;
+        self
     }
 }
 
@@ -60,6 +82,14 @@ impl MemoryBlobStore {
 impl BlobStore for MemoryBlobStore {
     fn location_id(&self) -> &str {
         &self.location
+    }
+
+    fn limits(&self) -> BlobLimits {
+        self.limits
+    }
+
+    fn upload_budget(&self) -> UploadBudget {
+        self.upload_budget.clone()
     }
 
     async fn put_blob(&self, blob_id: &[u8], data: Bytes) -> StoreResult<()> {

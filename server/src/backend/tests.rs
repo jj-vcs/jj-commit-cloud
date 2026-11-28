@@ -1466,7 +1466,11 @@ async fn test_write_file_stream_spill_to_disk_and_read_file_streaming_and_trunca
     let meta =
         Arc::new(crate::store::SqliteMetadataStore::open(&dir.path().join("stream.db")).unwrap());
     let blobs = Arc::new(crate::store::LocalFsBlobStore::open(dir.path().join("blobs")).unwrap());
-    let store = Arc::new(CompositeStore::new(meta, blobs).with_stream_memory_budget(64 * 1024));
+    let store = Arc::new(
+        CompositeStore::new(meta, blobs)
+            .with_upload_budget(crate::store::UploadBudget::try_new(64 * 1024).unwrap())
+            .unwrap(),
+    );
     let svc = CommitCloudBackendService::new(store.clone());
     svc.register_project(Request::new(RegisterProjectRequest {
         project_id: Some("proj-big".to_string()),
@@ -1504,7 +1508,7 @@ async fn test_write_file_stream_spill_to_disk_and_read_file_streaming_and_trunca
         .unwrap()
         .into_inner();
     assert_eq!(big_resp.file_id, expected_big_id);
-    assert_eq!(store.stream_memory_budget().available_permits(), 64 * 1024);
+    assert_eq!(store.upload_budget().available_bytes(), 64 * 1024);
 
     let mut read_stream = client
         .read_file(ReadFileRequest {
@@ -1553,7 +1557,7 @@ async fn test_write_file_stream_spill_to_disk_and_read_file_streaming_and_trunca
         .unwrap()
         .into_inner();
     assert_eq!(unsized_resp.file_id, expected_unsized_id);
-    assert_eq!(store.stream_memory_budget().available_permits(), 64 * 1024);
+    assert_eq!(store.upload_budget().available_bytes(), 64 * 1024);
 
     let mut range_stream = client
         .read_file(ReadFileRequest {
@@ -2221,6 +2225,167 @@ async fn test_optional_path_validation_across_file_symlink_and_tree_rpcs() {
             err.code(),
             tonic::Code::InvalidArgument,
             "write_file_stream mid-stream ({p1:?}, {p2:?})"
+        );
+    }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_write_file_stream_honours_the_configured_max_upload_bytes() {
+    use crate::store::MetadataLimits;
+
+    let store = Arc::new(
+        CompositeStore::in_memory()
+            .with_metadata_limits(MetadataLimits {
+                max_upload_bytes: 8,
+            })
+            .unwrap(),
+    );
+    let svc = CommitCloudBackendService::new(store);
+    svc.register_project(Request::new(RegisterProjectRequest {
+        project_id: Some("proj-cap".to_string()),
+        name: None,
+    }))
+    .await
+    .unwrap();
+    let (mut client, server_handle) = spawn_backend_client(svc.clone()).await;
+
+    let chunk = |data: &[u8], total_size: Option<u64>| WriteFileChunk {
+        project_id: "proj-cap".to_string(),
+        chunk: data.to_vec(),
+        total_size,
+        expected_file_id: None,
+        path: String::new(),
+    };
+
+    // A declared total over the cap is refused from the first frame, before the
+    // running byte count could trip: only one byte is supplied.
+    let err = client
+        .write_file_stream(tokio_stream::iter(vec![chunk(b"1", Some(9))]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err}");
+    assert!(
+        err.message()
+            .contains("total_size 9 exceeds maximum allowed size of 8"),
+        "{err}"
+    );
+
+    // Without a declared total, the running byte count is checked.
+    let err = client
+        .write_file_stream(tokio_stream::iter(vec![
+            chunk(b"12345", None),
+            chunk(b"6789", None),
+        ]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted, "{err}");
+    assert!(
+        err.message().contains("exceeds maximum allowed size of 8"),
+        "{err}"
+    );
+
+    // Exactly at the cap is accepted.
+    client
+        .write_file_stream(tokio_stream::iter(vec![chunk(b"12345678", Some(8))]))
+        .await
+        .unwrap();
+
+    server_handle.abort();
+}
+
+/// On a blob store that buffers uploads in memory, an upload larger than the upload budget
+/// could not be stored, so the RPC refuses it instead of failing in storage.
+#[tokio::test]
+async fn test_write_file_stream_refuses_what_a_buffering_blob_store_cannot_store() {
+    use crate::store::{MemoryBlobStore, MemoryMetadataStore, UploadBudget};
+
+    const BUDGET: usize = 64 * 1024;
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(MemoryMetadataStore::new()),
+        Arc::new(MemoryBlobStore::new().with_upload_budget(UploadBudget::try_new(BUDGET).unwrap())),
+    ));
+    // A spill threshold below the budget makes every upload here spill to disk, so it reaches
+    // the memory store's default `put_blob_from_file`, which needs the whole budget.
+    let svc = CommitCloudBackendService::new(store.clone()).with_write_stream_spill_threshold(1024);
+    svc.register_project(Request::new(RegisterProjectRequest {
+        project_id: Some("proj-budget".to_string()),
+        name: None,
+    }))
+    .await
+    .unwrap();
+    let (mut client, server_handle) = spawn_backend_client(svc.clone()).await;
+
+    let payload = |len: usize| -> Vec<u8> { (0..len).map(|i| (i % 251) as u8).collect() };
+    let upload = |payload: Vec<u8>, declare_total: bool| {
+        let len = payload.len();
+        let chunks: Vec<WriteFileChunk> = payload
+            .chunks(16 * 1024)
+            .enumerate()
+            .map(|(idx, slice)| WriteFileChunk {
+                project_id: if idx == 0 {
+                    "proj-budget".to_string()
+                } else {
+                    String::new()
+                },
+                chunk: slice.to_vec(),
+                total_size: (idx == 0 && declare_total).then_some(len as u64),
+                expected_file_id: None,
+                path: String::new(),
+            })
+            .collect();
+        tokio_stream::iter(chunks)
+    };
+
+    for declare_total in [true, false] {
+        let err = client
+            .write_file_stream(upload(payload(BUDGET + 1), declare_total))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            tonic::Code::ResourceExhausted,
+            "declare_total {declare_total}: {err}"
+        );
+        assert!(
+            err.message()
+                .contains(&format!("exceeds maximum allowed size of {BUDGET}")),
+            "declare_total {declare_total}: {err}"
+        );
+        assert_eq!(store.upload_budget().available_bytes(), BUDGET);
+    }
+
+    // An upload of exactly the budget spills to disk and is stored in the blob store.
+    for declare_total in [true, false] {
+        // Distinct contents, so the second upload is not deduplicated against the first.
+        let mut data = payload(BUDGET);
+        data[0] = u8::from(declare_total);
+        let file_id = client
+            .write_file_stream(upload(data.clone(), declare_total))
+            .await
+            .unwrap()
+            .into_inner()
+            .file_id;
+        assert_eq!(store.upload_budget().available_bytes(), BUDGET);
+        let record = store
+            .metadata()
+            .get_blob_record("proj-budget", &file_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            record.inline_content.is_none(),
+            "declare_total {declare_total}"
+        );
+        let stored = store
+            .get_file_range("proj-budget", &file_id, 0, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored.as_ref(),
+            data.as_slice(),
+            "declare_total {declare_total}"
         );
     }
 

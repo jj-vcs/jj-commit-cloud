@@ -342,6 +342,10 @@ where
         &self.location_uri
     }
 
+    fn has_native_file_upload(&self) -> bool {
+        true
+    }
+
     async fn put_blob(&self, blob_id: &[u8], data: Bytes) -> StoreResult<()> {
         let key = Self::object_key(blob_id)?;
         crate::resilience::run_with_rpc_deadline("Cloud Storage write", async {

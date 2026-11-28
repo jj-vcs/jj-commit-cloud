@@ -59,10 +59,11 @@ use jj_commit_cloud_server::store::s3blob::{
     validate_s3_endpoint,
 };
 use jj_commit_cloud_server::store::{
-    BlobStore, CompositeStore, CompositeStoreConfig, GcsBlobStore, GcsConnectConfig,
-    LocalFsBlobStore, MemoryBlobStore, MemoryMetadataStore, MetadataStore, PostgresConnectConfig,
+    BlobStore, CompositeStore, CompositeStoreConfig, DEFAULT_MAX_UPLOAD_BYTES,
+    DEFAULT_STREAM_MEMORY_BUDGET_BYTES, GcsBlobStore, GcsConnectConfig, LocalFsBlobStore,
+    MemoryBlobStore, MemoryMetadataStore, MetadataLimits, MetadataStore, PostgresConnectConfig,
     PostgresMetadataStore, ReplicatedBlobStore, ReplicatedBlobStoreConfig, S3BlobStore,
-    S3ConnectConfig, SpannerConnectConfig, SpannerMetadataStore, SqliteMetadataStore,
+    S3ConnectConfig, SpannerConnectConfig, SpannerMetadataStore, SqliteMetadataStore, UploadBudget,
 };
 use jj_commit_cloud_server::workspace::CommitCloudWorkspaceService;
 
@@ -386,6 +387,20 @@ struct Args {
     /// startup; live reload / runtime toggling is planned for a follow-up
     #[arg(long, env = "RECONCILE_QUARANTINE_REPOS", value_delimiter = ',')]
     reconcile_quarantine_repos: Vec<String>,
+
+    /// Largest file one WriteFileStream call accepts, in bytes
+    #[arg(long, env = "MAX_UPLOAD_BYTES", default_value_t = DEFAULT_MAX_UPLOAD_BYTES)]
+    max_upload_bytes: u64,
+
+    /// Memory budget for upload data held in memory, in bytes: WriteFileStream staging
+    /// buffers and, with the memory blob store, the uploads themselves. With the memory blob
+    /// store, WriteFileStream also refuses uploads larger than this budget
+    #[arg(
+        long,
+        env = "UPLOAD_MEMORY_BUDGET_BYTES",
+        default_value_t = DEFAULT_STREAM_MEMORY_BUDGET_BYTES
+    )]
+    upload_memory_budget_bytes: usize,
 }
 
 fn build_reconcile_kill_switch(args: &Args) -> Result<ReconcileKillSwitch, String> {
@@ -849,6 +864,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let has_gcs_bucket = gcs_bucket.is_some();
     let has_s3_bucket = s3_bucket.is_some();
     let has_blob_path = args.blob_path.is_some();
+    // Checked before any store is opened, and for every backend, so a bad flag fails the same
+    // way and leaves nothing behind.
+    let upload_budget = UploadBudget::try_new(args.upload_memory_budget_bytes)
+        .map_err(|e| format!("--upload-memory-budget-bytes: {e}"))?;
+    let metadata_limits = MetadataLimits {
+        max_upload_bytes: args.max_upload_bytes,
+    };
+    metadata_limits
+        .validate()
+        .map_err(|e| format!("--max-upload-bytes: {e}"))?;
 
     let spanner_database = if args.store_type == StoreType::Spanner {
         let database = args.spanner_database.clone().ok_or(
@@ -1134,8 +1159,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let primary_blob_store: Arc<dyn BlobStore> = match resolved_blob_store {
         ResolvedBlobStore::Memory => match &args.blob_location_id {
-            Some(loc) => Arc::new(MemoryBlobStore::with_location(loc.clone())),
-            None => Arc::new(MemoryBlobStore::new()),
+            Some(loc) => Arc::new(
+                MemoryBlobStore::with_location(loc.clone())
+                    .with_upload_budget(upload_budget.clone()),
+            ),
+            None => Arc::new(MemoryBlobStore::new().with_upload_budget(upload_budget.clone())),
         },
         ResolvedBlobStore::Local(blob_root) => {
             info!(
@@ -1223,15 +1251,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             primary_blob_store
         };
 
-    let store = Arc::new(CompositeStore::with_config(
-        metadata_store,
-        blob_store,
-        CompositeStoreConfig {
-            inline_blob_threshold: args.inline_blob_threshold_bytes,
-            validate_dependencies: true,
-            registered_projects_cache_capacity: args.server_project_cache_entries,
-        },
-    ));
+    let store = Arc::new(
+        CompositeStore::with_config(
+            metadata_store,
+            blob_store,
+            CompositeStoreConfig {
+                inline_blob_threshold: args.inline_blob_threshold_bytes,
+                validate_dependencies: true,
+                registered_projects_cache_capacity: args.server_project_cache_entries,
+            },
+        )
+        .with_metadata_limits(metadata_limits)?
+        .with_upload_budget(upload_budget)?,
+    );
 
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter

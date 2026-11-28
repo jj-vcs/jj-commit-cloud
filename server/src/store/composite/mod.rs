@@ -21,17 +21,18 @@
 //! # Concurrency and Merge Invariants
 //! Cross-request namespace caches (`registered_projects`, `repo_projects`) are disabled by
 //! default (`registered_projects_cache_capacity = 0`) and opt-in via bounded FIFO maps
-//! (`delete_repository` evicts `repo_projects` when enabled); a shared semaphore bounds
-//! concurrent streaming memory usage.
+//! (`delete_repository` evicts `repo_projects` when enabled); one `UploadBudget`, shared with
+//! a blob store that buffers uploads, bounds `WriteFileStream` staging buffers, inline reads of
+//! spilled files and that store's file uploads.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::{
-    BlobStore, DEFAULT_STREAM_MEMORY_BUDGET_BYTES, MemoryBlobStore, MemoryMetadataStore,
-    MetadataStore, StoreError, StoreResult,
+    BlobStore, MemoryBlobStore, MemoryMetadataStore, MetadataLimits, MetadataStore, StoreError,
+    StoreResult, UploadBudget,
 };
 
 mod objects;
@@ -121,8 +122,8 @@ pub struct CompositeStore {
     config: CompositeStoreConfig,
     registered_projects: Option<Arc<RwLock<BoundedNamespaceCache<()>>>>,
     repo_projects: Option<Arc<RwLock<BoundedNamespaceCache<String>>>>,
-    stream_memory_budget: Arc<Semaphore>,
-    stream_memory_budget_bytes: usize,
+    upload_budget: UploadBudget,
+    metadata_limits: MetadataLimits,
 }
 
 impl CompositeStore {
@@ -148,33 +149,68 @@ impl CompositeStore {
         } else {
             (None, None)
         };
+        let upload_budget = blobs.upload_budget();
         Self {
             metadata,
             blobs,
             config,
             registered_projects,
             repo_projects,
-            stream_memory_budget: Arc::new(Semaphore::new(DEFAULT_STREAM_MEMORY_BUDGET_BYTES)),
-            stream_memory_budget_bytes: DEFAULT_STREAM_MEMORY_BUDGET_BYTES,
+            upload_budget,
+            metadata_limits: MetadataLimits::default(),
         }
     }
 
-    pub fn with_stream_memory_budget(mut self, budget_bytes: usize) -> Self {
-        self.stream_memory_budget = Arc::new(Semaphore::new(budget_bytes));
-        self.stream_memory_budget_bytes = budget_bytes;
-        self
+    /// Sets the metadata limits, after checking them.
+    pub fn with_metadata_limits(mut self, limits: MetadataLimits) -> StoreResult<Self> {
+        limits.validate()?;
+        self.metadata_limits = limits;
+        Ok(self)
     }
 
-    pub fn stream_memory_budget(&self) -> &Arc<Semaphore> {
-        &self.stream_memory_budget
+    /// Sets the budget for upload data held in memory. The default is the blob store's
+    /// [`BlobStore::upload_budget`].
+    ///
+    /// Fails with `InvalidArgument` if the blob store buffers file uploads in memory (it has no
+    /// native `put_blob_from_file`) and `budget` is not the one it uses, because the server
+    /// would then hold upload data against two budgets.
+    pub fn with_upload_budget(mut self, budget: UploadBudget) -> StoreResult<Self> {
+        if !self.blobs.has_native_file_upload()
+            && !self.blobs.upload_budget().is_shared_with(&budget)
+        {
+            return Err(StoreError::InvalidArgument(
+                "the upload budget must be the blob store's own, since that store buffers \
+                 file uploads in memory"
+                    .to_string(),
+            ));
+        }
+        self.upload_budget = budget;
+        Ok(self)
+    }
+
+    /// The budget for upload data held in memory: `WriteFileStream` staging buffers, inline
+    /// reads of spilled files and, on a blob store without a native `put_blob_from_file`, the
+    /// upload itself.
+    #[must_use]
+    pub fn upload_budget(&self) -> &UploadBudget {
+        &self.upload_budget
+    }
+
+    /// Largest file `WriteFileStream` accepts: the upload cap, lowered to the upload budget
+    /// when the blob store has no native `put_blob_from_file`. An upload above the budget
+    /// never fits in memory, so it spills to disk, and such a store could not take it.
+    #[must_use]
+    pub fn max_upload_bytes(&self) -> u64 {
+        let cap = self.metadata_limits.max_upload_bytes;
+        if self.blobs.has_native_file_upload() {
+            cap
+        } else {
+            cap.min(self.upload_budget.bytes())
+        }
     }
 
     pub fn try_acquire_stream_memory_permit(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
-        let permits = u32::try_from(bytes).ok()?;
-        self.stream_memory_budget
-            .clone()
-            .try_acquire_many_owned(permits)
-            .ok()
+        self.upload_budget.try_acquire(bytes)
     }
 
     pub fn in_memory() -> Self {

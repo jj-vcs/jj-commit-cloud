@@ -40,8 +40,8 @@ use super::{
     VisibilityRetry, is_transient, validate_full_blob_size,
 };
 use crate::store::{
-    BlobRecord, BlobStore, StoreError, StoreResult, expected_range_len, slice_blob_range,
-    stream_inline_blob,
+    BlobLimits, BlobRecord, BlobStore, StoreError, StoreResult, UploadBudget, expected_range_len,
+    slice_blob_range, stream_inline_blob,
 };
 
 async fn verify_eof_on_store(store: &dyn BlobStore, record: &BlobRecord) -> StoreResult<bool> {
@@ -441,6 +441,20 @@ impl ReplicatedInner {
 impl BlobStore for ReplicatedBlobStore {
     fn location_id(&self) -> &str {
         self.inner.local.location_id()
+    }
+
+    // Uploads and streaming reads are delegated to the local store, so report its limits and
+    // budget rather than the defaults.
+    fn limits(&self) -> BlobLimits {
+        self.inner.local.limits()
+    }
+
+    fn upload_budget(&self) -> UploadBudget {
+        self.inner.local.upload_budget()
+    }
+
+    fn has_native_file_upload(&self) -> bool {
+        self.inner.local.has_native_file_upload()
     }
 
     async fn put_blob(&self, blob_id: &[u8], data: Bytes) -> StoreResult<()> {

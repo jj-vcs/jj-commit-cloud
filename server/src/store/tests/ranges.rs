@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use super::super::{BlobRecord, BlobStore, StoreError};
+use super::super::{BlobLimits, BlobRecord, BlobStore, MemoryBlobStore, StoreError};
 
 const LEN: usize = 10_000;
 const BLOB_ID: [u8; 20] = [0xab; 20];
@@ -181,4 +181,16 @@ pub(crate) async fn run_blob_range_contract_tests(blobs: Arc<dyn BlobStore>) {
             .unwrap();
         assert!(got.is_none(), "missing blob stream, offset {offset}");
     }
+}
+
+/// The default streaming read with a small window takes many windows per range, which the
+/// default-sized backends in the shared suite never exercise.
+#[tokio::test]
+async fn test_blob_range_contract_with_1_kib_stream_window() {
+    let blobs = MemoryBlobStore::new()
+        .with_limits(BlobLimits {
+            stream_window_bytes: 1024,
+        })
+        .unwrap();
+    run_blob_range_contract_tests(Arc::new(blobs)).await;
 }

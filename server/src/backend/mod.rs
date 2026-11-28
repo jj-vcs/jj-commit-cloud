@@ -927,8 +927,8 @@ impl BackendService for CommitCloudBackendService {
         &self,
         request: tonic::Request<tonic::Streaming<WriteFileChunk>>,
     ) -> Result<tonic::Response<WriteFileResponse>, tonic::Status> {
-        const MAX_STREAM_FILE_BYTES: u64 = 512 * 1024 * 1024;
         let store = self.authorizer.authorize_write(&request)?;
+        let max_upload_bytes = store.max_upload_bytes();
         let mut stream = request.into_inner();
         let mut project_id: Option<String> = None;
         let mut file_path = String::new();
@@ -948,9 +948,9 @@ impl BackendService for CommitCloudBackendService {
                     validate_identifier(&frame.project_id, "project_id")?;
                     validate_optional_path(&frame.path)?;
                     if let Some(total) = frame.total_size {
-                        if total > MAX_STREAM_FILE_BYTES {
+                        if total > max_upload_bytes {
                             return Err(tonic::Status::resource_exhausted(format!(
-                                "WriteFileStream total_size {total} exceeds maximum allowed size of {MAX_STREAM_FILE_BYTES} bytes"
+                                "WriteFileStream total_size {total} exceeds maximum allowed size of {max_upload_bytes} bytes"
                             )));
                         }
                         let mut h = gix::hash::hasher(gix::hash::Kind::Sha1);
@@ -1004,9 +1004,9 @@ impl BackendService for CommitCloudBackendService {
                 }
             }
             let next_len = total_bytes.saturating_add(frame.chunk.len() as u64);
-            if next_len > MAX_STREAM_FILE_BYTES {
+            if next_len > max_upload_bytes {
                 return Err(tonic::Status::resource_exhausted(format!(
-                    "WriteFileStream exceeds maximum allowed size of {MAX_STREAM_FILE_BYTES} bytes"
+                    "WriteFileStream exceeds maximum allowed size of {max_upload_bytes} bytes"
                 )));
             }
             if let Some(total) = declared_total_size

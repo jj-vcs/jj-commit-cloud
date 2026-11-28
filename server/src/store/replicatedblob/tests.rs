@@ -16,7 +16,7 @@ use async_trait::async_trait;
 
 use super::repair::{FanoutGuard, RepairGuard};
 use super::*;
-use crate::store::{MemoryBlobStore, MemoryMetadataStore};
+use crate::store::{BlobLimits, MemoryBlobStore, MemoryMetadataStore, UploadBudget};
 
 #[test]
 fn lru_cache_bounds_tiny_blobs_and_compacts_order_on_repeated_inserts() {
@@ -53,6 +53,26 @@ fn lru_cache_bounds_tiny_blobs_and_compacts_order_on_repeated_inserts() {
         .map(|(k, (v, _))| entry_cost_bytes(k, v))
         .sum();
     assert_eq!(cache.used_bytes, expected_used);
+}
+
+#[test]
+fn limits_and_upload_budget_come_from_the_local_store() {
+    let limits = BlobLimits {
+        stream_window_bytes: 1024,
+    };
+    let local = MemoryBlobStore::with_location("gs://local")
+        .with_limits(limits)
+        .unwrap()
+        .with_upload_budget(UploadBudget::try_new(4096).unwrap());
+    let local_budget = local.upload_budget();
+    let repl = ReplicatedBlobStore::new(
+        Arc::new(local),
+        vec![],
+        Arc::new(MemoryMetadataStore::new()),
+        ReplicatedBlobStoreConfig::default(),
+    );
+    assert_eq!(repl.limits(), limits);
+    assert!(repl.upload_budget().is_shared_with(&local_budget));
 }
 
 #[tokio::test]
