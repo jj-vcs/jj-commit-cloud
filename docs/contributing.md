@@ -31,7 +31,11 @@ Guidelines](https://opensource.google/conduct/).
 
 All submissions, including submissions by project members, require review. We
 use [GitHub pull requests](https://docs.github.com/articles/about-pull-requests)
-for this purpose.
+for this purpose. Changes affecting storage, schemas, wire contracts,
+reconciliation, daemon topology, or access control must align with
+[Design Decisions](decisions/README.md). Update the owning decision page in
+place in the same pull request, or in an earlier maintainer-approved pull
+request when reversing an invariant.
 
 ## Source Code Headers
 

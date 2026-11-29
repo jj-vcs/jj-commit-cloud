@@ -1,6 +1,17 @@
 # Agent Instructions
 
-Use these rules when reading, editing, testing, or reviewing code in [jj-commit-cloud](https://github.com/jj-vcs/jj-commit-cloud). When drafting or editing design documents, RFCs, or architecture guides under [docs/](docs/) or [README.md](README.md), also follow [docs/AGENTS.md](docs/AGENTS.md).
+Follow these rules in [jj-commit-cloud](https://github.com/jj-vcs/jj-commit-cloud). Also follow scoped instructions when editing those subtrees: [docs/AGENTS.md](docs/AGENTS.md) (for [docs/](docs/) and [README.md](README.md)), [server/AGENTS.md](server/AGENTS.md), and [daemon/AGENTS.md](daemon/AGENTS.md).
+
+## Architectural Invariants (Do Not Drift)
+
+Read [docs/decisions/README.md](docs/decisions/README.md) before changing storage, schemas, protos, reconciliation, daemon topology, or auth. Changing any invariant requires an approved design decision:
+
+* **[Metadata & Blobs](docs/decisions/storage.md):** Keep typed relational tables. Never use an opaque `(scope, kind, digest) -> bytes` KV store, interleave `Operations` under `Repositories`, put row-deletion TTLs on core history tables, or add a Project-wide change-ID index. Milestone 1+: split tables into `MetadataStore` and `BlobStore` under `CompositeStore`.
+* **[OpLog & Reconciliation](docs/decisions/oplog-reconciliation.md):** Write bottom-up before updating `Workspace` or `OpHeads`. Keep `GetOpHeads` pure, head and validation reads strong, and one transaction owner per logical mutation per caller; never use client merge loops. Milestone 1+: hash every semantic operation field, append `OpHeads` additively in one atomic transaction (never reject-only single-head CAS), and converge in stateless CAS `ReconcileOpHeads` retrying only expected-heads races (`client_resolution_required = true` when rebasing).
+* **[Process Boundaries](docs/decisions/process-boundaries.md):** Link `jj_lib` in the CLI, keep authority on stateless jj-cc-server, and serve direct CLI alongside per-user jj-cc-daemon. Never proxy CLI commands over PTY or typed RPC forks, run an authoritative daemon DB, or use VFS magic files.
+* **[Hierarchy & Isolation](docs/decisions/hierarchy.md):** Keep Project, Repository, and Workspace separate with opaque `repo_id` keys and independent aliases. Verify workspace-to-repository binding on RPCs taking both IDs. Isolate concurrent mutating agents in separate Repositories per Project. Never collapse Repository into Workspace or embed usernames or counters in new primary keys. Milestone 1+: support `commit-cloud.sync-project-commits = false`.
+* **[Portability & Scale](docs/decisions/portability-and-scale.md):** Compile all storage backends with no Cargo feature flags. Use native Spanner GoogleSQL, never PGAdapter. Gate chunking on measured telemetry, and keep build and console services out of core crates. Milestone 1+: use row-locked PostgreSQL `READ COMMITTED`.
+* **[Access Control & Governance](docs/decisions/access-control.md):** Isolate immutable objects per Project. Keep server caches per request by default; any optional shared cache must run auth, ownership, and audit checks first. Never cache permission-denied results in any object cache. Preserve `path` on tree RPCs. Milestone 1+: add optional `path` on file and symlink RPCs. Planned: keep Repository ACLs outside the op log (immune to `jj undo` and `op restore`), revision-pinned agent tokens, and deterministic server approval gates.
 
 ## Workspace Crates and Service Surfaces
 
@@ -12,21 +23,9 @@ Use these rules when reading, editing, testing, or reviewing code in [jj-commit-
 * **Integration Test Utilities ([testutils/](testutils/)):** Compiles jj-cc-server and jj-cc-daemon, exposes the jj-cc-daemon binary path, and spawns ephemeral jj-cc-server, Cloud Spanner emulator, and jjfsd instances for automated tests.
 * **Automation Harness ([xtask/](xtask/), `cargo xtask`):** Orchestrates local, Kubernetes, and Google Cloud environments and end-to-end smoke tests.
 
-## Codebase, Proto, and Comment Conventions
+## Conventions, Build, and Version Control
 
-* **Match Implementation Scope:** Keep code changes focused on the requested behavior and active storage backend. Do not add multi-region coordination or high-scale distributed machinery when editing in-memory or single-service code unless specified by the task or a design doc in [docs/](docs/).
-* **License and Module-Level `//!` Invariant Headers in Rust:** Every new source file carries the Apache 2.0 header from [docs/contributing.md](docs/contributing.md#source-code-headers). New modules, and modules whose invariants you change, carry a `//!` docblock of at most 25 lines after the Apache header, covering whichever topics apply:
-  * **Authority and Crash-Safety Ordering:** Write-before-publish ordering across objects, views, operations, and active operation heads, and how interrupted writes recover.
-  * **Concurrency and Merge Invariants:** Locking rules, compare-and-swap semantics on operation heads, and how divergent heads reconcile.
-  * **Cross-Process and RPC Boundaries:** gRPC request/response framing, streaming invariants, and retry safety.
-* **Proto-First Service Contracts:** In `.proto` files under [common/proto/](common/proto/), document idempotency requirements, transaction isolation expectations, pagination cursor invariants, and gRPC status codes on `service`, `rpc`, and `message` definitions rather than burying them in Rust handlers.
-* **Write "Why", Not "What" Comments:** Omit line-by-line comments that restate Rust syntax.
-* **Keep Agent Docs Compact:** Keep `AGENTS.md` files under 1,500 tokens with no manual line-number maps or perishable file lists, and extend crate, proto, or binary lists in the commits that add them.
-* **Actionable CLI Errors:** Teach [jj](https://github.com/jj-vcs/jj)'s mental model in CLI error messages (working-copy-as-a-commit `@`, bookmarks, algebraic conflicts `Merge<TreeId>`, and the operation log via `jj op log` and `jj undo`) with runnable remediation commands.
-
-## Build, Test, and Version Control
-
-* **Build and Test Prerequisites:** Compiling `cc-common` ([common/build.rs](common/build.rs)) honors `PROTOC` or `protoc` from `PATH` when available and falls back to `protoc-bin-vendored` otherwise. Running `cargo test` builds jj-cc-server and jj-cc-daemon through a nested `cargo build` in [testutils/build.rs](testutils/build.rs).
-* **Self-Review Before PRs:** Run the repository's adversarial self-review skill ([.agents/skills/self-review/SKILL.md](.agents/skills/self-review/SKILL.md)) against local commits or branches before opening or updating pull requests.
-* **No Co-Author or Attribution Trailers:** Commit messages carry no `Co-authored-by:` trailer and no other trailer that credits a tool, a coding agent, or a person. Every author of a commit must have signed the Google CLA, and the CLA check blocks the merge of a pull request whose commits name an author who has not, including a coding agent. Remove any such trailer that a tool adds by default; fix an existing commit with `jj describe` before pushing.
-* **Auto-Format Modified Files With `jj fix`:** Run `jj fix -s @` (or plain `jj fix` across a commit stack) after editing Rust source files so formatting stays scoped to modified files without introducing rebase conflicts, and reserve `cargo fmt --all` for standalone workspace-wide formatting commits. Configure `fix.tools.rustfmt` once per checkout with `jj config set --repo fix.tools.rustfmt '{ command = ["rustfmt", "--edition", "2024", "--emit", "stdout"], patterns = ["glob:**/*.rs"] }'`.
+* **Scope & Style:** Match the task and active backend scope. Skip syntax comments, keep each `AGENTS.md` under 1,500 tokens without line maps, and emit actionable jj errors (`@`, `Merge<TreeId>`, `jj op log`, `jj undo`).
+* **Headers & Protos:** Add the Apache 2.0 header to new `.rs` files ([docs/contributing.md](docs/contributing.md#source-code-headers)), and a `<= 25`-line `//!` docblock on new or invariant-changing modules covering ordering, concurrency/CAS, and RPC boundaries. Document idempotency, isolation, cursors, and status codes in [common/proto/](common/proto/).
+* **Build & Review:** [common/build.rs](common/build.rs) uses `PROTOC` or `protoc-bin-vendored`. `cargo test` builds jj-cc-server and jj-cc-daemon ([testutils/build.rs](testutils/build.rs)). Run [self-review](.agents/skills/self-review/SKILL.md) before opening or updating PRs.
+* **CLA & Formatting:** Omit `Co-authored-by:` and agent/tool trailers (Google CLA blocks unsigned authors; strip via `jj describe`). Run `jj fix -s @` (or stack `jj fix`) after Rust edits; use `cargo fmt --all` only in standalone commits. Configure once: `jj config set --repo fix.tools.rustfmt '{ command = ["rustfmt", "--edition", "2024", "--emit", "stdout"], patterns = ["glob:**/*.rs"] }'`.
