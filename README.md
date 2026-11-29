@@ -121,6 +121,7 @@ To walk through building from a clean clone against Cloud Spanner or the local S
 ## Documentation
 
 * **[System Design](docs/design.md):** End-to-end architecture, how independent projects and shared repository pools work, pluggable `jj_lib` storage backends, life of a command, client workflows, and future directions.
+* **[Design Decisions](docs/decisions/README.md):** Why core boundaries exist, which designs were rejected, and the invariants across storage, reconciliation, process boundaries, hierarchy, portability, and access control.
 * **[Data Model and Storage Layout](docs/data-model.md):** Domain entities (projects, repositories, operations, views, workspaces, commits, trees, and blobs), canonical hashing, comparison with local Git storage, and database schemas.
 * **[Cloud Spanner and Cloud Storage Architecture](docs/spanner-and-gcs-design.md):** Separating graph metadata from file byte streams, Spanner table layout, lock-free operation-head concurrency, and cross-region replication-lag recovery.
 * **[Running the Server on Cloud Spanner](docs/spanner.md):** Step-by-step guide to build jj-cc-server and the jj CLI, create a Cloud Spanner or emulator database, connect two workspaces, and verify concurrent-writer reconciliation with expected output for each step.
