@@ -50,7 +50,7 @@ pub use admin::CloudJjAdminService;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use cc_common::cloudjj_v1::workspaces_server::Workspaces;
@@ -340,16 +340,20 @@ struct RunActionsResult {
 
 async fn run_actions_once(
     ctx: &RepoContext,
+    metrics: &ServerMetrics,
     ws_name: &WorkspaceNameBuf,
     snap: &pending::PendingSnapshot,
     req: &RunActionsRequest,
 ) -> Result<Option<RunActionsResult>, tonic::Status> {
+    let t_load = Instant::now();
     let mut repo = ctx.load_at_single_head().await?;
+    metrics.record_phase("ra_load_repo", t_load.elapsed());
     let mut tx = repo.start_transaction();
     tx.set_workspace_name(ws_name);
     let mut outcome = ActionBatchOutcome::default();
     let store = tx.repo().store().clone();
 
+    let t_snap = Instant::now();
     let view_wc = get_or_create_wc_commit(tx.repo_mut(), ws_name, &mut outcome).await?;
     // The client's disk reflects the `@` last reported to it plus its pending changes; when
     // another writer moved `@` meanwhile, diff against what the client actually has.
@@ -417,7 +421,9 @@ async fn run_actions_once(
             outcome.push_tx_desc("snapshot working copy");
         }
     }
+    metrics.record_phase("ra_snapshot", t_snap.elapsed());
 
+    let t_action = Instant::now();
     if let Some(c) = direct_commit {
         run_commit_with_snapshotted_tree(
             &mut tx,
@@ -434,6 +440,7 @@ async fn run_actions_once(
         }
     }
     get_or_create_wc_commit(tx.repo_mut(), ws_name, &mut outcome).await?;
+    metrics.record_phase("ra_action", t_action.elapsed());
 
     if tx.repo().has_changes() {
         let tx_desc = if outcome.tx_descriptions.is_empty() {
@@ -441,9 +448,11 @@ async fn run_actions_once(
         } else {
             outcome.tx_descriptions.join("; ")
         };
+        let t_commit = Instant::now();
         let Some(published) = publish(tx, tx_desc).await? else {
             return Ok(None);
         };
+        metrics.record_phase("ra_tx_commit", t_commit.elapsed());
         repo = published;
         if let Some(preds) = &repo.operation().store_operation().commit_predecessors {
             for cid in preds.keys() {
@@ -669,6 +678,7 @@ impl Workspaces for CloudJjWorkspacesService {
         &self,
         request: tonic::Request<WriteChangesRequest>,
     ) -> Result<tonic::Response<WriteChangesResponse>, tonic::Status> {
+        let t_wc = Instant::now();
         let identity = caller_identity(&request);
         let req = request.into_inner();
         let (repo_id, _) = parse_workspace_id(&req.workspace_id)?;
@@ -755,6 +765,7 @@ impl Workspaces for CloudJjWorkspacesService {
             .inner
             .pending
             .record(&req.workspace_id, req.first_seq, entries)?;
+        self.inner.metrics.record_phase("wc_total", t_wc.elapsed());
         Ok(tonic::Response::new(WriteChangesResponse {
             applied_seq: outcome.applied_seq,
             pending_bytes: outcome.pending_bytes,
@@ -765,6 +776,7 @@ impl Workspaces for CloudJjWorkspacesService {
         &self,
         request: tonic::Request<RunActionsRequest>,
     ) -> Result<tonic::Response<RunActionsResponse>, tonic::Status> {
+        let t_ra = Instant::now();
         let identity = caller_identity(&request);
         let req = request.into_inner();
         let (repo_id, name) = parse_workspace_id(&req.workspace_id)?;
@@ -781,7 +793,9 @@ impl Workspaces for CloudJjWorkspacesService {
             let _guard = lock.lock().await;
             for attempt in 0..MAX_PUBLISH_ATTEMPTS {
                 let snap = this.inner.pending.snapshot(&workspace_id);
-                if let Some(res) = run_actions_once(&ctx, &ws_name, &snap, &req).await? {
+                if let Some(res) =
+                    run_actions_once(&ctx, &this.inner.metrics, &ws_name, &snap, &req).await?
+                {
                     this.inner.pending.finish_snapshot(
                         &workspace_id,
                         snap.max_seq,
@@ -798,6 +812,7 @@ impl Workspaces for CloudJjWorkspacesService {
         for _ in 0..result.created_commits {
             self.inner.metrics.record_commit();
         }
+        self.inner.metrics.record_phase("ra_total", t_ra.elapsed());
         let mut response = tonic::Response::new(result.response);
         if let Some(tid) = result.tree_id
             && let Ok(val) = tonic::metadata::MetadataValue::try_from(tid.hex().as_str())
@@ -811,6 +826,7 @@ impl Workspaces for CloudJjWorkspacesService {
         &self,
         request: tonic::Request<QueryRequest>,
     ) -> Result<tonic::Response<QueryResponse>, tonic::Status> {
+        let t_q = Instant::now();
         let identity = caller_identity(&request);
         let req = request.into_inner();
         let (repo_id, name) = parse_workspace_id(&req.workspace_id)?;
@@ -876,6 +892,7 @@ impl Workspaces for CloudJjWorkspacesService {
             })
         })
         .await?;
+        self.inner.metrics.record_phase("q_total", t_q.elapsed());
         Ok(tonic::Response::new(resp))
     }
 

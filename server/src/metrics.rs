@@ -31,7 +31,7 @@
 //! [`bind_and_serve_metrics`] binds its TCP listener before returning so port conflicts fail
 //! server startup immediately.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
 use futures::future::BoxFuture;
@@ -142,6 +142,59 @@ struct ReplicationStatsSnapshot {
     read_repairs_deduplicated: u64,
     visibility_lag_retries: u64,
     singleflight_coalesced: u64,
+}
+
+/// Per-phase latency summary returned by `GET /perfz`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PhaseSummary {
+    pub count: u64,
+    pub total_ms: f64,
+    pub mean_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+}
+
+#[derive(Default)]
+struct PhaseWindow {
+    count: u64,
+    total_ms: f64,
+    max_ms: f64,
+    ring: LatencyRing,
+}
+
+impl PhaseWindow {
+    fn record(&mut self, ms: f64) {
+        self.count += 1;
+        self.total_ms += ms;
+        if ms > self.max_ms {
+            self.max_ms = ms;
+        }
+        self.ring.record(ms);
+    }
+
+    fn summarize(&self) -> PhaseSummary {
+        let mut sorted = self.ring.snapshot_samples();
+        sorted.sort_by(f64::total_cmp);
+        let p50_ms = nearest_rank_percentile(&sorted, 0.50);
+        let p95_ms = nearest_rank_percentile(&sorted, 0.95);
+        let p99_ms = nearest_rank_percentile(&sorted, 0.99);
+        let mean_ms = if self.count > 0 {
+            self.total_ms / self.count as f64
+        } else {
+            0.0
+        };
+        PhaseSummary {
+            count: self.count,
+            total_ms: self.total_ms,
+            mean_ms,
+            p50_ms,
+            p95_ms,
+            p99_ms,
+            max_ms: self.max_ms,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -249,6 +302,7 @@ struct ServerMetricsInner {
     replication_stats: Mutex<Option<Arc<ReplicationStats>>>,
     cas_mirror_dropped_total: Mutex<Option<Arc<AtomicU64>>>,
     latency_ring: Mutex<LatencyRing>,
+    phases: Mutex<HashMap<&'static str, PhaseWindow>>,
     histogram_buckets: [AtomicU64; HISTOGRAM_BUCKET_COUNT],
     histogram_sum_micros: AtomicU64,
     panics_total: AtomicU64,
@@ -285,11 +339,33 @@ impl ServerMetrics {
                 replication_stats: Mutex::new(None),
                 cas_mirror_dropped_total: Mutex::new(None),
                 latency_ring: Mutex::new(LatencyRing::default()),
+                phases: Mutex::new(HashMap::new()),
                 histogram_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
                 histogram_sum_micros: AtomicU64::new(0),
                 panics_total: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Records a single phase duration (in milliseconds) for `GET /perfz`.
+    pub fn record_phase(&self, phase: &'static str, duration: Duration) {
+        let ms = duration.as_secs_f64() * 1_000.0;
+        let mut phases = self.inner.phases.lock().unwrap_or_else(|e| e.into_inner());
+        phases.entry(phase).or_default().record(ms);
+    }
+
+    /// Returns per-phase latency summaries for `GET /perfz`, optionally clearing recorded
+    /// samples when `reset` is true.
+    pub fn snapshot_phases(&self, reset: bool) -> BTreeMap<String, PhaseSummary> {
+        let mut phases = self.inner.phases.lock().unwrap_or_else(|e| e.into_inner());
+        let out = phases
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.summarize()))
+            .collect();
+        if reset {
+            phases.clear();
+        }
+        out
     }
 
     /// Returns a shared handle to the database transaction retry counter so Spanner
@@ -926,6 +1002,19 @@ async fn statz_handler(State(metrics): State<ServerMetrics>) -> Json<StatzSnapsh
     Json(metrics.snapshot())
 }
 
+#[derive(Deserialize)]
+struct PerfzQuery {
+    #[serde(default)]
+    reset: bool,
+}
+
+async fn perfz_handler(
+    State(metrics): State<ServerMetrics>,
+    Query(query): Query<PerfzQuery>,
+) -> Json<BTreeMap<String, PhaseSummary>> {
+    Json(metrics.snapshot_phases(query.reset))
+}
+
 async fn metrics_handler(
     State(metrics): State<ServerMetrics>,
 ) -> ([(http::header::HeaderName, &'static str); 1], String) {
@@ -939,11 +1028,12 @@ async fn metrics_handler(
 }
 
 /// Builds the unauthenticated observability `axum::Router` exposing `/healthz`, `/statz`,
-/// and `/metrics`.
+/// `/perfz`, and `/metrics`.
 pub fn metrics_router(metrics: ServerMetrics) -> Router {
     Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/statz", get(statz_handler))
+        .route("/perfz", get(perfz_handler))
         .route("/metrics", get(metrics_handler))
         .with_state(metrics)
 }
@@ -1297,5 +1387,23 @@ mod tests {
                 .render_prometheus()
                 .contains("cloudjj_panics_total 2\n")
         );
+    }
+
+    #[test]
+    fn record_phase_and_perfz_reset() {
+        let metrics = ServerMetrics::new();
+        metrics.record_phase("ra_total", Duration::from_millis(10));
+        metrics.record_phase("ra_total", Duration::from_millis(30));
+        metrics.record_phase("q_total", Duration::from_millis(5));
+
+        let snap = metrics.snapshot_phases(false);
+        assert_eq!(snap["ra_total"].count, 2);
+        assert!((snap["ra_total"].mean_ms - 20.0).abs() < 1e-6);
+        assert!((snap["ra_total"].max_ms - 30.0).abs() < 1e-6);
+        assert_eq!(snap["q_total"].count, 1);
+
+        let cleared = metrics.snapshot_phases(true);
+        assert_eq!(cleared["ra_total"].count, 2);
+        assert!(metrics.snapshot_phases(false).is_empty());
     }
 }
