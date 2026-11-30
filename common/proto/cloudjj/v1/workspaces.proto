@@ -1,0 +1,345 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package cloudjj.v1;
+
+// Server-held working copies for thin `jj` clients. jj-cc-server runs `jj_lib`
+// in-process against its own storage, so a thin client streams file changes
+// and asks the server to snapshot, mutate, and query the repository.
+//
+// Durability and Replica Model:
+// - The working-copy commit (`@`) of workspace `<repo_id>/<name>` is the
+//   repository View's `wc_commit_ids[name]` entry, so any replica can continue
+//   a workspace after a restart or failover.
+// - Every mutation (OpenWorkspace, RunActions, a snapshotting Query, and
+//   CloseWorkspace) publishes exactly one operation by compare-and-swap on the
+//   repository's operation heads. A losing writer reloads the new head and
+//   retries, so concurrent callers on different replicas converge to a single
+//   operation head. Divergent heads written by other clients are merged with
+//   `jj_lib` before the mutation runs.
+// - Pending `WriteChanges` entries live in the memory of the replica that
+//   received them until a RunActions or Query snapshots them into `@`. File and
+//   symlink content is written to project storage before WriteChanges returns,
+//   but the pending path list is not replicated: a client must send
+//   WriteChanges and the RunActions/Query that consumes them to the same
+//   replica (session affinity).
+//
+// Status Codes:
+// - INVALID_ARGUMENT: malformed identifiers, paths, revsets, or action fields.
+// - NOT_FOUND: unknown repository, commit, or tree.
+// - FAILED_PRECONDITION: WriteChanges sequence gap, or a refused bookmark move.
+// - RESOURCE_EXHAUSTED: the pending change list exceeds the per-workspace cap;
+//   retry after a snapshot.
+// - DEADLINE_EXCEEDED: `min_seq` was not reached within the flush timeout.
+// - ABORTED: the operation-head compare-and-swap kept losing; safe to retry.
+// - PERMISSION_DENIED: the verified caller may not write this repository.
+service Workspaces {
+  // OpenWorkspace registers the project and repository when missing, then
+  // reopens workspace `<repo_id>/<name>` or creates it with `@` as a new empty
+  // commit on `base_commit_id`. Idempotent: reopening without a base, or with
+  // the base `@` already sits on, returns the existing `@` and publishes no
+  // operation.
+  rpc OpenWorkspace(OpenWorkspaceRequest) returns (OpenWorkspaceResponse);
+
+  // WriteChanges stores file, executable, symlink, and delete mutations with
+  // consecutive sequence numbers in the workspace's pending change list. Not
+  // idempotent: `first_seq` must equal the replica's `applied_seq + 1`, so a
+  // retried batch that already landed fails with FAILED_PRECONDITION and the
+  // caller resumes from the returned or queried `applied_seq`.
+  rpc WriteChanges(WriteChangesRequest) returns (WriteChangesResponse);
+
+  // RunActions waits until changes through `min_seq` are stored, snapshots
+  // pending changes into `@`, executes the requested actions in one
+  // transaction, and publishes one operation. Actions are applied in order and
+  // either all land or none do.
+  rpc RunActions(RunActionsRequest) returns (RunActionsResponse);
+
+  // Query snapshots pending changes through `min_seq` (publishing a snapshot
+  // operation only when `@`'s tree changes) and runs a bounded read command
+  // (`status`, `diff`, `log`, `show`, `op log`, `evolog`, or `resolve`).
+  rpc Query(QueryRequest) returns (QueryResponse);
+
+  // Checkout computes the file changes that transform `from_tree_id` (or the
+  // empty tree when unset) into `to_commit_id`'s tree. Read-only and
+  // idempotent.
+  rpc Checkout(CheckoutRequest) returns (CheckoutResponse);
+
+  // CloseWorkspace removes the workspace from the repository View and drops
+  // any pending changes held by this replica, retaining commits and the
+  // operation log. Idempotent: closing an unknown workspace returns
+  // `closed = false`.
+  rpc CloseWorkspace(CloseWorkspaceRequest) returns (CloseWorkspaceResponse);
+}
+
+// ChangeKind classifies a workspace path mutation streamed by cloud-jj-sync or
+// returned to materialize a tree transition.
+enum ChangeKind {
+  CHANGE_KIND_UNSPECIFIED = 0;
+  CHANGE_KIND_FILE = 1;
+  CHANGE_KIND_EXECUTABLE = 2;
+  CHANGE_KIND_SYMLINK = 3;
+  CHANGE_KIND_DELETE = 4;
+}
+
+// ChangeEntry describes a single path-level mutation in a workspace or tree diff.
+message ChangeEntry {
+  // Slash-separated repository-relative path (never `.jj/...`, no leading `/`).
+  string path = 1;
+  // Kind of entry or deletion.
+  ChangeKind kind = 2;
+  // Raw file bytes for CHANGE_KIND_FILE and CHANGE_KIND_EXECUTABLE.
+  bytes content = 3;
+  // UTF-8 target path for CHANGE_KIND_SYMLINK.
+  string symlink_target = 4;
+  // Executable bit for file entries (true when kind == CHANGE_KIND_EXECUTABLE).
+  bool executable = 5;
+  // Monotonic per-workspace sequence number assigned by cloud-jj-sync (0 in
+  // server-computed diffs).
+  int64 seq = 6;
+}
+
+message OpenWorkspaceRequest {
+  // Project identifier (e.g. "demo-workload"); registered when missing.
+  string project_id = 1;
+  // Repository identifier within the project; registered when missing.
+  string repo_id = 2;
+  // Workspace name within the repository (empty means "default"); must not
+  // contain '/'.
+  string name = 3;
+  // Base commit hex digest or revset on which to create `@` (empty uses the
+  // root commit for a new workspace and keeps `@` for an existing one).
+  string base_commit_id = 4;
+}
+
+message OpenWorkspaceResponse {
+  // Canonical workspace identifier (`<repo_id>/<name>`).
+  string workspace_id = 1;
+  // Hex commit ID of the working-copy commit (`@`).
+  string wc_commit_id = 2;
+  // Reverse-hex change ID of `@`.
+  string wc_change_id = 3;
+  // Operation head hex ID after opening the workspace.
+  string operation_id = 4;
+  // Root tree hex ID of `@`.
+  string tree_id = 5;
+}
+
+message WriteChangesRequest {
+  // Target workspace identifier (`<repo_id>/<name>`).
+  string workspace_id = 1;
+  // Sequence number of `changes[0]`; must equal `applied_seq + 1`.
+  int64 first_seq = 2;
+  // Consecutive path changes; `changes[i].seq` must equal `first_seq + i`.
+  repeated ChangeEntry changes = 3;
+}
+
+message WriteChangesResponse {
+  // Highest sequence number stored for this workspace on this replica.
+  int64 applied_seq = 1;
+  // Total un-snapshotted content bytes buffered in the workspace change list.
+  int64 pending_bytes = 2;
+}
+
+// NewAction creates a new empty commit on `parent_revisions` (`jj new`).
+message NewAction {
+  repeated string parent_revisions = 1;
+  string message = 2;
+  bool no_edit = 3;
+}
+
+// CommitAction finalizes `@` (or selected `paths`) with `message` and advances
+// `@` to a fresh child commit (`jj commit`).
+message CommitAction {
+  string message = 1;
+  repeated string paths = 2;
+}
+
+// DescribeAction updates the commit description of `revision` (defaults to `@`).
+message DescribeAction {
+  string revision = 1;
+  string message = 2;
+}
+
+// EditAction checks out `revision` as the working-copy commit `@` (`jj edit`).
+message EditAction {
+  string revision = 1;
+}
+
+// RebaseAction rebases commits (and optionally descendants) onto new parents or
+// inserts them before/after target revisions (`jj rebase`).
+message RebaseAction {
+  repeated string sources = 1;
+  repeated string revisions = 2;
+  repeated string destinations = 3;
+  repeated string insert_after = 4;
+  repeated string insert_before = 5;
+  bool skip_emptied = 6;
+}
+
+// SquashAction moves changes from `sources` (defaults to `@`) into `destination`
+// (defaults to `@-`) (`jj squash`).
+message SquashAction {
+  repeated string sources = 1;
+  string destination = 2;
+  string message = 3;
+  bool keep_emptied = 4;
+  repeated string paths = 5;
+}
+
+// AbandonAction abandons `revisions` and rebases descendants onto their parents
+// (`jj abandon`).
+message AbandonAction {
+  repeated string revisions = 1;
+}
+
+// RestoreAction restores `paths` in `into_revision` (defaults to `@`) from
+// `from_revision` (defaults to `@-`) (`jj restore`).
+message RestoreAction {
+  string from_revision = 1;
+  string into_revision = 2;
+  repeated string paths = 3;
+}
+
+// BookmarkSetAction creates or moves local bookmark `name` to `revision`
+// (`jj bookmark set`). Moving backwards or sideways fails with
+// FAILED_PRECONDITION unless `allow_backwards` is set.
+message BookmarkSetAction {
+  string name = 1;
+  string revision = 2;
+  bool allow_backwards = 3;
+}
+
+// MergeAction creates a multi-parent merge commit across `parent_revisions`
+// with `message`, optionally points `bookmark_name` at it, and moves `@` to a
+// new empty child of the merge.
+message MergeAction {
+  repeated string parent_revisions = 1;
+  string message = 2;
+  string bookmark_name = 3;
+}
+
+// Action wraps one typed server-side version control mutation.
+message Action {
+  oneof action {
+    NewAction new = 1;
+    CommitAction commit = 2;
+    DescribeAction describe = 3;
+    EditAction edit = 4;
+    RebaseAction rebase = 5;
+    SquashAction squash = 6;
+    AbandonAction abandon = 7;
+    RestoreAction restore = 8;
+    BookmarkSetAction bookmark_set = 9;
+    MergeAction merge = 10;
+  }
+}
+
+message RunActionsRequest {
+  // Workspace identifier (`<repo_id>/<name>`).
+  string workspace_id = 1;
+  // Minimum WriteChanges sequence number that must be stored before
+  // snapshotting (0 skips the wait).
+  int64 min_seq = 2;
+  // Ordered actions executed atomically after snapshotting `@`. An empty list
+  // only snapshots.
+  repeated Action actions = 3;
+}
+
+// The response also carries `x-wc-tree-id` metadata with `@`'s resolved root
+// tree ID when `@` is not conflicted.
+message RunActionsResponse {
+  // Working-copy commit hex ID (`@`) after all actions complete.
+  string wc_commit_id = 1;
+  // Reverse-hex change ID of the new `@`.
+  string wc_change_id = 2;
+  // Operation head hex ID after the transaction.
+  string operation_id = 3;
+  // Human-readable summary emitted by the actions.
+  string output = 4;
+  // Paths with unresolved conflicts in `@`, the created commit, or any touched
+  // commit that remains visible.
+  repeated string conflicted_paths = 5;
+  // File mutations that transform the caller's pre-action tree into `@`'s new
+  // tree; empty when `@`'s content did not change.
+  repeated ChangeEntry working_copy_changes = 6;
+  // Primary newly finalized or merged commit hex ID (from `commit`, `merge`,
+  // or `new` with `no_edit`).
+  string created_commit_id = 7;
+  // All commit hex IDs created or rewritten during this transaction.
+  repeated string touched_commit_ids = 8;
+}
+
+message QueryRequest {
+  // Workspace identifier (`<repo_id>/<name>`).
+  string workspace_id = 1;
+  // Minimum WriteChanges sequence number that must be stored before
+  // snapshotting (0 skips the wait).
+  int64 min_seq = 2;
+  // Read command (`status`, `diff`, `log`, `show`, `op log`, `evolog`,
+  // `resolve`, or `revset`).
+  string command = 3;
+  // Command arguments/flags (e.g. `["--name-only"]` or revision expressions).
+  repeated string args = 4;
+  // Maximum UTF-8 byte length of `output` (0 uses the 64 KiB server default).
+  int64 max_bytes = 5;
+}
+
+message QueryResponse {
+  // Bounded CLI text output.
+  string output = 1;
+  // jj CLI exit code (0 on success).
+  int32 exit_code = 2;
+  // `@` commit hex ID after the pre-query snapshot.
+  string wc_commit_id = 3;
+  // Operation head hex ID the query ran against.
+  string operation_id = 4;
+  // Commit hex IDs the command resolved, in output order.
+  repeated string resolved_commit_ids = 5;
+  // True when `output` exceeded `max_bytes` and was truncated.
+  bool truncated = 6;
+}
+
+message CheckoutRequest {
+  // Project identifier owning the commit and tree.
+  string project_id = 1;
+  // Optional repository identifier, required only when `to_commit_id` is a
+  // revset rather than a full hex digest.
+  string repo_id = 2;
+  // Root tree hex ID currently materialized on disk (empty means empty tree).
+  string from_tree_id = 3;
+  // Destination commit hex ID (or revset when `repo_id` is set).
+  string to_commit_id = 4;
+}
+
+message CheckoutResponse {
+  // Resolved destination commit hex ID.
+  string commit_id = 1;
+  // Destination root tree hex ID.
+  string tree_id = 2;
+  // Path-level entries transforming `from_tree_id` into `tree_id`: deletes
+  // first (deepest paths first), then writes sorted by path.
+  repeated ChangeEntry changes = 3;
+}
+
+message CloseWorkspaceRequest {
+  // Workspace identifier (`<repo_id>/<name>`) to close.
+  string workspace_id = 1;
+}
+
+message CloseWorkspaceResponse {
+  // True when the workspace existed in the repository View and was removed.
+  bool closed = 1;
+}

@@ -17,7 +17,9 @@
 //! # Authority and Crash-Safety Ordering
 //! Writes file, symlink, tree, and commit payloads directly through [`CompositeStore`]
 //! before exposing dependent parents, and validates stored commit digests, tree entry
-//! uniqueness, and metadata invariants on read.
+//! uniqueness, and metadata invariants on read. Backends built with
+//! [`ServerBackend::with_actor_identity`] stamp verified actor attribution into
+//! `Commit.external_ids` on write, outside the Git SHA-1 commit hash.
 
 use std::fmt::{self, Debug};
 use std::pin::Pin;
@@ -36,6 +38,7 @@ use jj_lib::backend::*;
 use jj_lib::object_id::ObjectId;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 
+use crate::auth::{CallerIdentity, apply_commit_actor_attribution};
 use crate::hash_utils::{
     compute_git_tree_hash, try_compute_git_blob_hash, verify_or_compute_git_commit_hash,
 };
@@ -142,6 +145,7 @@ pub struct ServerBackend {
     store: Arc<CompositeStore>,
     repo_id: String,
     project_id: OnceLock<String>,
+    actor_identity: Option<CallerIdentity>,
     root_commit_id: CommitId,
     root_change_id: ChangeId,
     empty_tree_id: TreeId,
@@ -162,6 +166,7 @@ impl ServerBackend {
             store,
             repo_id,
             project_id: OnceLock::new(),
+            actor_identity: None,
             root_commit_id: CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES),
             root_change_id: ChangeId::from_bytes(&cc_common::ROOT_CHANGE_ID_BYTES),
             empty_tree_id: TreeId::from_hex(cc_common::EMPTY_TREE_ID_HEX),
@@ -175,10 +180,19 @@ impl ServerBackend {
             store,
             repo_id,
             project_id: cell,
+            actor_identity: None,
             root_commit_id: CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES),
             root_change_id: ChangeId::from_bytes(&cc_common::ROOT_CHANGE_ID_BYTES),
             empty_tree_id: TreeId::from_hex(cc_common::EMPTY_TREE_ID_HEX),
         }
+    }
+
+    /// Stamps `identity`'s verified actor attribution into `Commit.external_ids` on every
+    /// commit this backend writes, matching `WriteCommit` (attribution never enters the Git
+    /// SHA-1 commit hash).
+    pub fn with_actor_identity(mut self, identity: Option<CallerIdentity>) -> Self {
+        self.actor_identity = identity;
+        self
     }
 
     async fn resolve_project_id(&self, action: &str) -> BackendResult<&str> {
@@ -401,6 +415,7 @@ impl Backend for ServerBackend {
         let project_id = self.resolve_project_id("writing commits").await?;
         apply_commit_signing(&mut commit, sign_with)?;
         let mut proto_commit = commit_to_proto(&commit);
+        apply_commit_actor_attribution(self.actor_identity.as_ref(), &mut proto_commit);
         let commit_id_bytes = verify_or_compute_git_commit_hash(&mut proto_commit)
             .map_err(|e| BackendError::Other(e.into()))?;
         proto_commit.commit_id = commit_id_bytes.clone();

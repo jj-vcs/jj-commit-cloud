@@ -43,6 +43,8 @@ use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use cc_common::backend::backend_service_server::BackendServiceServer;
+use cc_common::cloudjj_v1::admin_server::AdminServer;
+use cc_common::cloudjj_v1::workspaces_server::WorkspacesServer;
 use cc_common::op_store::op_store_service_server::OpStoreServiceServer;
 use cc_common::workspace::workspace_service_server::WorkspaceServiceServer;
 use jj_commit_cloud_server::auth::{
@@ -73,6 +75,7 @@ use jj_commit_cloud_server::store::{
     verify_git_blob_sha1,
 };
 use jj_commit_cloud_server::workspace::CommitCloudWorkspaceService;
+use jj_commit_cloud_server::workspace_actions::{CloudJjWorkspacesService, WorkspacesConfig};
 
 /// Metadata storage backend to run the server against.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -508,6 +511,28 @@ struct Args {
         default_value_t = DEFAULT_STREAM_RPC_TIMEOUT_SECS
     )]
     default_stream_rpc_timeout_secs: u64,
+
+    /// Replica-local cache directory for thin-client (`cloudjj.v1.Workspaces`) commit indexes.
+    /// Holds no authoritative state and is rebuilt from the operation log on demand (defaults
+    /// to a per-process directory under the system temp directory)
+    #[arg(long, env = "JJ_CC_WORKSPACES_INDEX_DIR")]
+    workspaces_index_dir: Option<PathBuf>,
+
+    /// Per-workspace cap on un-snapshotted `WriteChanges` content bytes held in memory
+    #[arg(
+        long,
+        env = "JJ_CC_WORKSPACES_MAX_PENDING_BYTES",
+        default_value_t = 256 * 1024 * 1024
+    )]
+    workspaces_max_pending_bytes: i64,
+
+    /// Seconds `RunActions` and `Query` wait for `min_seq` to arrive through `WriteChanges`
+    #[arg(
+        long,
+        env = "JJ_CC_WORKSPACES_FLUSH_TIMEOUT_SECS",
+        default_value_t = 10
+    )]
+    workspaces_flush_timeout_secs: u64,
 }
 
 fn build_reconcile_kill_switch(args: &Args) -> Result<ReconcileKillSwitch, String> {
@@ -1673,6 +1698,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     health_reporter
         .set_serving::<WorkspaceServiceServer<CommitCloudWorkspaceService>>()
         .await;
+    health_reporter
+        .set_serving::<WorkspacesServer<CloudJjWorkspacesService>>()
+        .await;
 
     let listener = tokio::net::TcpListener::bind(listen_addrs.as_slice()).await?;
     let local_addr = listener.local_addr()?;
@@ -1724,7 +1752,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         CommitCloudOpStoreService::with_authorized_store(authorizer.clone(), metrics.clone())
             .with_reconcile_kill_switch(reconcile_kill_switch);
     let workspace_service =
-        CommitCloudWorkspaceService::with_authorized_store(authorizer, metrics.clone());
+        CommitCloudWorkspaceService::with_authorized_store(authorizer.clone(), metrics.clone());
+    let mut workspaces_config = WorkspacesConfig {
+        max_pending_bytes: args.workspaces_max_pending_bytes,
+        flush_timeout: Duration::from_secs(args.workspaces_flush_timeout_secs),
+        ..WorkspacesConfig::default()
+    };
+    if let Some(dir) = &args.workspaces_index_dir {
+        workspaces_config.index_dir = dir.clone();
+    }
+    let workspaces_service =
+        CloudJjWorkspacesService::new(authorizer, metrics.clone(), workspaces_config);
+    let admin_service = workspaces_service.admin_service();
 
     let default_rpc_timeout = (args.default_rpc_timeout_secs > 0)
         .then(|| Duration::from_secs(args.default_rpc_timeout_secs));
@@ -1765,6 +1804,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
                 .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES),
         )
+        .add_service(
+            WorkspacesServer::new(workspaces_service)
+                .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES),
+        )
+        .add_service(AdminServer::new(admin_service))
         .serve_with_incoming_shutdown(incoming, async move {
             let _ = grpc_shutdown_rx.wait_for(|&stopped| stopped).await;
         })

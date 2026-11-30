@@ -29,7 +29,8 @@
 //! # Cross-Process and RPC Boundaries
 //! [`backend::CommitCloudBackendService`], [`op_store::CommitCloudOpStoreService`], and
 //! [`workspace::CommitCloudWorkspaceService`] translate [`store::StoreError`] variants
-//! into deterministic gRPC status codes.
+//! into deterministic gRPC status codes. [`workspace_actions`] serves the thin-client
+//! `cloudjj.v1.Workspaces` and `cloudjj.v1.Admin` services by running `jj_lib` in-process.
 
 #![allow(clippy::result_large_err, clippy::type_complexity)]
 
@@ -43,3 +44,4 @@ pub mod reconcile_op_heads;
 pub mod resilience;
 pub mod store;
 pub mod workspace;
+pub mod workspace_actions;

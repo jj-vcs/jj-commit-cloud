@@ -23,8 +23,9 @@
 //! active workspace tracking uses a bounded key set so memory stays O(1) under load.
 //!
 //! # Cross-Process and RPC Boundaries
-//! [`MetricsLayer`] measures authenticated gRPC calls on the three Commit Cloud services
-//! (`BackendService`, `OpStoreService`, `WorkspaceService`), excluding `/grpc.health.v1.Health/*`
+//! [`MetricsLayer`] measures authenticated gRPC calls on the Commit Cloud services
+//! (`BackendService`, `OpStoreService`, `WorkspaceService`) and the thin-client
+//! `cloudjj.v1.Workspaces`/`Admin` services, excluding `/grpc.health.v1.Health/*`
 //! probes, unknown paths, and `UNAUTHENTICATED` rejections (`grpc-status: 16`).
 //! For server-streaming RPCs (such as `ReadFile`), recorded duration reflects time-to-headers.
 //! [`bind_and_serve_metrics`] binds its TCP listener before returning so port conflicts fail
@@ -54,10 +55,12 @@ const COMMIT_BUCKET_COUNT_MASK: u64 = (1 << 24) - 1;
 const LATENCY_WINDOW_CAPACITY: usize = 4_096;
 const MAX_TRACKED_WORKSPACES: usize = 100_000;
 const GRPC_STATUS_UNAUTHENTICATED: &[u8] = b"16";
-const RECORDED_GRPC_SERVICE_PREFIXES: [&str; 3] = [
+const RECORDED_GRPC_SERVICE_PREFIXES: [&str; 5] = [
     "/commit_cloud.backend.BackendService/",
     "/commit_cloud.op_store.OpStoreService/",
     "/commit_cloud.workspace.WorkspaceService/",
+    "/cloudjj.v1.Workspaces/",
+    "/cloudjj.v1.Admin/",
 ];
 
 const HISTOGRAM_BOUNDS_SECS: [f64; 12] = [

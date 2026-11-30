@@ -57,6 +57,12 @@ pub mod workspace {
     tonic::include_proto!("commit_cloud.workspace");
 }
 
+/// Thin-client `cloudjj.v1.Workspaces` and `cloudjj.v1.Admin` service contracts.
+#[allow(clippy::result_large_err)]
+pub mod cloudjj_v1 {
+    tonic::include_proto!("cloudjj.v1");
+}
+
 pub mod external_ids;
 pub use external_ids::{
     validate_external_ids, GIT_SHA1_ID_LENGTH, GIT_SHA256_ID_LENGTH, MAX_ACTOR_EXTERNAL_ID_LEN,
