@@ -56,7 +56,9 @@ use jj_commit_cloud_server::backend::{
     DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
 };
 use jj_commit_cloud_server::cas_mirror::{CasMirror, CasMirrorConfig};
-use jj_commit_cloud_server::metrics::{MetricsLayer, ServerMetrics, bind_and_serve_metrics};
+use jj_commit_cloud_server::metrics::{
+    MetricsLayer, ServerMetrics, bind_and_serve_metrics_with_router,
+};
 use jj_commit_cloud_server::op_store::CommitCloudOpStoreService;
 use jj_commit_cloud_server::reconcile_op_heads::ReconcileKillSwitch;
 use jj_commit_cloud_server::resilience::{
@@ -559,6 +561,11 @@ struct Args {
     /// projected ServiceAccount tokens); a missing or empty file sends no token
     #[arg(long, env = "BAZEL_CAS_TOKEN_PATH")]
     bazel_cas_token_path: Option<PathBuf>,
+
+    /// Apply metadata store schema migrations idempotently and exit 0 without binding gRPC/HTTP
+    /// listeners or connecting to a blob store (for Kubernetes migration Jobs)
+    #[arg(long, env = "MIGRATE_ONLY", default_value_t = false)]
+    migrate_only: bool,
 }
 
 fn build_reconcile_kill_switch(args: &Args) -> Result<ReconcileKillSwitch, String> {
@@ -967,6 +974,93 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .spanner_database
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    if args.migrate_only {
+        let default_data_dir = default_server_data_dir();
+        let clean_opt = |opt: Option<String>| -> Option<String> {
+            opt.and_then(|raw| {
+                if raw.bytes().any(|b| b.is_ascii_control()) {
+                    Some(raw)
+                } else {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+            })
+        };
+        match args.store_type {
+            StoreType::Memory => {
+                info!("--migrate-only: memory store requires no schema migrations");
+            }
+            StoreType::Sqlite => {
+                let path = args
+                    .sqlite_path
+                    .clone()
+                    .unwrap_or_else(|| default_data_dir.join("commit_cloud.db"));
+                info!(
+                    "--migrate-only: applying SQLite schema at {}",
+                    path.display()
+                );
+                let _ = SqliteMetadataStore::open(&path)?;
+                info!("SQLite schema migrations applied");
+            }
+            StoreType::Postgres => {
+                let url = clean_opt(args.postgres_url.take())
+                    .or_else(|| clean_opt(std::env::var("DATABASE_URL").ok()))
+                    .ok_or(
+                        "--postgres-url (or POSTGRES_URL / DATABASE_URL) is required when \
+                         --store-type=postgres",
+                    )?;
+                let ca_cert = match args.postgres_ca_cert.take() {
+                    None => None,
+                    Some(path) => {
+                        if path.as_os_str().is_empty()
+                            || path.to_str().is_some_and(|s| s.trim().is_empty())
+                        {
+                            return Err(
+                                "--postgres-ca-cert (or POSTGRES_CA_CERT) must not be empty or \
+                                 whitespace; unset it to disable"
+                                    .into(),
+                            );
+                        }
+                        Some(path)
+                    }
+                };
+                info!("--migrate-only: applying PostgreSQL schema migrations");
+                let cfg = PostgresConnectConfig {
+                    url,
+                    max_conns: args.postgres_max_conns.max(1),
+                    auto_migrate: true,
+                    ca_cert,
+                    tx_retries: None,
+                };
+                let _ = PostgresMetadataStore::connect(&cfg).await?;
+                info!("PostgreSQL schema migrations applied");
+            }
+            StoreType::Spanner => {
+                let database = args.spanner_database.clone().ok_or(
+                    "--spanner-database (or SPANNER_DATABASE) is required when \
+                     --store-type=spanner",
+                )?;
+                info!("--migrate-only: applying Cloud Spanner schema migrations for '{database}'");
+                let emulator_host_env = std::env::var("SPANNER_EMULATOR_HOST").ok();
+                let emulator_rest_host_env = std::env::var("SPANNER_EMULATOR_REST_HOST").ok();
+                let mut cfg = build_spanner_connect_config(
+                    &args,
+                    database,
+                    emulator_host_env.as_deref(),
+                    emulator_rest_host_env.as_deref(),
+                )?;
+                cfg.auto_migrate = true;
+                let _ = SpannerMetadataStore::connect(&cfg).await?;
+                info!("Cloud Spanner schema migrations applied");
+            }
+        }
+        return Ok(());
+    }
     let metrics_listen_addr: Option<std::net::SocketAddr> = args
         .metrics_listen
         .as_deref()
@@ -1731,36 +1825,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(listen_addrs.as_slice()).await?;
     let local_addr = listener.local_addr()?;
 
-    let (shutdown_tx, mut grpc_shutdown_rx) = tokio::sync::watch::channel(false);
-    let (bound_metrics_addr, metrics_task) = if let Some(metrics_addr) = metrics_listen_addr {
-        let mut metrics_shutdown_rx = grpc_shutdown_rx.clone();
-        let (bound, handle) = bind_and_serve_metrics(metrics_addr, metrics.clone(), async move {
-            let _ = metrics_shutdown_rx.wait_for(|&stopped| stopped).await;
-        })
-        .await?;
-        (Some(bound), Some(handle))
-    } else {
-        (None, None)
-    };
-
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        let _ = shutdown_tx.send(true);
-    });
-
-    if let Some(bound) = bound_metrics_addr {
-        if !bound.ip().is_loopback() {
-            warn!(
-                "Observability HTTP server (--metrics-listen) bound to non-loopback address {}; \
-                 /healthz, /statz, and /metrics are unauthenticated",
-                bound
-            );
-        }
-        info!("jj-cc-server metrics server bound to {}", bound);
-    }
-    info!("jj-cc-server listening on {}", local_addr);
-
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     let authorizer = AuthorizedStoreFactory::new(store)
         .with_actor_repo_suffix_enforcement(enforce_actor_repo_suffix);
     let mut backend_service =
@@ -1809,6 +1873,55 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .then(|| Duration::from_secs(args.default_rpc_timeout_secs));
     let default_stream_rpc_timeout = (args.default_stream_rpc_timeout_secs > 0)
         .then(|| Duration::from_secs(args.default_stream_rpc_timeout_secs));
+
+    let (shutdown_tx, mut grpc_shutdown_rx) = tokio::sync::watch::channel(false);
+    let (bound_metrics_addr, metrics_task) = if let Some(metrics_addr) = metrics_listen_addr {
+        let mut metrics_shutdown_rx = grpc_shutdown_rx.clone();
+        // Also serve authenticated `cloudjj.v1.Admin` gRPC on the metrics/admin listener so
+        // Kubernetes callers targeting `jj-server-admin:50052` (jj-build, operator, console)
+        // share the same HTTP/1.1 + h2c port as `/healthz`, `/statz`, and `/metrics`.
+        let admin_grpc = tower::ServiceBuilder::new()
+            .map_response(|res: http::Response<_>| res.map(axum::body::Body::new))
+            .layer(
+                ResilienceLayer::new(metrics.clone())
+                    .with_default_timeouts(default_rpc_timeout, default_stream_rpc_timeout),
+            )
+            .layer(MetricsLayer::new(metrics.clone()))
+            .layer(auth_layer.clone())
+            .service(AdminServer::new(admin_service.clone()));
+        let admin_router = axum::Router::new().route_service("/cloudjj.v1.Admin/*rest", admin_grpc);
+        let (bound, handle) = bind_and_serve_metrics_with_router(
+            metrics_addr,
+            metrics.clone(),
+            Some(admin_router),
+            async move {
+                let _ = metrics_shutdown_rx.wait_for(|&stopped| stopped).await;
+            },
+        )
+        .await?;
+        (Some(bound), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    if let Some(bound) = bound_metrics_addr {
+        if !bound.ip().is_loopback() {
+            warn!(
+                "Observability HTTP server (--metrics-listen) bound to non-loopback address {}; \
+                 /healthz, /statz, and /metrics are unauthenticated",
+                bound
+            );
+        }
+        info!("jj-cc-server metrics server bound to {}", bound);
+    }
+    info!("jj-cc-server listening on {}", local_addr);
+
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
 
     // Layer ordering (outermost -> innermost):
     // 1. `ResilienceLayer`: catches panics across metrics, auth, and handlers, attaches

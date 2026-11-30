@@ -935,9 +935,26 @@ pub async fn bind_and_serve_metrics<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    bind_and_serve_metrics_with_router(addr, metrics, None, shutdown).await
+}
+
+/// Like [`bind_and_serve_metrics`], optionally merging an additional `axum::Router` (for example
+/// an authenticated gRPC `cloudjj.v1.Admin` route on the same HTTP/1.1+h2c admin port).
+pub async fn bind_and_serve_metrics_with_router<F>(
+    addr: SocketAddr,
+    metrics: ServerMetrics,
+    extra_router: Option<Router>,
+    shutdown: F,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
-    let app = metrics_router(metrics);
+    let mut app = metrics_router(metrics);
+    if let Some(extra) = extra_router {
+        app = app.merge(extra);
+    }
     let handle = tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown)

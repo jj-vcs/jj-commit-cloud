@@ -1778,3 +1778,114 @@ fn test_server_cloud_run_rejects_sqlite_and_local_blobs_fail_closed() {
         "shared Postgres + S3 should pass K_SERVICE storage guard, got: {shared_stderr}"
     );
 }
+
+#[test]
+fn test_migrate_only_exits_zero_without_blob_store_or_auth() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("migrate_only.db");
+
+    // Kubernetes migration Jobs run with non-loopback HOST=0.0.0.0 and without
+    // blob-store credentials or auth tokens; --migrate-only must apply schema and exit 0.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_jj-cc-server"))
+        .args([
+            "--migrate-only",
+            "--host",
+            "0.0.0.0",
+            "--store-type",
+            "sqlite",
+            "--sqlite-path",
+            db_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn jj-cc-server --migrate-only");
+    assert!(
+        output.status.success(),
+        "jj-cc-server --migrate-only failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        db_path.exists(),
+        "expected SQLite DB to be initialized at {}",
+        db_path.display()
+    );
+
+    // Memory store --migrate-only is a clean no-op.
+    let mem_out = std::process::Command::new(env!("CARGO_BIN_EXE_jj-cc-server"))
+        .args(["--migrate-only", "--store-type", "memory"])
+        .output()
+        .expect("spawn jj-cc-server --migrate-only (memory)");
+    assert!(
+        mem_out.status.success(),
+        "memory --migrate-only failed: stderr={}",
+        String::from_utf8_lossy(&mem_out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn test_metrics_listen_serves_healthz_statz_and_authenticated_admin_grpc() {
+    use cc_common::cloudjj_v1::admin_client::AdminClient;
+    use cc_common::cloudjj_v1::{ObjectFormat, RegisterProjectRequest};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // Reserve a free port for --metrics-listen.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let admin_addr = probe.local_addr().expect("local_addr");
+    drop(probe);
+
+    let admin_listen = admin_addr.to_string();
+    let _server = testutils::spawn_server_with_env(
+        &[("JJ_CC_SERVER_AUTH_TOKEN", "admin-port-secret")],
+        &["--metrics-listen", &admin_listen],
+    )
+    .await;
+
+    // 1. HTTP /healthz stays open without authentication.
+    let mut stream = tokio::net::TcpStream::connect(admin_addr)
+        .await
+        .expect("connect to metrics/admin port");
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write GET /healthz");
+    let mut resp = String::new();
+    stream
+        .read_to_string(&mut resp)
+        .await
+        .expect("read /healthz response");
+    assert!(
+        resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK from /healthz, got: {resp}"
+    );
+    assert!(resp.ends_with("\r\n\r\nok\n"), "unexpected body: {resp}");
+
+    // 2. gRPC cloudjj.v1.Admin on --metrics-listen enforces auth.
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{admin_addr}"))
+        .expect("valid admin endpoint")
+        .connect()
+        .await
+        .expect("connect gRPC to metrics/admin port");
+    let mut admin = AdminClient::new(channel);
+
+    let unauth_err = admin
+        .register_project(Request::new(RegisterProjectRequest {
+            project_id: "admin-port-proj".to_string(),
+            object_format: ObjectFormat::Sha1 as i32,
+        }))
+        .await
+        .expect_err("unauthenticated Admin/RegisterProject on metrics port must fail");
+    assert_eq!(unauth_err.code(), Code::Unauthenticated);
+
+    let mut authed_req = Request::new(RegisterProjectRequest {
+        project_id: "admin-port-proj".to_string(),
+        object_format: ObjectFormat::Sha1 as i32,
+    });
+    authed_req
+        .metadata_mut()
+        .insert("authorization", "Bearer admin-port-secret".parse().unwrap());
+    let ok = admin
+        .register_project(authed_req)
+        .await
+        .expect("authenticated Admin/RegisterProject on metrics port should succeed")
+        .into_inner();
+    assert_eq!(ok.project_id, "admin-port-proj");
+}
