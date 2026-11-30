@@ -277,6 +277,9 @@ pub struct ServerAuthConfig {
     pub static_tokens: BearerAuthInterceptor,
     pub oidc: Option<OidcAuthConfig>,
     pub k8s_tokenreview: Option<K8sTokenReviewConfig>,
+    /// When `true`, requests without an `Authorization` header (or with `Bearer placeholder`)
+    /// pass through as anonymous while presented tokens are still verified and attributed.
+    pub permissive: bool,
 }
 
 impl ServerAuthConfig {
@@ -636,6 +639,7 @@ struct ServerAuthState {
     static_tokens: BearerAuthInterceptor,
     oidc: Option<OidcValidator>,
     k8s_tokenreview: Option<K8sTokenReviewValidator>,
+    permissive: bool,
     oidc_backend_warn_limiter: BackendWarnRateLimiter,
     k8s_backend_warn_limiter: BackendWarnRateLimiter,
 }
@@ -646,6 +650,7 @@ impl std::fmt::Debug for ServerAuthState {
             .field("static_tokens", &self.static_tokens)
             .field("oidc", &self.oidc)
             .field("k8s_tokenreview", &self.k8s_tokenreview)
+            .field("permissive", &self.permissive)
             .finish_non_exhaustive()
     }
 }
@@ -655,11 +660,13 @@ impl ServerAuthState {
         static_tokens: BearerAuthInterceptor,
         oidc: Option<OidcValidator>,
         k8s_tokenreview: Option<K8sTokenReviewValidator>,
+        permissive: bool,
     ) -> Self {
         Self {
             static_tokens,
             oidc,
             k8s_tokenreview,
+            permissive,
             oidc_backend_warn_limiter: BackendWarnRateLimiter::new(BACKEND_WARN_LOG_INTERVAL),
             k8s_backend_warn_limiter: BackendWarnRateLimiter::new(BACKEND_WARN_LOG_INTERVAL),
         }
@@ -667,6 +674,10 @@ impl ServerAuthState {
 
     fn is_enabled(&self) -> bool {
         self.static_tokens.is_enabled() || self.oidc.is_some() || self.k8s_tokenreview.is_some()
+    }
+
+    fn is_permissive(&self) -> bool {
+        self.permissive
     }
 
     fn enforce_actor_repo_suffix(&self) -> bool {
@@ -770,6 +781,7 @@ impl ServerAuthLayer {
                 config.static_tokens,
                 oidc,
                 k8s_tokenreview,
+                config.permissive,
             )),
         })
     }
@@ -782,7 +794,12 @@ impl ServerAuthLayer {
         k8s_tokenreview: Option<K8sTokenReviewValidator>,
     ) -> Self {
         Self {
-            inner: Arc::new(ServerAuthState::new(static_tokens, oidc, k8s_tokenreview)),
+            inner: Arc::new(ServerAuthState::new(
+                static_tokens,
+                oidc,
+                k8s_tokenreview,
+                false,
+            )),
         }
     }
 
@@ -792,12 +809,17 @@ impl ServerAuthLayer {
                 BearerAuthInterceptor::default(),
                 None,
                 None,
+                false,
             )),
         }
     }
 
     pub fn is_enabled(&self) -> bool {
         self.inner.is_enabled()
+    }
+
+    pub fn is_permissive(&self) -> bool {
+        self.inner.is_permissive()
     }
 
     pub fn enforce_actor_repo_suffix(&self) -> bool {
@@ -853,10 +875,19 @@ where
                 return inner.call(req).await;
             }
 
+            if auth.is_permissive() && !req.headers().contains_key(http::header::AUTHORIZATION) {
+                return inner.call(req).await;
+            }
+
             let token = match extract_http_bearer_token(req.headers()) {
                 Ok(tok) => ScrubbedToken::new(tok.to_string()),
                 Err(status) => return Ok(status.into_http()),
             };
+
+            if auth.is_permissive() && token.as_str() == "placeholder" {
+                drop(token);
+                return inner.call(req).await;
+            }
 
             let auth_res = auth.authenticate_bearer_token(token.as_str()).await;
             drop(token);

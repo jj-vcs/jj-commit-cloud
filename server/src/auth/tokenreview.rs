@@ -34,7 +34,7 @@
 //! `InvalidCredential` rejections populate the short-lived negative cache (backend outages are
 //! never cached negatively so recovery is immediate).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -71,6 +71,9 @@ pub struct K8sTokenReviewConfig {
     pub audience: String,
     pub ca_cert: Option<PathBuf>,
     pub sa_token_file: Option<PathBuf>,
+    /// Optional allowlist of Kubernetes ServiceAccounts (`<namespace>/<name>` or
+    /// `system:serviceaccount:<namespace>:<name>`). Empty allows any authenticated SA.
+    pub allowed_service_accounts: Vec<String>,
 }
 
 impl K8sTokenReviewConfig {
@@ -80,6 +83,48 @@ impl K8sTokenReviewConfig {
             audience: audience.into(),
             ca_cert: None,
             sa_token_file: None,
+            allowed_service_accounts: Vec::new(),
+        }
+    }
+}
+
+fn normalize_allowed_service_account(raw: &str) -> Result<String, String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err(
+            "allowed Kubernetes ServiceAccount must not contain ASCII control characters"
+                .to_string(),
+        );
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "invalid allowed Kubernetes ServiceAccount '{raw}': expected <namespace>/<name> or \
+             system:serviceaccount:<namespace>:<name>"
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix("system:serviceaccount:") {
+        let mut parts = rest.split(':');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(ns), Some(sa), None) if !ns.is_empty() && !sa.is_empty() => {
+                Ok(trimmed.to_string())
+            }
+            _ => Err(format!(
+                "invalid allowed Kubernetes ServiceAccount '{raw}': expected \
+                 system:serviceaccount:<namespace>:<name>"
+            )),
+        }
+    } else {
+        let mut parts = trimmed.split('/');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(ns), Some(sa), None)
+                if !ns.is_empty() && !sa.is_empty() && !ns.contains(':') && !sa.contains(':') =>
+            {
+                Ok(format!("system:serviceaccount:{ns}:{sa}"))
+            }
+            _ => Err(format!(
+                "invalid allowed Kubernetes ServiceAccount '{raw}': expected <namespace>/<name> \
+                 or system:serviceaccount:<namespace>:<name>"
+            )),
         }
     }
 }
@@ -225,6 +270,7 @@ struct CachedTokenReview {
 enum NegativeReason {
     NotAuthenticated,
     AudienceMismatch,
+    ServiceAccountNotAllowed,
 }
 
 impl NegativeReason {
@@ -233,6 +279,9 @@ impl NegativeReason {
             Self::NotAuthenticated => "Kubernetes TokenReview rejected token",
             Self::AudienceMismatch => {
                 "Kubernetes TokenReview response audience does not match configured audience"
+            }
+            Self::ServiceAccountNotAllowed => {
+                "Kubernetes ServiceAccount is not in allowed service accounts"
             }
         }
     }
@@ -572,6 +621,7 @@ pub struct K8sTokenReviewValidator {
     endpoint_url: String,
     audience: String,
     sa_token_file: Option<PathBuf>,
+    allowed_service_accounts: HashSet<String>,
     cache_ttl: Duration,
     negative_cache_ttl: Duration,
     max_in_flight: usize,
@@ -639,6 +689,10 @@ impl K8sTokenReviewValidator {
             }
             None => None,
         };
+        let mut allowed_service_accounts = HashSet::new();
+        for raw_sa in &config.allowed_service_accounts {
+            allowed_service_accounts.insert(normalize_allowed_service_account(raw_sa)?);
+        }
         let client = build_http_client(config.ca_cert.as_deref())?;
         let positive_capacity = NonZeroUsize::new(TOKENREVIEW_CACHE_CAPACITY)
             .expect("TOKENREVIEW_CACHE_CAPACITY is non-zero");
@@ -648,6 +702,7 @@ impl K8sTokenReviewValidator {
             endpoint_url,
             audience,
             sa_token_file: config.sa_token_file,
+            allowed_service_accounts,
             cache_ttl,
             negative_cache_ttl,
             max_in_flight: MAX_IN_FLIGHT_TOKENREVIEWS,
@@ -964,6 +1019,16 @@ impl K8sTokenReviewValidator {
         })?;
         let subject = validate_identity_text(&user.username, "status.user.username")
             .map_err(TokenReviewFailure::Backend)?;
+        if !self.allowed_service_accounts.is_empty()
+            && !self.allowed_service_accounts.contains(&subject)
+        {
+            return Err(TokenReviewFailure::InvalidCredential {
+                reason: NegativeReason::ServiceAccountNotAllowed,
+                detail: format!(
+                    "Kubernetes ServiceAccount '{subject}' is not in allowed service accounts"
+                ),
+            });
+        }
         let actor_uid = match user.uid {
             Some(uid) => {
                 if uid.bytes().any(|b| b.is_ascii_control()) {

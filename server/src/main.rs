@@ -471,6 +471,23 @@ struct Args {
     #[arg(long = "auth-k8s-sa-token-file", env = "JJ_CC_AUTH_K8S_SA_TOKEN_FILE")]
     auth_k8s_sa_token_file: Option<PathBuf>,
 
+    /// Optional comma-separated allowlist of Kubernetes ServiceAccounts (`<namespace>/<name>` or
+    /// `system:serviceaccount:<namespace>:<name>`) permitted via `TokenReview` (empty allows any
+    /// authenticated ServiceAccount)
+    #[arg(
+        long = "auth-k8s-allowed-service-accounts",
+        env = "JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS",
+        value_delimiter = ','
+    )]
+    auth_k8s_allowed_service_accounts: Vec<String>,
+
+    /// Allow requests without an `Authorization` header (or with `Bearer placeholder`) as
+    /// anonymous when auth backends are configured, while still validating and attributing any
+    /// presented real Bearer token (default: false; non-loopback binds still require
+    /// `--allow-unauthenticated`)
+    #[arg(long = "auth-permissive", env = "JJ_CC_AUTH_PERMISSIVE")]
+    auth_permissive: bool,
+
     /// Optional HTTP listen address for unauthenticated observability endpoints
     /// (`/healthz`, `/statz`, `/metrics`), e.g. `127.0.0.1:9090` (disabled when unset or blank)
     #[arg(long, env = "METRICS_LISTEN")]
@@ -1226,6 +1243,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "--auth-k8s-sa-token-file",
         "JJ_CC_AUTH_K8S_SA_TOKEN_FILE",
     )?;
+    let k8s_allowed_service_accounts = std::mem::take(&mut args.auth_k8s_allowed_service_accounts);
     let k8s_config = match k8s_url {
         Some(url) => {
             let audience = k8s_aud.ok_or(
@@ -1237,10 +1255,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 audience,
                 ca_cert: k8s_ca_cert,
                 sa_token_file: k8s_sa_token_file,
+                allowed_service_accounts: k8s_allowed_service_accounts,
             })
         }
         None => {
-            if k8s_aud.is_some() || k8s_ca_cert.is_some() || k8s_sa_token_file.is_some() {
+            if k8s_aud.is_some()
+                || k8s_ca_cert.is_some()
+                || k8s_sa_token_file.is_some()
+                || !k8s_allowed_service_accounts.is_empty()
+            {
                 return Err(
                     "--auth-k8s-tokenreview-url (or JJ_CC_AUTH_K8S_TOKENREVIEW_URL) is required \
                      when Kubernetes TokenReview options are configured"
@@ -1258,13 +1281,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         static_tokens: auth,
         oidc: oidc_config,
         k8s_tokenreview: k8s_config,
+        permissive: args.auth_permissive,
     })?;
     let enforce_actor_repo_suffix = auth_layer.enforce_actor_repo_suffix();
 
     let listen_addrs = resolve_listen_addrs(
         &args.host,
         args.port,
-        auth_layer.is_enabled(),
+        auth_layer.is_enabled() && !auth_layer.is_permissive(),
         args.allow_unauthenticated,
     )
     .await?;
@@ -1280,8 +1304,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             modes.push("k8s-tokenreview");
         }
         info!(
-            "gRPC authentication enabled (modes: {}, enforce_actor_repo_suffix={})",
+            "gRPC authentication enabled (modes: {}, permissive={}, enforce_actor_repo_suffix={})",
             modes.join(", "),
+            auth_layer.is_permissive(),
             enforce_actor_repo_suffix
         );
     } else {

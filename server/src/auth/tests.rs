@@ -3491,3 +3491,154 @@ async fn k8s_tokenreview_leader_deadline_exceeded_promotes_coalesced_waiter() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn k8s_tokenreview_allowed_service_accounts_enforces_allowlist() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut bad_cfg = K8sTokenReviewConfig::new("https://kubernetes.default.svc", "cloud-jj");
+    bad_cfg.allowed_service_accounts = vec!["invalid-no-slash".to_string()];
+    assert!(K8sTokenReviewValidator::new(bad_cfg).is_err());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let username = if req.contains("tok-console") {
+                    "system:serviceaccount:local:console"
+                } else if req.contains("tok-seed") {
+                    "system:serviceaccount:local:seed"
+                } else {
+                    "system:serviceaccount:local:intruder"
+                };
+                let body = format!(
+                    r#"{{"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","status":{{"authenticated":true,"audiences":["cloud-jj"],"user":{{"username":"{username}"}}}}}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut cfg = K8sTokenReviewConfig::new(format!("http://{addr}"), "cloud-jj");
+    cfg.allowed_service_accounts = vec![
+        "local/console".to_string(),
+        "system:serviceaccount:local:seed".to_string(),
+    ];
+    let validator = K8sTokenReviewValidator::new(cfg).unwrap();
+
+    let console = validator.verify_detailed("tok-console").await.unwrap();
+    assert_eq!(
+        console.identity.subject,
+        "system:serviceaccount:local:console"
+    );
+    let seed = validator.verify_detailed("tok-seed").await.unwrap();
+    assert_eq!(seed.identity.subject, "system:serviceaccount:local:seed");
+    let intruder = validator.verify_detailed("tok-intruder").await;
+    assert!(matches!(intruder, Err(VerifyError::InvalidCredential(_))));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn server_auth_layer_permissive_allows_anonymous_and_placeholder_while_validating_tokens() {
+    use tower::{Layer as _, Service as _};
+
+    let layer = ServerAuthLayer::new(ServerAuthConfig {
+        static_tokens: BearerAuthInterceptor::from_tokens(vec!["real-secret".to_string()]),
+        permissive: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(layer.is_enabled());
+    assert!(layer.is_permissive());
+
+    let inner = tower::service_fn(|req: http::Request<()>| async move {
+        let subj = req
+            .extensions()
+            .get::<CallerIdentity>()
+            .map(|id| id.subject.clone())
+            .unwrap_or_else(|| "anonymous".to_string());
+        let mut resp = http::Response::new(tonic::body::empty_body());
+        resp.headers_mut().insert(
+            "x-test-subject",
+            http::HeaderValue::from_str(&subj).unwrap(),
+        );
+        Ok::<_, std::convert::Infallible>(resp)
+    });
+    let mut svc = layer.layer(inner);
+
+    // 1. Missing Authorization header passes through as anonymous.
+    let resp = svc
+        .call(
+            http::Request::builder()
+                .uri("/cloudjj.v1.Admin/RegisterProject")
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(resp.headers().get("x-test-subject").unwrap(), "anonymous");
+
+    // 2. Bearer placeholder passes through as anonymous.
+    let resp = svc
+        .call(
+            http::Request::builder()
+                .uri("/cloudjj.v1.Admin/RegisterProject")
+                .header(http::header::AUTHORIZATION, "Bearer placeholder")
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(resp.headers().get("x-test-subject").unwrap(), "anonymous");
+
+    // 3. Valid token is verified and attaches CallerIdentity.
+    let resp = svc
+        .call(
+            http::Request::builder()
+                .uri("/cloudjj.v1.Workspaces/RunActions")
+                .header(http::header::AUTHORIZATION, "Bearer real-secret")
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(
+        resp.headers().get("x-test-subject").unwrap(),
+        "static-bearer-token"
+    );
+
+    // 4. Invalid token is still rejected even in permissive mode.
+    let resp = svc
+        .call(
+            http::Request::builder()
+                .uri("/cloudjj.v1.Workspaces/RunActions")
+                .header(http::header::AUTHORIZATION, "Bearer wrong-token")
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("16")
+    );
+}

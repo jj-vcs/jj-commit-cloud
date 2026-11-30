@@ -1417,6 +1417,7 @@ async fn enforce_actor_repo_suffix_policy_over_grpc() {
         static_tokens: BearerAuthInterceptor::try_from_tokens(["static-admin"]).unwrap(),
         oidc: Some(oidc_cfg),
         k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj")),
+        permissive: false,
     })
     .unwrap();
     let srv = TestGrpcServer::start(auth_layer).await;
@@ -1799,6 +1800,7 @@ async fn static_bearer_token_and_health_check_coexist_with_oidc_and_k8s() {
         static_tokens: BearerAuthInterceptor::try_from_tokens(["dev-static-secret"]).unwrap(),
         oidc: Some(OidcAuthConfig::new(&oidc.issuer, "cloud-jj")),
         k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj")),
+        permissive: false,
     })
     .unwrap();
     let srv = TestGrpcServer::start(auth_layer).await;
@@ -2909,6 +2911,7 @@ async fn real_services_write_commit_attribution_matrix_and_first_writer_preserva
         static_tokens: BearerAuthInterceptor::try_from_tokens(["static-matrix-secret"]).unwrap(),
         oidc: Some(oidc_cfg),
         k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj")),
+        permissive: false,
     })
     .unwrap();
     let enforce = auth_layer.enforce_actor_repo_suffix();
@@ -4031,6 +4034,7 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
             static_tokens,
             oidc: Some(OidcAuthConfig::new(&oidc.issuer, "cloud-jj")),
             k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj")),
+            permissive: false,
         })
         .unwrap(),
     )
