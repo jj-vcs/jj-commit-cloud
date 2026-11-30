@@ -12,6 +12,8 @@ The sections below build the server and the jj CLI, create a database (Cloud Spa
 | --- | --- | --- |
 | Linux, x86_64 | any | the steps were run on Linux |
 | git | any | |
+| curl | any | installs rustup; sets up the Spanner emulator |
+| C toolchain providing `cc` | any | the Rust build links with it; `sudo apt-get install build-essential` on Debian and Ubuntu, `gcc` on other distributions |
 | Rust toolchain via [rustup](https://rustup.rs) | 1.97.1 | `rustup override set 1.97.1` in the checkout; with Rust 1.100 and newer, some `cargo test` helper lookups fail |
 | protoc | none needed | the build uses a vendored protoc unless `protoc` is on `PATH` or `PROTOC` is set |
 | [gcloud CLI](https://cloud.google.com/sdk/docs/install) | tested with 593.0.0 | Cloud Spanner only |
@@ -80,15 +82,16 @@ Runs locally with no GCP account. Its data lives in memory and is gone when the 
 ```sh
 docker run -d --name spanner-emulator -p 9010:9010 -p 9020:9020 \
     gcr.io/cloud-spanner-emulator/emulator:1.5.59
-curl -s -X POST localhost:9020/v1/projects/test-project/instances \
+until curl -s -o /dev/null localhost:9020; do sleep 1; done
+curl -sS -X POST localhost:9020/v1/projects/test-project/instances \
     -d '{"instanceId":"test-instance","instance":{"config":"emulator-config","displayName":"test","nodeCount":1}}'
-curl -s -X POST localhost:9020/v1/projects/test-project/instances/test-instance/databases \
+curl -sS -X POST localhost:9020/v1/projects/test-project/instances/test-instance/databases \
     -d '{"createStatement":"CREATE DATABASE `jj-cc`"}'
 export SPANNER_EMULATOR_HOST=localhost:9010
 export SPANNER_DB="projects/test-project/instances/test-instance/databases/jj-cc"
 ```
 
-Expected output: each `curl` prints a JSON operation whose `name` ends in `/operations/_auto0` or similar. With Podman, replace `docker` with `podman`. The server creates the tables itself on the emulator at start.
+The `until` loop waits for the emulator's REST port, which takes about a second after `docker run`; without it, the first requests fail. Expected output: each `curl -sS` prints a JSON operation whose `name` ends in `/operations/_auto0` or similar. With Podman, replace `docker` with `podman`. The server creates the tables itself on the emulator at start.
 
 ## Start the server
 
@@ -103,8 +106,11 @@ Expected output, after a few seconds:
 ```
 INFO jj_cc_server: Connecting to Cloud Spanner at 'projects/…/databases/jj-cc'
 INFO jj_cc_server::store::spannerstore: Ensuring Spanner database schema tables exist for '…'...
+WARN jj_cc_server: Bearer token authentication disabled: gRPC services accept any caller
 INFO jj_cc_server: jj-cc-server listening on 127.0.0.1:8080
 ```
+
+The `WARN` line is expected: the server does not authenticate callers yet, so keep it on `127.0.0.1`.
 
 On Cloud Spanner with only `roles/spanner.databaseUser`, the server also logs `Spanner auto-schema initialization notice`, because it may not change the schema; the schema applied with gcloud above is the one in use. Stop the server with Ctrl+C.
 
@@ -205,6 +211,8 @@ docker rm -f spanner-emulator && unset SPANNER_EMULATOR_HOST
 
 ## Common problems
 
+* **`cargo build` fails with `error: linker 'cc' not found`:** no C toolchain is installed. Install `build-essential` on Debian and Ubuntu, or `gcc` on other distributions, and run the build again.
+* **The emulator `curl` calls print `Connection reset by peer` or `Failed to connect`:** the emulator was not listening yet, so the instance and database do not exist and the server cannot open `$SPANNER_DB`. Run the `until` loop, then both `curl` calls again.
 * **The server logs `cannot create the authentication headers` and never prints `listening`:** the server has no Google credentials. Run `gcloud auth application-default login` on the machine that runs the server, or run it on a VM whose service account has `roles/spanner.databaseUser` on the database. Check that `SPANNER_EMULATOR_HOST` is unset when the target is Cloud Spanner, and set when it is the emulator.
 * **`jj cc init` fails with `Failed to connect to Commit Cloud server: transport error`:** nothing listens on `--server` yet. Wait for `jj-cc-server listening on 127.0.0.1:8080`, and check that the port in `--server` matches `--port`; on Cloud Spanner the first start can take several seconds while the server checks the schema.
 * **`jj cc init` for the second workspace fails with `CAS conflict: write race detected on stale old_op_head_ids: head 00000000000000000000000000000000`:** the server was built from a revision older than the change that lets a new workspace join an existing repository. Rebuild from the checkout that contains this file.
