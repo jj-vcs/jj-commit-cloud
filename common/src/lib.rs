@@ -63,6 +63,32 @@ pub mod cloudjj_v1 {
     tonic::include_proto!("cloudjj.v1");
 }
 
+/// Minimal Remote Execution API v2 CAS, `google.bytestream`, and `google.rpc.Status` subsets
+/// used to mirror commit trees into a Bazel remote cache. Module nesting mirrors the proto
+/// packages so generated cross-package paths resolve.
+#[allow(clippy::result_large_err, clippy::doc_lazy_continuation)]
+pub mod reapi {
+    pub mod build {
+        pub mod bazel {
+            pub mod remote {
+                pub mod execution {
+                    pub mod v2 {
+                        tonic::include_proto!("build.bazel.remote.execution.v2");
+                    }
+                }
+            }
+        }
+    }
+    pub mod google {
+        pub mod bytestream {
+            tonic::include_proto!("google.bytestream");
+        }
+        pub mod rpc {
+            tonic::include_proto!("google.rpc");
+        }
+    }
+}
+
 pub mod external_ids;
 pub use external_ids::{
     validate_external_ids, GIT_SHA1_ID_LENGTH, GIT_SHA256_ID_LENGTH, MAX_ACTOR_EXTERNAL_ID_LEN,

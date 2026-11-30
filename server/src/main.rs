@@ -55,6 +55,7 @@ use jj_commit_cloud_server::backend::{
     CommitCloudBackendService, DEFAULT_STREAM_SPILL_BUDGET_BYTES,
     DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
 };
+use jj_commit_cloud_server::cas_mirror::{CasMirror, CasMirrorConfig};
 use jj_commit_cloud_server::metrics::{MetricsLayer, ServerMetrics, bind_and_serve_metrics};
 use jj_commit_cloud_server::op_store::CommitCloudOpStoreService;
 use jj_commit_cloud_server::reconcile_op_heads::ReconcileKillSwitch;
@@ -533,6 +534,31 @@ struct Args {
         default_value_t = 10
     )]
     workspaces_flush_timeout_secs: u64,
+
+    /// Bazel Remote Execution API v2 CAS that `cloudjj.v1.Admin/MirrorTree` uploads commit
+    /// trees into (`grpc://host:port`, `grpcs://host:port`, or `http(s)://`). Unset disables
+    /// MirrorTree (`FAILED_PRECONDITION`)
+    #[arg(long, env = "BAZEL_CAS_ENDPOINT")]
+    bazel_cas_endpoint: Option<String>,
+
+    /// REAPI instance name that receives every mirrored blob
+    #[arg(long, env = "BAZEL_CAS_INSTANCE_NAME", default_value = "cloud-jj")]
+    bazel_cas_instance_name: String,
+
+    /// Comma-separated extra REAPI instance names that also receive blobs of 256 KiB or more
+    /// (Buildbarn scopes large chunked blobs per instance)
+    #[arg(
+        long,
+        env = "BAZEL_CAS_MIRROR_INSTANCE_NAMES",
+        value_delimiter = ',',
+        default_value = "cloud-jj,cloud-jj/agents"
+    )]
+    bazel_cas_mirror_instance_names: Vec<String>,
+
+    /// Optional file holding a bearer token sent to the CAS (re-read when it changes, for
+    /// projected ServiceAccount tokens); a missing or empty file sends no token
+    #[arg(long, env = "BAZEL_CAS_TOKEN_PATH")]
+    bazel_cas_token_path: Option<PathBuf>,
 }
 
 fn build_reconcile_kill_switch(args: &Args) -> Result<ReconcileKillSwitch, String> {
@@ -1760,6 +1786,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     if let Some(dir) = &args.workspaces_index_dir {
         workspaces_config.index_dir = dir.clone();
+    }
+    if let Some(endpoint) = args
+        .bazel_cas_endpoint
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+    {
+        let mirror = CasMirror::connect_lazy(&CasMirrorConfig {
+            endpoint: endpoint.to_string(),
+            instance_name: args.bazel_cas_instance_name.clone(),
+            mirror_instance_names: args.bazel_cas_mirror_instance_names.clone(),
+            token_path: args.bazel_cas_token_path.clone(),
+        })?;
+        info!("MirrorTree uploads to Bazel CAS {mirror:?}");
+        workspaces_config.cas_mirror = Some(Arc::new(mirror));
     }
     let workspaces_service =
         CloudJjWorkspacesService::new(authorizer, metrics.clone(), workspaces_config);

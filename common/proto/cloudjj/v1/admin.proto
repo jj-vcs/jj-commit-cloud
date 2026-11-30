@@ -39,9 +39,15 @@ service Admin {
   // and the repository belongs to another project.
   rpc DeleteRepository(DeleteRepositoryRequest) returns (DeleteRepositoryResponse);
 
-  // MirrorTree is reserved for mirroring a commit's file blobs into a remote
-  // execution CAS. jj-cc-server has no CAS mirror and always returns
-  // UNIMPLEMENTED.
+  // MirrorTree uploads every distinct non-empty file blob reachable from
+  // `commit_id`'s root tree (all terms of a conflicted commit) into the
+  // configured Bazel Remote Execution API v2 CAS under SHA-256 digests, using
+  // FindMissingBlobs, then BatchUpdateBlobs (< 2 MiB) or ByteStream.Write.
+  // Only file blobs are uploaded, not REAPI Directory messages. Idempotent:
+  // blobs already present are skipped and a retry after a partial failure
+  // uploads the rest. Fails with FAILED_PRECONDITION when the server has no
+  // CAS endpoint, NOT_FOUND for an unknown project or commit, and passes CAS
+  // status codes through otherwise.
   rpc MirrorTree(MirrorTreeRequest) returns (MirrorTreeResponse);
 
   // GetStats returns this replica's commit throughput, active workspace count,
@@ -79,18 +85,18 @@ message DeleteRepositoryResponse {
 message MirrorTreeRequest {
   // Project owning `commit_id`.
   string project_id = 1;
-  // Commit hex ID whose root tree blobs should be mirrored.
+  // Full 40-char hex ID of the commit whose root tree blobs are mirrored.
   string commit_id = 2;
 }
 
 message MirrorTreeResponse {
-  // Root tree hex ID of `commit_id`.
+  // Hex ID of `commit_id`'s first root tree term.
   string tree_id = 1;
-  // Total distinct file blobs referenced by `tree_id`.
+  // Distinct non-empty file blobs (by SHA-256) referenced by the commit.
   int64 total_blobs = 2;
-  // Number of missing blobs uploaded during this call.
+  // Distinct blobs the CAS was missing and received during this call.
   int64 uploaded_blobs = 3;
-  // Total raw content bytes uploaded during this call.
+  // Raw content bytes of those uploaded blobs.
   int64 uploaded_bytes = 4;
 }
 

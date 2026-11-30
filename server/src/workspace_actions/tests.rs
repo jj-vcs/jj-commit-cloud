@@ -608,11 +608,15 @@ async fn admin_service_registers_deletes_and_reports_stats() {
     assert!(stats.total_commits >= 1);
     assert!(stats.active_workspaces >= 1);
 
+    // Without a configured Bazel CAS, MirrorTree explains how to enable it.
     let mirror = admin
-        .mirror_tree(Request::new(MirrorTreeRequest::default()))
+        .mirror_tree(Request::new(MirrorTreeRequest {
+            project_id: project.clone(),
+            commit_id: "ab".repeat(20),
+        }))
         .await
         .unwrap_err();
-    assert_eq!(mirror.code(), Code::Unimplemented);
+    assert_eq!(mirror.code(), Code::FailedPrecondition);
 
     let delete = || {
         admin.delete_repository(Request::new(DeleteRepositoryRequest {

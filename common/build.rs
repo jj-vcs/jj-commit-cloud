@@ -37,6 +37,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/workspace.proto");
     println!("cargo:rerun-if-changed=proto/cloudjj/v1/workspaces.proto");
     println!("cargo:rerun-if-changed=proto/cloudjj/v1/admin.proto");
+    println!("cargo:rerun-if-changed=proto/build/bazel/remote/execution/v2/remote_execution.proto");
+    println!("cargo:rerun-if-changed=proto/google/bytestream/bytestream.proto");
+    println!("cargo:rerun-if-changed=proto/google/rpc/status.proto");
     ensure_protoc()?;
     tonic_build::configure().compile_protos(
         &[
@@ -45,6 +48,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "proto/workspace.proto",
             "proto/cloudjj/v1/workspaces.proto",
             "proto/cloudjj/v1/admin.proto",
+            "proto/google/rpc/status.proto",
+            "proto/google/bytestream/bytestream.proto",
+            "proto/build/bazel/remote/execution/v2/remote_execution.proto",
         ],
         &["proto"],
     )?;

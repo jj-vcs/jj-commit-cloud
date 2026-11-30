@@ -86,6 +86,7 @@ use self::snapshot::{
 };
 use crate::auth::{AuthorizedStoreFactory, CallerIdentity};
 use crate::backend::validate_identifier;
+use crate::cas_mirror::CasMirror;
 use crate::hash_utils::try_compute_git_blob_hash;
 use crate::metrics::ServerMetrics;
 
@@ -100,6 +101,8 @@ pub struct WorkspacesConfig {
     pub flush_timeout: Duration,
     /// Cap on workspaces tracked by the pending-change registry.
     pub max_tracked_workspaces: usize,
+    /// Bazel CAS that `Admin.MirrorTree` uploads commit trees into (`None` disables it).
+    pub cas_mirror: Option<Arc<CasMirror>>,
 }
 
 impl Default for WorkspacesConfig {
@@ -110,6 +113,7 @@ impl Default for WorkspacesConfig {
             max_pending_bytes: 256 * 1024 * 1024,
             flush_timeout: Duration::from_secs(10),
             max_tracked_workspaces: 65_536,
+            cas_mirror: None,
         }
     }
 }

@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! `cloudjj.v1.Admin` control-plane service mapped onto existing project registration,
-//! repository deletion, and the `/statz` metrics snapshot. `MirrorTree` is UNIMPLEMENTED
-//! because jj-cc-server has no remote execution CAS mirror.
+//! repository deletion, the `/statz` metrics snapshot, and [`crate::cas_mirror`] for
+//! `MirrorTree` (FAILED_PRECONDITION when no Bazel CAS endpoint is configured).
 
 use std::sync::Arc;
 
@@ -109,11 +109,40 @@ impl Admin for CloudJjAdminService {
 
     async fn mirror_tree(
         &self,
-        _request: tonic::Request<MirrorTreeRequest>,
+        request: tonic::Request<MirrorTreeRequest>,
     ) -> Result<tonic::Response<MirrorTreeResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "MirrorTree is not supported by jj-cc-server: there is no remote execution CAS mirror",
-        ))
+        let store = self.inner.authorizer.authorize_read(&request);
+        let req = request.into_inner();
+        let project_id = req.project_id.trim();
+        validate_identifier(project_id, "project_id")?;
+        let commit_hex = req.commit_id.trim();
+        let commit_id = hex::decode(commit_hex)
+            .ok()
+            .filter(|b| b.len() == cc_common::COMMIT_ID_LENGTH)
+            .ok_or_else(|| {
+                tonic::Status::invalid_argument(format!(
+                    "commit_id {commit_hex:?} must be a {}-char hex digest",
+                    cc_common::COMMIT_ID_LENGTH * 2
+                ))
+            })?;
+        let Some(mirror) = self.inner.config.cas_mirror.as_ref() else {
+            return Err(tonic::Status::failed_precondition(
+                "MirrorTree needs a Bazel remote cache: start jj-cc-server with \
+                 --bazel-cas-endpoint grpc://HOST:PORT (and --bazel-cas-instance-name)",
+            ));
+        };
+        let project = store
+            .resolve_project_namespace(project_id, "mirroring a commit tree")
+            .await?;
+        let stats = mirror
+            .mirror_commit(&store.composite_store(), &project, &commit_id)
+            .await?;
+        Ok(tonic::Response::new(MirrorTreeResponse {
+            tree_id: stats.tree_id,
+            total_blobs: stats.total_blobs,
+            uploaded_blobs: stats.uploaded_blobs,
+            uploaded_bytes: stats.uploaded_bytes,
+        }))
     }
 
     async fn get_stats(

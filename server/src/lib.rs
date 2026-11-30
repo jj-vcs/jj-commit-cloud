@@ -36,6 +36,7 @@
 
 pub mod auth;
 pub mod backend;
+pub mod cas_mirror;
 pub mod hash_utils;
 pub mod jj_lib_adapters;
 pub mod metrics;
