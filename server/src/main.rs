@@ -1984,7 +1984,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     info!("jj-cc-server listening on {}", local_addr);
 
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    // `Server::builder().tcp_nodelay(true)` is ignored by `serve_with_incoming_shutdown`,
+    // so enable TCP_NODELAY directly on every accepted socket to avoid 40ms delayed-ACK
+    // stalls on short-lived CLI connections.
+    let incoming = tokio_stream::StreamExt::map(
+        tokio_stream::wrappers::TcpListenerStream::new(listener),
+        |res| {
+            res.inspect(|stream| {
+                let _ = stream.set_nodelay(true);
+            })
+        },
+    );
 
     // Layer ordering (outermost -> innermost):
     // 1. `ResilienceLayer`: catches panics across metrics, auth, and handlers, attaches
@@ -1997,6 +2007,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     //    `UNAUTHENTICATED` rejections returned by `ServerAuthLayer`.
     // 3. `ServerAuthLayer`: validates credentials and injects `CallerIdentity` before services.
     Server::builder()
+        .tcp_nodelay(true)
         .http2_max_header_list_size(64 * 1024)
         .layer(
             ResilienceLayer::new(metrics.clone())

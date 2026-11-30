@@ -627,3 +627,94 @@ async fn admin_service_registers_deletes_and_reports_stats() {
     assert!(delete().await.unwrap().into_inner().deleted);
     assert!(!delete().await.unwrap().into_inner().deleted);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repo_cache_advances_across_commits_and_sees_peer_replica_writes() {
+    let store = Arc::new(CompositeStore::in_memory());
+    let h1 = harness(Arc::clone(&store));
+    let h2 = harness(Arc::clone(&store));
+    let project = unique("proj");
+    let repo = unique("repo");
+    h1.svc
+        .admin_service()
+        .register_project(Request::new(RegisterProjectRequest {
+            project_id: project.clone(),
+            object_format: 1,
+        }))
+        .await
+        .unwrap();
+
+    // Open on replica 1 and make two consecutive commits on the cached ReadonlyRepo.
+    let ws1 = h1.open(&project, &repo, "").await.workspace_id;
+    h1.write(
+        &ws1,
+        1,
+        vec![file("a.txt", "1\n", 1), file("b.txt", "2\n", 2)],
+    )
+    .await;
+    let c1 = h1
+        .run(
+            &ws1,
+            2,
+            vec![act(action::Action::Commit(CommitAction {
+                message: "c1".into(),
+                paths: vec![],
+            }))],
+        )
+        .await;
+    assert!(!c1.created_commit_id.is_empty());
+
+    h1.write(&ws1, 3, vec![file("c.txt", "3\n", 3)]).await;
+    let c2 = h1
+        .run(
+            &ws1,
+            3,
+            vec![act(action::Action::Commit(CommitAction {
+                message: "c2".into(),
+                paths: vec![],
+            }))],
+        )
+        .await;
+    assert_ne!(c1.operation_id, c2.operation_id);
+
+    // Replica 2 advances the same repository's op head; replica 1 must observe the new head
+    // rather than serving a stale cached ReadonlyRepo.
+    let ws2 = h2
+        .svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+            name: "peer".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    let q1 = h1
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws1,
+            min_seq: 3,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(q1.operation_id, c2.operation_id);
+    let q2 = h2
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws2,
+            min_seq: 0,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(q1.operation_id, q2.operation_id);
+}

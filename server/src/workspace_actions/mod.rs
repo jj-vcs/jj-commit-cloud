@@ -72,7 +72,7 @@ use self::actions::{
     ActionBatchOutcome, execute_action, get_or_create_wc_commit, run_commit_with_snapshotted_tree,
 };
 use self::engine::{
-    MAX_PUBLISH_ATTEMPTS, RepoContext, backend_status, cas_backoff, is_cas_conflict,
+    MAX_PUBLISH_ATTEMPTS, RepoCache, RepoContext, backend_status, cas_backoff, is_cas_conflict,
     repo_write_mutex, run_jj_blocking,
 };
 use self::pending::{PendingChange, PendingKind, PendingRegistry};
@@ -122,6 +122,7 @@ struct Inner {
     authorizer: AuthorizedStoreFactory,
     metrics: ServerMetrics,
     pending: PendingRegistry,
+    repo_cache: Arc<RepoCache>,
     config: WorkspacesConfig,
 }
 
@@ -199,6 +200,7 @@ impl CloudJjWorkspacesService {
                 authorizer,
                 metrics,
                 pending,
+                repo_cache: Arc::new(RepoCache::default()),
                 config,
             }),
         }
@@ -227,6 +229,7 @@ impl CloudJjWorkspacesService {
             repo_id: repo_id.to_string(),
             identity: identity.cloned(),
             index_root: self.inner.config.index_dir.clone(),
+            repo_cache: Arc::clone(&self.inner.repo_cache),
         })
     }
 
@@ -328,7 +331,10 @@ async fn open_workspace_once(
         .await
         .map_err(|e| backend_status("rebase descendants", e))?;
     let desc = format!("add workspace {}", ws_name.as_str());
-    Ok(publish(tx, desc).await?.map(|repo| (repo, new_wc)))
+    Ok(publish(tx, desc).await?.map(|repo| {
+        ctx.cache_repo(&repo);
+        (repo, new_wc)
+    }))
 }
 
 struct RunActionsResult {
@@ -453,6 +459,7 @@ async fn run_actions_once(
             return Ok(None);
         };
         metrics.record_phase("ra_tx_commit", t_commit.elapsed());
+        ctx.cache_repo(&published);
         repo = published;
         if let Some(preds) = &repo.operation().store_operation().commit_predecessors {
             for cid in preds.keys() {
@@ -581,7 +588,10 @@ async fn snapshot_for_query(
     }
     Ok(publish(tx, "snapshot working copy".to_string())
         .await?
-        .map(|repo| (repo, wc)))
+        .map(|repo| {
+            ctx.cache_repo(&repo);
+            (repo, wc)
+        }))
 }
 
 async fn close_workspace_once(
@@ -604,6 +614,71 @@ async fn close_workspace_once(
         .map_err(|e| backend_status("rebase descendants", e))?;
     let desc = format!("forget workspace {}", ws_name.as_str());
     Ok(publish(tx, desc).await?.map(|_| true))
+}
+
+async fn persist_change_entry(
+    store: &crate::store::CompositeStore,
+    project_id: &str,
+    entry: cc_common::cloudjj_v1::ChangeEntry,
+) -> Result<PendingChange, tonic::Status> {
+    let kind = entry.kind();
+    let (pending_kind, object_id, size_bytes) = match kind {
+        ChangeKind::File | ChangeKind::Executable => {
+            let file_id = try_compute_git_blob_hash(&entry.content)
+                .map_err(tonic::Status::invalid_argument)?;
+            let size = entry.content.len() as i64;
+            store
+                .put_file(project_id, &file_id, Bytes::from(entry.content))
+                .await?;
+            let pk = if kind == ChangeKind::Executable || entry.executable {
+                PendingKind::Executable
+            } else {
+                PendingKind::File
+            };
+            (pk, Some(file_id), size)
+        }
+        ChangeKind::Symlink => {
+            let symlink_id = try_compute_git_blob_hash(entry.symlink_target.as_bytes())
+                .map_err(tonic::Status::invalid_argument)?;
+            store
+                .put_symlink(project_id, &symlink_id, &entry.symlink_target)
+                .await?;
+            (
+                PendingKind::Symlink,
+                Some(symlink_id),
+                entry.symlink_target.len() as i64,
+            )
+        }
+        ChangeKind::Delete => (PendingKind::Delete, None, 0),
+        ChangeKind::Unspecified => unreachable!("validated above"),
+    };
+    Ok(PendingChange {
+        path: entry.path,
+        seq: entry.seq,
+        kind: pending_kind,
+        object_id,
+        size_bytes,
+    })
+}
+
+/// Fast pre-filter before `ensure_foreign_commits_indexed` so queries without any full-length
+/// hex commit ID in `args` (such as `jj status` or `jj log -n 5`) skip starting a transaction.
+fn args_may_contain_commit_hex(args: &[String]) -> bool {
+    let hex_len = cc_common::COMMIT_ID_LENGTH * 2;
+    args.iter().any(|arg| {
+        let mut run = 0usize;
+        for b in arg.bytes() {
+            if b.is_ascii_hexdigit() {
+                run += 1;
+                if run >= hex_len {
+                    return true;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        false
+    })
 }
 
 #[tonic::async_trait]
@@ -642,6 +717,7 @@ impl Workspaces for CloudJjWorkspacesService {
             repo_id: repo_id.clone(),
             identity,
             index_root: self.inner.config.index_dir.clone(),
+            repo_cache: Arc::clone(&self.inner.repo_cache),
         };
         drop(store);
 
@@ -720,47 +796,21 @@ impl Workspaces for CloudJjWorkspacesService {
         let project_id = store
             .resolve_repo_project(&repo_id, "writing workspace changes")
             .await?;
-        let mut entries = Vec::with_capacity(req.changes.len());
-        for entry in req.changes {
-            let kind = entry.kind();
-            let (pending_kind, object_id, size_bytes) = match kind {
-                ChangeKind::File | ChangeKind::Executable => {
-                    let file_id = try_compute_git_blob_hash(&entry.content)
-                        .map_err(tonic::Status::invalid_argument)?;
-                    let size = entry.content.len() as i64;
-                    store
-                        .put_file(&project_id, &file_id, Bytes::from(entry.content))
-                        .await?;
-                    let pk = if kind == ChangeKind::Executable || entry.executable {
-                        PendingKind::Executable
-                    } else {
-                        PendingKind::File
-                    };
-                    (pk, Some(file_id), size)
-                }
-                ChangeKind::Symlink => {
-                    let symlink_id = try_compute_git_blob_hash(entry.symlink_target.as_bytes())
-                        .map_err(tonic::Status::invalid_argument)?;
-                    store
-                        .put_symlink(&project_id, &symlink_id, &entry.symlink_target)
-                        .await?;
-                    (
-                        PendingKind::Symlink,
-                        Some(symlink_id),
-                        entry.symlink_target.len() as i64,
-                    )
-                }
-                ChangeKind::Delete => (PendingKind::Delete, None, 0),
-                ChangeKind::Unspecified => unreachable!("validated above"),
-            };
-            entries.push(PendingChange {
-                path: entry.path,
-                seq: entry.seq,
-                kind: pending_kind,
-                object_id,
-                size_bytes,
-            });
-        }
+        let composite = store.composite_store();
+        let entries = if req.changes.len() <= 1 {
+            let mut out = Vec::with_capacity(req.changes.len());
+            for entry in req.changes {
+                out.push(persist_change_entry(&composite, &project_id, entry).await?);
+            }
+            out
+        } else {
+            futures::future::try_join_all(
+                req.changes
+                    .into_iter()
+                    .map(|entry| persist_change_entry(&composite, &project_id, entry)),
+            )
+            .await?
+        };
         let outcome = self
             .inner
             .pending
@@ -839,37 +889,49 @@ impl Workspaces for CloudJjWorkspacesService {
         let workspace_id = req.workspace_id.clone();
         let resp = run_jj_blocking(move || async move {
             let ws_name = WorkspaceNameBuf::from(name);
-            let lock = repo_write_mutex(&ctx.repo_id);
-            let guard = lock.lock().await;
-            let mut loaded = None;
-            for attempt in 0..MAX_PUBLISH_ATTEMPTS {
-                let snap = this.inner.pending.snapshot(&workspace_id);
-                if let Some((repo, wc)) = snapshot_for_query(&ctx, &ws_name, &snap.changes).await? {
-                    if !snap.changes.is_empty() {
-                        this.inner.pending.finish_snapshot(
-                            &workspace_id,
-                            snap.max_seq,
-                            wc.id().clone(),
-                        )?;
+            let initial_snap = this.inner.pending.snapshot(&workspace_id);
+            let (repo, wc) = if initial_snap.changes.is_empty() {
+                snapshot_for_query(&ctx, &ws_name, &[])
+                    .await?
+                    .ok_or_else(|| exhausted_retries(&ctx.repo_id))?
+            } else {
+                let lock = repo_write_mutex(&ctx.repo_id);
+                let _guard = lock.lock().await;
+                let mut loaded = None;
+                for attempt in 0..MAX_PUBLISH_ATTEMPTS {
+                    let snap = this.inner.pending.snapshot(&workspace_id);
+                    if let Some((repo, wc)) =
+                        snapshot_for_query(&ctx, &ws_name, &snap.changes).await?
+                    {
+                        if !snap.changes.is_empty() {
+                            this.inner.pending.finish_snapshot(
+                                &workspace_id,
+                                snap.max_seq,
+                                wc.id().clone(),
+                            )?;
+                        }
+                        loaded = Some((repo, wc));
+                        break;
                     }
-                    loaded = Some((repo, wc));
-                    break;
+                    cas_backoff(attempt).await;
                 }
-                cas_backoff(attempt).await;
-            }
-            drop(guard);
-            let (repo, wc) = loaded.ok_or_else(|| exhausted_retries(&ctx.repo_id))?;
+                loaded.ok_or_else(|| exhausted_retries(&ctx.repo_id))?
+            };
 
             // Full commit IDs from sibling repositories in the project are indexed into an
             // unpublished operation so revsets can name them without moving the head.
-            let mut tmp_tx = repo.start_transaction();
-            ensure_foreign_commits_indexed(tmp_tx.repo_mut(), &req.args).await?;
-            let query_repo = if tmp_tx.repo().has_changes() {
-                tmp_tx
-                    .write("index commits for query")
-                    .await
-                    .map(|u| u.leave_unpublished())
-                    .map_err(|e| backend_status("index commits for query", e))?
+            let query_repo = if args_may_contain_commit_hex(&req.args) {
+                let mut tmp_tx = repo.start_transaction();
+                ensure_foreign_commits_indexed(tmp_tx.repo_mut(), &req.args).await?;
+                if tmp_tx.repo().has_changes() {
+                    tmp_tx
+                        .write("index commits for query")
+                        .await
+                        .map(|u| u.leave_unpublished())
+                        .map_err(|e| backend_status("index commits for query", e))?
+                } else {
+                    repo.clone()
+                }
             } else {
                 repo.clone()
             };
@@ -932,6 +994,7 @@ impl Workspaces for CloudJjWorkspacesService {
                 },
                 identity,
                 index_root: self.inner.config.index_dir.clone(),
+                repo_cache: Arc::clone(&self.inner.repo_cache),
             }
         } else {
             if repo_id.is_empty() {
@@ -953,6 +1016,7 @@ impl Workspaces for CloudJjWorkspacesService {
                 repo_id: repo_id.clone(),
                 identity,
                 index_root: self.inner.config.index_dir.clone(),
+                repo_cache: Arc::clone(&self.inner.repo_cache),
             }
         };
         drop(store);
