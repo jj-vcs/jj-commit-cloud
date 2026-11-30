@@ -22,6 +22,7 @@
 //! Operation-head updates remove superseded ancestors while retaining concurrent sibling
 //! heads without cross-client locks, using helper comparisons shared across store backends.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use cc_common::op_store::*;
@@ -137,6 +138,8 @@ impl CompositeStore {
             .await
     }
 
+    /// Stores `view` with its `head_ids` sorted and deduplicated (see
+    /// [`with_canonical_head_ids`]).
     pub async fn put_view_for_project(
         &self,
         repo_id: &str,
@@ -144,12 +147,13 @@ impl CompositeStore {
         view_id: &[u8],
         view: &View,
     ) -> StoreResult<()> {
+        let view = with_canonical_head_ids(view);
         if self.config.validate_dependencies {
-            self.validate_view_and_op_commits(expected_project_id, Some(view), None)
+            self.validate_view_and_op_commits(expected_project_id, Some(&view), None)
                 .await?;
         }
         self.metadata
-            .put_view_for_project(repo_id, expected_project_id, view_id, view)
+            .put_view_for_project(repo_id, expected_project_id, view_id, &view)
             .await
     }
 
@@ -424,6 +428,7 @@ impl CompositeStore {
                 "op_id must not be ROOT_OPERATION_ID".to_string(),
             ));
         }
+        let view = with_canonical_head_ids(view);
         let project_id = self
             .resolve_repo_project(repo_id, "publishing operation")
             .await?;
@@ -451,7 +456,7 @@ impl CompositeStore {
                 }
                 return Err(err);
             }
-            self.validate_view_and_op_commits(&project_id, Some(view), Some(op))
+            self.validate_view_and_op_commits(&project_id, Some(&view), Some(op))
                 .await?;
         }
         self.metadata
@@ -459,7 +464,7 @@ impl CompositeStore {
                 repo_id,
                 &project_id,
                 view_id,
-                view,
+                &view,
                 op_id,
                 op,
                 old_ids,
@@ -560,4 +565,20 @@ pub fn apply_op_heads_mutation(current_heads: &mut Vec<OpId>, old_ids: &[Vec<u8>
     if !current_heads.iter().any(|head| head.as_slice() == new_id) {
         current_heads.push(new_id.to_vec());
     }
+}
+
+/// Returns `view` with `head_ids` sorted and deduplicated, borrowing it when they already are.
+///
+/// `hash_view` sorts and dedups `head_ids` too, so views that differ only in the order or
+/// repetition of their heads share one id. Storing that same form (from `put_view` and
+/// `publish_operation`) means every backend keeps the same bytes for one id, whichever of those
+/// views is written first.
+fn with_canonical_head_ids(view: &View) -> Cow<'_, View> {
+    if view.head_ids.is_sorted_by(|a, b| a < b) {
+        return Cow::Borrowed(view);
+    }
+    let mut view = view.clone();
+    view.head_ids.sort();
+    view.head_ids.dedup();
+    Cow::Owned(view)
 }

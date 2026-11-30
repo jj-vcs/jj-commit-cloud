@@ -1426,3 +1426,68 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
         );
     }
 }
+
+#[tokio::test]
+async fn test_views_are_stored_with_sorted_unique_head_ids() {
+    // Heads need not exist as commits for this test.
+    let store = CompositeStore::with_config(
+        Arc::new(MemoryMetadataStore::new()),
+        Arc::new(MemoryBlobStore::new()),
+        CompositeStoreConfig {
+            validate_dependencies: false,
+            ..Default::default()
+        },
+    );
+    store.register_repo("repo-views", None).await.unwrap();
+    let (a, b) = (vec![0x0a; 20], vec![0x0b; 20]);
+    let view_with_heads = |head_ids: Vec<Vec<u8>>| View {
+        head_ids,
+        wc_commit_ids: Default::default(),
+        local_bookmarks: Default::default(),
+        remote_bookmarks: Default::default(),
+    };
+
+    // WriteView path.
+    let view = view_with_heads(vec![b.clone(), a.clone(), b.clone()]);
+    let view_id = crate::hash_utils::hash_view(&view).unwrap();
+    assert_eq!(
+        view_id,
+        crate::hash_utils::hash_view(&view_with_heads(vec![a.clone(), b.clone()])).unwrap(),
+        "hash_view already ignores order and duplicates"
+    );
+    store.put_view("repo-views", &view_id, &view).await.unwrap();
+    let stored = store
+        .get_view("repo-views", &view_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.head_ids, vec![a.clone(), b.clone()]);
+
+    // PublishOperation path.
+    let view = view_with_heads(vec![b.clone(), b.clone()]);
+    let view_id = crate::hash_utils::hash_view(&view).unwrap();
+    let op = Operation {
+        view_id: view_id.clone(),
+        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        metadata: None,
+        commit_predecessors: vec![],
+        commit_predecessors_set: false,
+    };
+    store
+        .publish_operation(
+            "repo-views",
+            &view_id,
+            &view,
+            &[0x10; 16],
+            &op,
+            &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        )
+        .await
+        .unwrap();
+    let stored = store
+        .get_view("repo-views", &view_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.head_ids, vec![b.clone()]);
+}
