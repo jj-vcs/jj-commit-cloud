@@ -48,7 +48,7 @@ flowchart LR
 ## How Commit Cloud Works
 
 > [!NOTE]
-> On `main` today, [server/](server/), [lib/](lib/), and [cli/](cli/) implement single-repository in-memory storage and `jj cc init`; the subsections below summarize the Milestone 1 architecture specified in [System Design](docs/design.md), [Data Model](docs/data-model.md), and [Cloud Spanner and Cloud Storage Architecture](docs/spanner-and-gcs-design.md).
+> On `main` today, [server/](server/) stores repository state in memory, in [SQLite](https://www.sqlite.org/), or in Cloud Spanner (`--store-type memory|sqlite|spanner`), [cli/](cli/) provides `jj cc init` and `jj cc import-git`, and [daemon/](daemon/) provides the jj-cc-daemon local cache. Cloud Storage for file contents is not implemented yet. The subsections below summarize the Milestone 1 architecture specified in [System Design](docs/design.md), [Data Model](docs/data-model.md), and [Cloud Spanner and Cloud Storage Architecture](docs/spanner-and-gcs-design.md).
 
 ### Projects, Repositories, and Workspaces
 
@@ -98,6 +98,10 @@ jj describe -m "add greeting"
 jj new -m "next change"
 jj log
 ```
+
+### Sharing a Repository Across Workspaces
+
+The in-memory server loses its state on restart and serves one workspace above. To see two workspaces share one operation log on a persistent store, follow [Running the Server on Cloud Spanner](docs/spanner.md). It builds everything from a clean clone, runs against Cloud Spanner or the local Spanner emulator, connects two workspaces with `jj cc init --repo-id`, and checks that a commit from one appears in `jj log` of the other and that concurrent writers are serialized.
 
 ## Documentation
 
