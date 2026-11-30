@@ -33,6 +33,7 @@ use super::{
     BlobStore, DEFAULT_STREAM_MEMORY_BUDGET_BYTES, MemoryBlobStore, MemoryMetadataStore,
     MetadataStore, StoreError, StoreResult,
 };
+use crate::cas_mirror::CasMirror;
 
 mod objects;
 mod ops;
@@ -124,6 +125,7 @@ pub struct CompositeStore {
     repo_projects: Option<Arc<RwLock<BoundedNamespaceCache<String>>>>,
     stream_memory_budget: Arc<Semaphore>,
     stream_memory_budget_bytes: usize,
+    pub(super) cas_mirror: Option<Arc<CasMirror>>,
 }
 
 impl CompositeStore {
@@ -157,12 +159,20 @@ impl CompositeStore {
             repo_projects,
             stream_memory_budget: Arc::new(Semaphore::new(DEFAULT_STREAM_MEMORY_BUDGET_BYTES)),
             stream_memory_budget_bytes: DEFAULT_STREAM_MEMORY_BUDGET_BYTES,
+            cas_mirror: None,
         }
     }
 
     pub fn with_stream_memory_budget(mut self, budget_bytes: usize) -> Self {
         self.stream_memory_budget = Arc::new(Semaphore::new(budget_bytes));
         self.stream_memory_budget_bytes = budget_bytes;
+        self
+    }
+
+    /// Attaches a [`CasMirror`] so newly persisted file blobs are enqueued for non-blocking
+    /// background upload into the configured Bazel CAS after metadata commit.
+    pub fn with_cas_mirror(mut self, cas_mirror: Arc<CasMirror>) -> Self {
+        self.cas_mirror = Some(cas_mirror);
         self
     }
 

@@ -289,6 +289,7 @@ fn mirror_for(addr: SocketAddr, token_path: Option<&Path>) -> CasMirror {
         instance_name: "cloud-jj".into(),
         mirror_instance_names: vec!["cloud-jj".into(), "cloud-jj/agents".into()],
         token_path: token_path.map(Path::to_path_buf),
+        ..Default::default()
     })
     .unwrap()
 }
@@ -686,4 +687,240 @@ async fn live_buildbarn_mirror_roundtrip() {
         read_back.extend_from_slice(&chunk.unwrap().data);
     }
     assert_eq!(read_back, big);
+}
+
+async fn wait_for_cas_blob(
+    cas: &FakeCas,
+    instance: &str,
+    sha_hex: &str,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(bytes) = cas
+            .0
+            .lock()
+            .unwrap()
+            .blobs
+            .get(&(instance.to_string(), sha_hex.to_string()))
+            .cloned()
+        {
+            return Some(bytes);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_put_file_mirrors_small_large_and_bytestream_without_mirror_tree() {
+    let cas = FakeCas::default();
+    let (addr, _server) = spawn_fake_cas(cas.clone()).await;
+    let mirror = Arc::new(mirror_for(addr, None));
+    let project = "proj-async";
+    let store = (*new_store(project).await)
+        .clone()
+        .with_cas_mirror(Arc::clone(&mirror));
+
+    let small = b"async small file\n".to_vec();
+    let empty = Vec::new();
+    let medium = vec![b'm'; LARGE_BLOB_MULTI_INSTANCE_BYTES + 128];
+    let big: Vec<u8> = (0..MAX_INLINE_BLOB_BYTES + 65_536)
+        .map(|i| (i % 251) as u8)
+        .collect();
+
+    let s_id = put_file(&store, project, &small).await;
+    let _e_id = put_file(&store, project, &empty).await;
+    let m_id = put_file(&store, project, &medium).await;
+    let b_id = put_file(&store, project, &big).await;
+    let root = put_tree(
+        &store,
+        project,
+        vec![
+            file_entry("small.txt", s_id),
+            file_entry("medium.bin", m_id),
+            file_entry("big.bin", b_id),
+        ],
+    )
+    .await;
+    let commit = put_commit(&store, project, root).await;
+
+    let wait = std::time::Duration::from_secs(5);
+    assert_eq!(
+        wait_for_cas_blob(&cas, "cloud-jj", &sha_hex(&small), wait).await,
+        Some(small.clone())
+    );
+    assert_eq!(
+        wait_for_cas_blob(&cas, "cloud-jj", &sha_hex(&medium), wait).await,
+        Some(medium.clone())
+    );
+    assert_eq!(
+        wait_for_cas_blob(&cas, "cloud-jj/agents", &sha_hex(&medium), wait).await,
+        Some(medium.clone())
+    );
+    assert_eq!(
+        wait_for_cas_blob(&cas, "cloud-jj", &sha_hex(&big), wait).await,
+        Some(big.clone())
+    );
+    assert_eq!(
+        wait_for_cas_blob(&cas, "cloud-jj/agents", &sha_hex(&big), wait).await,
+        Some(big.clone())
+    );
+    assert!(
+        !cas.has("cloud-jj", &empty),
+        "empty blob should not be uploaded"
+    );
+    assert!(
+        cas.0.lock().unwrap().bytestream_writes >= 2,
+        "2 MiB+ blob should stream to both instances"
+    );
+
+    // Explicit MirrorTree afterwards sees all blobs already present (0 uploads).
+    let stats = mirror
+        .mirror_commit(&store, project, &commit)
+        .await
+        .unwrap();
+    assert_eq!(stats.total_blobs, 3);
+    assert_eq!(stats.uploaded_blobs, 0);
+    assert_eq!(mirror.dropped_total(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_put_file_from_temp_file_mirrors_spilled_blob() {
+    let cas = FakeCas::default();
+    let (addr, _server) = spawn_fake_cas(cas.clone()).await;
+    let mirror = Arc::new(mirror_for(addr, None));
+    let project = "proj-async-spilled";
+    let store = (*new_store(project).await)
+        .clone()
+        .with_cas_mirror(Arc::clone(&mirror));
+
+    let payload = vec![b's'; LARGE_BLOB_MULTI_INSTANCE_BYTES + 1024];
+    let file_id = try_compute_git_blob_hash(&payload).unwrap();
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), &payload).unwrap();
+
+    store
+        .put_file_from_temp_file(project, &file_id, tmp.path(), payload.len() as u64)
+        .await
+        .unwrap();
+
+    let wait = std::time::Duration::from_secs(5);
+    assert_eq!(
+        wait_for_cas_blob(&cas, "cloud-jj", &sha_hex(&payload), wait).await,
+        Some(payload.clone())
+    );
+    assert_eq!(
+        wait_for_cas_blob(&cas, "cloud-jj/agents", &sha_hex(&payload), wait).await,
+        Some(payload)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_mirror_disabled_skips_background_uploads_while_mirror_tree_works() {
+    let cas = FakeCas::default();
+    let (addr, _server) = spawn_fake_cas(cas.clone()).await;
+    let mirror = Arc::new(
+        CasMirror::connect_lazy(&CasMirrorConfig {
+            endpoint: format!("grpc://{addr}"),
+            instance_name: "cloud-jj".into(),
+            mirror_instance_names: vec!["cloud-jj".into(), "cloud-jj/agents".into()],
+            async_mirror: false,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    assert!(!mirror.is_async_mirror_enabled());
+    let project = "proj-no-async";
+    let store = (*new_store(project).await)
+        .clone()
+        .with_cas_mirror(Arc::clone(&mirror));
+
+    let payload = b"explicit mirror only\n".to_vec();
+    let id = put_file(&store, project, &payload).await;
+    let root = put_tree(&store, project, vec![file_entry("only.txt", id)]).await;
+    let commit = put_commit(&store, project, root).await;
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        cas.0.lock().unwrap().blobs.is_empty(),
+        "background uploads must not run when async_mirror is false"
+    );
+
+    let stats = mirror
+        .mirror_commit(&store, project, &commit)
+        .await
+        .unwrap();
+    assert_eq!(stats.total_blobs, 1);
+    assert_eq!(stats.uploaded_blobs, 1);
+    assert!(cas.has("cloud-jj", &payload));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_mirror_backpressure_drops_and_reports_to_metrics() {
+    // Point at a closed port with a tiny queue budget so blobs exceed max_queue_bytes immediately.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let unused_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let mirror = Arc::new(
+        CasMirror::connect_lazy(&CasMirrorConfig {
+            endpoint: format!("grpc://{unused_addr}"),
+            instance_name: "cloud-jj".into(),
+            mirror_instance_names: vec!["cloud-jj".into()],
+            async_mirror: true,
+            uploaders: 1,
+            max_queue_bytes: 16,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let metrics = ServerMetrics::new();
+    metrics.attach_cas_mirror_dropped(mirror.dropped_counter());
+
+    let project = "proj-drop";
+    let store = (*new_store(project).await)
+        .clone()
+        .with_cas_mirror(Arc::clone(&mirror));
+
+    // Each blob is larger than the 16-byte queue cap, so put_file must still succeed immediately
+    // and record drops without blocking.
+    for i in 0..3u8 {
+        let payload = vec![i + 1; 64];
+        let _ = put_file(&store, project, &payload).await;
+    }
+
+    assert_eq!(mirror.dropped_total(), 3);
+    assert_eq!(metrics.snapshot().cas_mirror_dropped_total, 3);
+    assert!(
+        metrics
+            .render_prometheus()
+            .contains("cloudjj_cas_mirror_dropped_total 3"),
+        "Prometheus output should export cas_mirror_dropped_total"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_mirror_skips_failed_metadata_writes() {
+    let cas = FakeCas::default();
+    let (addr, _server) = spawn_fake_cas(cas.clone()).await;
+    let mirror = Arc::new(mirror_for(addr, None));
+    let store = CompositeStore::in_memory().with_cas_mirror(Arc::clone(&mirror));
+
+    let payload = b"unregistered project blob\n".to_vec();
+    let id = try_compute_git_blob_hash(&payload).unwrap();
+    assert!(
+        store
+            .put_file("no-such-project", &id, Bytes::from(payload))
+            .await
+            .is_err()
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        cas.0.lock().unwrap().blobs.is_empty(),
+        "failed put_file must not enqueue blobs to CAS"
+    );
 }

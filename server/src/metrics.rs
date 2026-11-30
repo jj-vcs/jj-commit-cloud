@@ -76,8 +76,8 @@ const HISTOGRAM_BUCKET_COUNT: usize = HISTOGRAM_BOUNDS_SECS.len() + 1;
 /// Field notes:
 /// - `active_workspaces`: best-effort count of distinct workspaces observed by this server
 ///   instance since startup (not a global database count across replicas or restarts).
-/// - `cas_mirror_dropped_total`: reserved compatibility field exported alongside
-///   `cloudjj_cas_mirror_dropped_total` in `/metrics`; remains `0` until async CAS mirror drop
+/// - `cas_mirror_dropped_total`: count of blobs dropped when the bounded async CAS mirror
+///   queue is full, exported alongside `cloudjj_cas_mirror_dropped_total` in `/metrics`.
 ///   tracking is wired.
 /// - `db_tx_retries_total`: cumulative metadata database transaction retries for
 ///   Spanner and PostgreSQL metadata stores (SQLite relies on `PRAGMA busy_timeout`
@@ -247,6 +247,7 @@ struct ServerMetricsInner {
     reconcile_kill_switch_quarantine_total: AtomicU64,
     reconcile_kill_switch: Mutex<Option<ReconcileKillSwitch>>,
     replication_stats: Mutex<Option<Arc<ReplicationStats>>>,
+    cas_mirror_dropped_total: Mutex<Option<Arc<AtomicU64>>>,
     latency_ring: Mutex<LatencyRing>,
     histogram_buckets: [AtomicU64; HISTOGRAM_BUCKET_COUNT],
     histogram_sum_micros: AtomicU64,
@@ -282,6 +283,7 @@ impl ServerMetrics {
                 reconcile_kill_switch_quarantine_total: AtomicU64::new(0),
                 reconcile_kill_switch: Mutex::new(None),
                 replication_stats: Mutex::new(None),
+                cas_mirror_dropped_total: Mutex::new(None),
                 latency_ring: Mutex::new(LatencyRing::default()),
                 histogram_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
                 histogram_sum_micros: AtomicU64::new(0),
@@ -315,6 +317,28 @@ impl ServerMetrics {
             .reconcile_kill_switch
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(kill_switch);
+    }
+
+    /// Connects an async CAS mirror's dropped-blob counter so backpressure drops appear in
+    /// `/statz`, `Admin.GetStats`, and `/metrics`.
+    pub fn attach_cas_mirror_dropped(&self, counter: Arc<AtomicU64>) {
+        *self
+            .inner
+            .cas_mirror_dropped_total
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(counter);
+    }
+
+    fn cas_mirror_dropped_count(&self) -> i64 {
+        let guard = self
+            .inner
+            .cas_mirror_dropped_total
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .map(|c| c.load(Ordering::Relaxed).min(i64::MAX as u64) as i64)
+            .unwrap_or(0)
     }
 
     pub fn record_commit(&self) {
@@ -530,7 +554,7 @@ impl ServerMetrics {
             active_workspaces: self.inner.active_workspaces.load(Ordering::Relaxed),
             rpc_p50_ms,
             rpc_p95_ms,
-            cas_mirror_dropped_total: 0,
+            cas_mirror_dropped_total: self.cas_mirror_dropped_count(),
             db_tx_retries_total: self.inner.db_tx_retries_total.load(Ordering::Relaxed),
             reconcile_op_heads_total: reconcile_merged.saturating_add(reconcile_fallback),
             reconcile_client_fallback_total: reconcile_fallback,
@@ -562,7 +586,7 @@ impl ServerMetrics {
     pub fn render_prometheus(&self) -> String {
         let total_commits = self.inner.total_commits.load(Ordering::Relaxed).max(0);
         let active_workspaces = self.inner.active_workspaces.load(Ordering::Relaxed);
-        let cas_mirror_dropped = 0i64;
+        let cas_mirror_dropped = self.cas_mirror_dropped_count();
         let db_tx_retries = self.inner.db_tx_retries_total.load(Ordering::Relaxed);
         let reconcile_merged = self.inner.reconcile_merged_total.load(Ordering::Relaxed);
         let reconcile_organic_fallback = self

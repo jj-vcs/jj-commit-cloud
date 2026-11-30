@@ -55,7 +55,9 @@ use jj_commit_cloud_server::backend::{
     CommitCloudBackendService, DEFAULT_STREAM_SPILL_BUDGET_BYTES,
     DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
 };
-use jj_commit_cloud_server::cas_mirror::{CasMirror, CasMirrorConfig};
+use jj_commit_cloud_server::cas_mirror::{
+    CasMirror, CasMirrorConfig, DEFAULT_MAX_QUEUE_BYTES, DEFAULT_UPLOADERS,
+};
 use jj_commit_cloud_server::metrics::{
     MetricsLayer, ServerMetrics, bind_and_serve_metrics_with_router,
 };
@@ -578,6 +580,30 @@ struct Args {
     /// projected ServiceAccount tokens); a missing or empty file sends no token
     #[arg(long, env = "BAZEL_CAS_TOKEN_PATH")]
     bazel_cas_token_path: Option<PathBuf>,
+    /// Mirror newly persisted file blobs to the Bazel CAS asynchronously in the background
+    /// when `--bazel-cas-endpoint` is set (default: true; pass `--bazel-cas-async-mirror=false`
+    /// to mirror only on explicit `Admin.MirrorTree` RPCs)
+    #[arg(
+        long,
+        env = "BAZEL_CAS_ASYNC_MIRROR",
+        default_value_t = true,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        action = clap::ArgAction::Set
+    )]
+    bazel_cas_async_mirror: bool,
+
+    /// Background uploader worker count for asynchronous Bazel CAS mirroring
+    #[arg(long, env = "BAZEL_CAS_UPLOADERS", default_value_t = DEFAULT_UPLOADERS)]
+    bazel_cas_uploaders: usize,
+
+    /// Maximum queued blob bytes buffered for asynchronous Bazel CAS mirroring before dropping
+    #[arg(
+        long,
+        env = "BAZEL_CAS_QUEUE_BYTES",
+        default_value_t = DEFAULT_MAX_QUEUE_BYTES
+    )]
+    bazel_cas_queue_bytes: usize,
 
     /// Apply metadata store schema migrations idempotently and exit 0 without binding gRPC/HTTP
     /// listeners or connecting to a blob store (for Kubernetes migration Jobs)
@@ -1820,7 +1846,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             primary_blob_store
         };
 
-    let store = Arc::new(CompositeStore::with_config(
+    let cas_mirror = if let Some(endpoint) = args
+        .bazel_cas_endpoint
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+    {
+        let mirror = Arc::new(CasMirror::connect_lazy(&CasMirrorConfig {
+            endpoint: endpoint.to_string(),
+            instance_name: args.bazel_cas_instance_name.clone(),
+            mirror_instance_names: args.bazel_cas_mirror_instance_names.clone(),
+            token_path: args.bazel_cas_token_path.clone(),
+            async_mirror: args.bazel_cas_async_mirror,
+            uploaders: args.bazel_cas_uploaders,
+            max_queue_bytes: args.bazel_cas_queue_bytes,
+        })?);
+        metrics.attach_cas_mirror_dropped(mirror.dropped_counter());
+        info!("Bazel CAS mirror configured: {mirror:?}");
+        Some(mirror)
+    } else {
+        None
+    };
+
+    let mut composite = CompositeStore::with_config(
         metadata_store,
         blob_store,
         CompositeStoreConfig {
@@ -1828,7 +1875,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             validate_dependencies: true,
             registered_projects_cache_capacity: args.server_project_cache_entries,
         },
-    ));
+    );
+    if let Some(mirror) = &cas_mirror {
+        composite = composite.with_cas_mirror(Arc::clone(mirror));
+    }
+    let store = Arc::new(composite);
 
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
@@ -1876,20 +1927,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(dir) = &args.workspaces_index_dir {
         workspaces_config.index_dir = dir.clone();
     }
-    if let Some(endpoint) = args
-        .bazel_cas_endpoint
-        .as_deref()
-        .filter(|e| !e.trim().is_empty())
-    {
-        let mirror = CasMirror::connect_lazy(&CasMirrorConfig {
-            endpoint: endpoint.to_string(),
-            instance_name: args.bazel_cas_instance_name.clone(),
-            mirror_instance_names: args.bazel_cas_mirror_instance_names.clone(),
-            token_path: args.bazel_cas_token_path.clone(),
-        })?;
-        info!("MirrorTree uploads to Bazel CAS {mirror:?}");
-        workspaces_config.cas_mirror = Some(Arc::new(mirror));
-    }
+    workspaces_config.cas_mirror = cas_mirror;
     let workspaces_service =
         CloudJjWorkspacesService::new(authorizer, metrics.clone(), workspaces_config);
     let admin_service = workspaces_service.admin_service();

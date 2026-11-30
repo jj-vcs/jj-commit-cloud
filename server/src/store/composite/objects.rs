@@ -54,11 +54,14 @@ impl CompositeStore {
             let record = BlobRecord {
                 blob_id: file_id.to_vec(),
                 content_size,
-                inline_content: Some(content),
+                inline_content: Some(content.clone()),
                 primary_location: None,
                 replicated_locations: Vec::new(),
             };
             self.metadata.put_blob_record(&project_id, &record).await?;
+            if let Some(mirror) = &self.cas_mirror {
+                mirror.enqueue_blob(file_id, content);
+            }
             return Ok(());
         }
 
@@ -76,6 +79,9 @@ impl CompositeStore {
             replicated_locations: vec![local_location],
         };
         self.metadata.put_blob_record(&project_id, &record).await?;
+        if let Some(mirror) = &self.cas_mirror {
+            mirror.enqueue_blob(file_id, content.clone());
+        }
         self.blobs.notify_blob_published(file_id, content).await;
         Ok(())
     }
@@ -122,11 +128,14 @@ impl CompositeStore {
             let record = BlobRecord {
                 blob_id: file_id.to_vec(),
                 content_size,
-                inline_content: Some(content),
+                inline_content: Some(content.clone()),
                 primary_location: None,
                 replicated_locations: Vec::new(),
             };
             self.metadata.put_blob_record(&project_id, &record).await?;
+            if let Some(mirror) = &self.cas_mirror {
+                mirror.enqueue_blob(file_id, content);
+            }
             return Ok(());
         }
 
@@ -146,6 +155,9 @@ impl CompositeStore {
             replicated_locations: vec![local_location],
         };
         self.metadata.put_blob_record(&project_id, &record).await?;
+        if let Some(mirror) = &self.cas_mirror {
+            mirror.enqueue_stored_blob(Arc::clone(&self.blobs), record);
+        }
         self.blobs
             .notify_blob_file_published(file_id, content_size)
             .await;
