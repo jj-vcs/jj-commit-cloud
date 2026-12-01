@@ -1,8 +1,140 @@
 # jj-commit-cloud
 
-jj-commit-cloud is a cloud-backed repository storage system for [jj](https://github.com/jj-vcs/jj) (Jujutsu). Standard jj stores commits, directory trees, file contents, and the operation log on one machine inside `.git/` and `.jj/`. jj-commit-cloud moves that state into a [shared remote service](server/). Developers, cloud IDEs, and coding agents can open and modify repositories across workstations, VMs, and short-lived sandboxes without cloning packfiles onto every disk or contending on `.lock` files.
+jj-commit-cloud keeps a [jj](https://github.com/jj-vcs/jj) (Jujutsu) repository in a shared service. Commits, directory trees, file contents, and the operation log live in a database and an object store behind [jj-cc-server](server/), where standard jj keeps them in `.git/` and `.jj/` directories on one disk. Any workstation, VM, or short-lived sandbox can open the same repository without cloning it first, and several people or coding agents can write to it at the same time without lock files.
 
-Because upstream jj separates its version control library (`jj_lib`) from physical storage traits, the [Commit Cloud CLI](cli/) embeds upstream jj's command runner alongside [remote storage backends](lib/). Everyday commands (`jj status`, `jj diff`, `jj new`, `jj describe`, `jj rebase`, `jj squash`, `jj op log`, `jj undo`) work the same way in a cloud-backed workspace as in a local checkout. For on-demand virtual checkouts, workspaces pair with [jj-vfs](https://github.com/jj-vcs/jj-vfs). An optional per-user [local caching daemon](daemon/) keeps warm commit, tree, and file reads local, and existing Git repositories import and export without changing commit hashes.
+Daily work does not change. `jj status`, `jj diff`, `jj new`, `jj describe`, `jj rebase`, `jj squash`, `jj op log`, and `jj undo` behave in a cloud-backed workspace the way they do in a local checkout, because the [Commit Cloud CLI](cli/) is upstream jj with [remote storage backends](lib/) plugged in. Existing Git repositories can be imported and exported, and an optional per-user [caching daemon](daemon/) keeps repeated reads local. The companion project [jj-vfs](https://github.com/jj-vcs/jj-vfs) is building on-demand virtual checkouts for these workspaces.
+
+<!--
+Diagram styling and update instructions:
+- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. Shape and line style carry the meaning: cylinders are storage, the filled box is the server, a dashed outline is a companion project, and dotted arrows are the optional cached path.
+- To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
+-->
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontSize": "13px", "lineColor": "#4C7BD9", "primaryColor": "#FFFFFF", "primaryBorderColor": "#4051B5", "primaryTextColor": "#0E254F", "clusterBkg": "#F7F9FC", "clusterBorder": "#C5D2E4", "titleColor": "#0E254F", "edgeLabelBackground": "#FFFFFF"}, "flowchart": {"nodeSpacing": 22, "rankSpacing": 40, "padding": 10}}}%%
+flowchart LR
+    classDef client fill:#FFFFFF,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
+    classDef companion fill:#FFFFFF,stroke:#4051B5,stroke-width:1.5px,stroke-dasharray:5 4,color:#0E254F,rx:10,ry:10;
+    classDef server fill:#4051B5,stroke:#0E254F,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef store fill:#EDF2FA,stroke:#0E254F,stroke-width:1.5px,color:#0E254F;
+
+    subgraph Machine["Each workstation, VM, or agent sandbox"]
+        Cli("jj client"):::client
+        Vfs("jj-vfs<br/>virtual checkout"):::companion
+        Daemon("jj-cc-daemon<br/>optional local cache"):::client
+    end
+
+    subgraph Service["Commit Cloud service"]
+        Server("jj-cc-server"):::server
+        Db[("Metadata<br/>SQLite, PostgreSQL,<br/>or Cloud Spanner")]:::store
+        Blob[("File contents<br/>local disk, S3,<br/>or Cloud Storage")]:::store
+    end
+
+    Cli --> Server
+    Vfs --> Server
+    Cli -.-> Daemon
+    Vfs -.-> Daemon
+    Daemon -.-> Server
+    Server --> Db
+    Server --> Blob
+
+    style Machine rx:12,ry:12
+    style Service rx:12,ry:12
+
+    linkStyle default stroke-width:1.5px
+```
+
+Solid arrows are direct calls to the server. Dotted arrows are the optional path through the local cache. Cylinders are storage, and the dashed outline marks jj-vfs as a companion project.
+
+## Project Status
+
+jj-commit-cloud is under active development. The wire protocol and the database schemas still change without migrations, so use it to evaluate and experiment, and keep important work in another repository as well.
+
+## Try It
+
+You need either Docker or Podman, or a Rust toolchain. You do not need to know Rust for either path. Both start a server that keeps metadata in SQLite and file contents on local disk.
+
+Start by getting the source:
+
+```bash
+git clone https://github.com/jj-vcs/jj-commit-cloud.git
+cd jj-commit-cloud
+```
+
+### With Docker or Podman
+
+Two commands, and nothing is installed on your machine besides container images. With Podman, replace `docker` with `podman`.
+
+```bash
+docker build --target try -t jj-cc-try .
+docker run --rm -it jj-cc-try
+```
+
+The first command compiles the project inside a container, which takes several minutes and longer on a laptop. The second starts jj-cc-server inside the container and opens a shell with the jj client, ready for [Your First Cloud Repository](#your-first-cloud-repository). To run the end-to-end check, use `docker run --rm jj-cc-try smoke`.
+
+Everything in this container is discarded when you exit the shell. `docker image rm jj-cc-try` removes the image afterwards, and `docker builder prune` clears unused build cache for every image on the machine. To run the server as its own container, with Compose, or on Kubernetes, see the [Developer and Deployment Guide](docs/development-and-deployment.md#launching-topologies-with-cargo-xtask-and-compose).
+
+### With Rust
+
+Install Rust with [rustup](https://rustup.rs) and a C compiler (`sudo apt-get install build-essential` on Debian and Ubuntu). The first build takes several minutes.
+
+```bash
+cargo xtask up sqlite
+cargo build --release -p cli -p jj-commit-cloud-daemon
+export PATH="$PWD/target/release:$PATH" SERVER=http://127.0.0.1:8080
+```
+
+The first command builds and starts the server, in a container when Docker or Podman is present and as a local process otherwise. The second builds a `jj` that includes the `jj cc` commands, and the third makes this terminal use it in place of any jj you already have installed. `cargo xtask smoke` runs the end-to-end check and `cargo xtask down` stops the server.
+
+### Your First Cloud Repository
+
+These commands are the same for both paths. `SERVER` is already set.
+
+```bash
+export JJ_USER="Your Name" JJ_EMAIL=you@example.com
+
+# Create a repository on the server and a workspace for it:
+jj cc init --server "$SERVER" --create --repo-id hello-repo ~/ws1
+cd ~/ws1
+echo 'hello commit cloud' > README.txt
+jj describe -m "add greeting"
+jj new -m "next change"
+jj log
+
+# Open the same repository in a second workspace. Nothing is copied from ~/ws1:
+jj cc clone --server "$SERVER" hello-repo ~/ws2
+cd ~/ws2
+jj log
+jj cc workspace list
+```
+
+The second `jj log` prints something like this, with your own change IDs:
+
+```text
+@  oxptppmo you@example.com 2026-12-01 17:07:17 ws-0f66c506@ 9adb2874
+│  (empty) (no description set)
+○  vttoquno you@example.com 2026-12-01 17:07:17 default@ ddd19b75
+│  (empty) next change
+○  qzuusuwt you@example.com 2026-12-01 17:07:17 a796b708
+│  add greeting
+◆  zzzzzzzz root() 00000000
+```
+
+The `add greeting` commit is there because it lives on the server and not in either directory, and `default@` shows where the first workspace is.
+
+From here you can turn on the local cache with `jj cc daemon enable`, export to a Git repository with `jj cc export-git --bare --git-dir /tmp/exported.git` after `jj bookmark set main -r @-`, or bring an existing Git repository in with `jj cc import-git --server "$SERVER" --create --git-dir <path>`.
+
+## Storage Options
+
+jj-cc-server stores metadata (commits, trees, operations, workspaces) in a database and file contents in a blob store. The same binary and container image serve every row below, and the choice is made with `STORE_TYPE` and `BLOB_STORE` settings.
+
+| Metadata | File contents | Suited to | How to run it |
+| :--- | :--- | :--- | :--- |
+| In-memory | In-memory | Tests and short demos. Data is lost on restart. | `cargo xtask up memory` |
+| [SQLite](https://www.sqlite.org/) | Local disk | One machine, such as a laptop or a single VM. | [Try It](#try-it) |
+| [PostgreSQL](https://www.postgresql.org/) | S3-compatible storage such as MinIO or Amazon S3 | Self-hosted deployments with several server replicas. | [Running on PostgreSQL and S3-Compatible Storage](docs/postgres.md) |
+| [Cloud Spanner](https://cloud.google.com/spanner) | [Cloud Storage](https://cloud.google.com/storage) | Google Cloud, in one region or several. | [Running on Google Cloud](docs/google-cloud.md) |
+
+[Spanner Omni](https://cloud.google.com/products/spanner/omni) works in place of Cloud Spanner outside Google Cloud, and the Cloud Spanner and Cloud Storage emulators cover local testing of that pairing; see the [Developer and Deployment Guide](docs/development-and-deployment.md).
 
 ## Why Commit Cloud
 
@@ -11,39 +143,6 @@ Local version control stores an entire repository inside a `.git/` directory on 
 * **Repeated Clones Across Machines and Sandboxes:** Every new workstation, CI job, or short-lived agent sandbox must download gigabytes of packfiles onto local disk before reading a single file or authoring a commit.
 * **Lock Contention and Blocking Conflicts:** Concurrent processes sharing a checkout contend on `.git/index.lock` and reference locks, while merge conflicts write conflict markers onto disk and halt rebases mid-stack until resolved by hand.
 * **Machine-Bound Work in Progress:** Unpushed commits, working-copy edits, and undo history exist only on the machine where they were created, forcing users and agents to push temporary branches just to inspect or resume an active stack elsewhere.
-
-<!--
-Diagram styling and update instructions:
-- Uses compact Mermaid flowchart LR (12px font, tight spacing) showing runtime processes (#e1f5fe / #01579b for Commit Cloud binaries, #fff3e0 / #e65100 for jj-vfs) and backing storage systems (#e8f5e9 / #2e7d32).
-- To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
--->
-```mermaid
-%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"nodeSpacing": 18, "rankSpacing": 30, "padding": 6, "diagramPadding": 8}}}%%
-flowchart LR
-    classDef proc fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef surface fill:#fff3e0,stroke:#e65100,color:#000;
-    classDef storage fill:#e8f5e9,stroke:#2e7d32,color:#000;
-
-    subgraph Workstation["Workstation / Sandbox"]
-        Cli["jj<br/>CLI"]:::proc
-        Vfs["jj-vfs<br/>Virtual Mount"]:::surface
-        Daemon["jj-cc-daemon<br/>Local Cache"]:::proc
-    end
-
-    subgraph Cloud["Commit Cloud Service"]
-        Server["jj-cc-server<br/>Remote Server"]:::proc
-        Db["Spanner / Postgres /<br/>SQLite / Memory"]:::storage
-        Obj["Cloud Storage / S3 /<br/>Disk Blobs"]:::storage
-    end
-
-    Cli -.-> Daemon
-    Vfs -.-> Daemon
-    Daemon -.-> Server
-    Cli --> Server
-    Vfs --> Server
-    Server --> Db
-    Server --> Obj
-```
 
 ## How Commit Cloud Works
 
@@ -55,77 +154,94 @@ One Commit Cloud deployment serves an entire team or organization, separating sh
 * **Repositories** belong to a project and own an independent operation log, active operation heads, bookmarks, and working-copy commit pointers (`@`). Dozens of developers and coding agents working on the same codebase share the project's deduplicated commits and files without interfering with one another's bookmarks or `jj undo` history. Standalone repositories created without `--project-id` receive a private project by default. Large fleets sharing one project can opt out of shared-project commit sync with `commit-cloud.sync-project-commits = false` and index specific commits on demand via `jj cc init --index-commit <commit-id>`.
 * **Workspaces** represent individual local or virtual checkouts attached to a repository (`jj cc workspace`), syncing their checked-out commit, trees, and sparse patterns to the server so tools and orchestrators can inspect active sandboxes across hosts.
 
+<!--
+Diagram styling and update instructions:
+- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. The filled box is the shared project, tinted boxes are repositories, and white boxes are workspaces.
+- To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
+-->
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontSize": "13px", "lineColor": "#4C7BD9", "primaryColor": "#FFFFFF", "primaryBorderColor": "#4051B5", "primaryTextColor": "#0E254F", "clusterBkg": "#F7F9FC", "clusterBorder": "#C5D2E4", "titleColor": "#0E254F", "edgeLabelBackground": "#FFFFFF"}, "flowchart": {"nodeSpacing": 22, "rankSpacing": 40, "padding": 10}}}%%
+flowchart TD
+    classDef project fill:#4051B5,stroke:#0E254F,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef repo fill:#EDF2FA,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
+    classDef ws fill:#FFFFFF,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
+
+    Project("Project<br/>one codebase: shared commits, trees, and files"):::project
+    RepoA("Repository<br/>Alice's operation log and bookmarks"):::repo
+    RepoB("Repository<br/>a coding agent's operation log and bookmarks"):::repo
+    Ws1("Workspace<br/>laptop checkout"):::ws
+    Ws2("Workspace<br/>cloud VM checkout"):::ws
+    Ws3("Workspace<br/>sandbox checkout"):::ws
+
+    Project --> RepoA
+    Project --> RepoB
+    RepoA --> Ws1
+    RepoA --> Ws2
+    RepoB --> Ws3
+
+    linkStyle default stroke-width:1.5px
+```
+
+One project holds the history of a codebase once. Each person or agent gets a repository on top of it, and each checkout is a workspace.
+
 ### Lock-Free Concurrency and Stored Conflicts
 
 Writers never acquire repository locks. Parallel edits from multiple terminals or coding agents append concurrent entries to the repository's operation log, and jj-cc-server merges divergent operation heads on the server using jj's 3-way view merge and algebraic tree conflict representation (`Merge<TreeId>`).
 
+<!--
+Diagram styling and update instructions:
+- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. White boxes are operations written by clients and the filled box is the merge the server records.
+- To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
+-->
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontSize": "13px", "lineColor": "#4C7BD9", "primaryColor": "#FFFFFF", "primaryBorderColor": "#4051B5", "primaryTextColor": "#0E254F", "clusterBkg": "#F7F9FC", "clusterBorder": "#C5D2E4", "titleColor": "#0E254F", "edgeLabelBackground": "#FFFFFF"}, "flowchart": {"nodeSpacing": 22, "rankSpacing": 40, "padding": 10}}}%%
+flowchart LR
+    classDef op fill:#FFFFFF,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
+    classDef merged fill:#4051B5,stroke:#0E254F,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+
+    Start("Operation 1<br/>shared starting point"):::op
+    A("Operation 2a<br/>Alice rebases a stack"):::op
+    B("Operation 2b<br/>an agent adds a commit"):::op
+    Merged("Operation 3<br/>jj-cc-server merges both"):::merged
+
+    Start --> A --> Merged
+    Start --> B --> Merged
+
+    linkStyle default stroke-width:1.5px
+```
+
+Neither writer waits for the other. Both operations are recorded, and the server adds a third that combines them.
+
 ### Git Compatibility and Migration
 
-Commits, directory trees, symlinks, submodules, and files use Git-compatible content-addressed object hashes. Existing Git repositories import into Commit Cloud (`jj cc import-git`) and export back to Git (`jj cc export-git`) with identical commit hashes, allowing teams to adopt Commit Cloud alongside existing Git hosts and CI pipelines.
+Today, commits, directory trees, symlinks, submodules, and files are identified by Git-compatible content hashes. An existing Git repository imports into Commit Cloud (`jj cc import-git`) and exports back to Git (`jj cc export-git`) with the same commit hashes, so teams can adopt Commit Cloud alongside existing Git hosts and CI pipelines.
 
-### Storage, Local Caching, and Virtual Workspaces
+That one-to-one match describes the current implementation and may change. The plan is for each commit to carry several identifiers, one for each version control system it is synced with, so the same history can be exchanged with Git and with other systems. Commits already carry a map of external identifiers for this purpose; see [Object Identity and Planned Hash Evolution](docs/data-model.md#object-identity-and-planned-hash-evolution).
+
+### Local Caching, Virtual Workspaces, and Server Storage
 
 Enabling the per-user [local caching daemon](daemon/) routes workspace traffic over a local socket and serves warm commit, tree, symlink, file, view, and operation reads from memory and local disk. Pairing with [jj-vfs](https://github.com/jj-vcs/jj-vfs) mounts trees on demand without downloading untouched files.
 
-On the server, Commit Cloud supports in-memory maps or embedded [SQLite](https://www.sqlite.org/) with local disk for single-node setups, self-hosted [PostgreSQL](https://www.postgresql.org/) with S3-compatible object storage (such as MinIO or Amazon S3), and multi-region [Cloud Spanner](https://cloud.google.com/spanner) or containerized [Spanner Omni](https://cloud.google.com/products/spanner/omni) with [Cloud Storage](https://cloud.google.com/storage). When cross-region Cloud Storage replication lags, regional servers fall back to the origin bucket. All storage backends compile into the same jj-cc-server binary. The server supports Bearer, OIDC JWT, and Kubernetes `TokenReview` authentication, along with optional `/healthz`, `/statz`, and Prometheus `/metrics` endpoints.
-
-## Getting Started
-
-### Starting a Local Server
-
-With a [Rust toolchain](rust-toolchain.toml) installed, launch a local SQLite + local-disk server, run end-to-end verification, and build the jj CLI and jj-cc-daemon with `cargo xtask` or `cargo` across Linux, macOS, and Windows:
-
-```bash
-# Start a local SQLite + disk (or PostgreSQL + MinIO S3) server, smoke-test, and benchmark:
-cargo xtask up sqlite
-# Or: cargo xtask up postgres
-cargo xtask smoke
-cargo xtask bench --agents 12 --commits-per-agent 3 --daemon
-cargo xtask down
-
-# Build ./target/release/jj and ./target/release/jj-cc-daemon (or run a standalone server):
-cargo build --release -p cli -p jj-commit-cloud-daemon
-cargo run --release -p jj-commit-cloud-server -- --store-type sqlite --blob-store local
-```
-
-### Working in a Cloud Repository
-
-Once a Commit Cloud server is reachable and the custom jj binary is on your `PATH`, cloud workspaces use `jj cc` for setup and standard jj commands for daily work:
-
-```bash
-# Initialize a cloud-backed workspace and author changes with standard jj commands:
-mkdir -p ~/work/ws1
-jj cc init --server http://127.0.0.1:8080 --create ~/work/ws1
-cd ~/work/ws1
-printf 'hello commit cloud\n' > README.txt
-jj describe -m "add greeting"
-jj new -m "next change"
-jj log
-
-# Clone that cloud repository into another workspace (or pass -r <rev> for an earlier commit):
-REPO_ID=$(sed -n 's/^repo_id = "\(.*\)"/\1/p' .jj/repo/store/config.toml)
-jj cc clone --server http://127.0.0.1:8080 "$REPO_ID" ~/work/ws2
-jj cc workspace list
-jj cc daemon enable
-
-# Export Commit Cloud history to a standard Git repo or import an existing Git repo:
-jj bookmark set main -r @-
-jj cc export-git --bare --git-dir /tmp/exported.git
-jj cc import-git --server http://127.0.0.1:8080 --create --git-dir /tmp/exported.git
-```
-
-### Sharing a Repository Across Workspaces
-
-To walk through building from a clean clone against Cloud Spanner or the local Spanner emulator, connecting two workspaces with `jj cc init --repo-id`, and verifying shared history and concurrent-writer reconciliation with expected output at every step, follow [Running the Server on Cloud Spanner](docs/spanner.md).
+On the server, the metadata store and the blob store are chosen separately; see [Storage Options](#storage-options). When cross-region Cloud Storage replication lags, regional servers fall back to the origin bucket. The server supports Bearer, OIDC JWT, and Kubernetes `TokenReview` authentication, along with optional `/healthz`, `/statz`, and Prometheus `/metrics` endpoints.
 
 ## Documentation
+
+Guides for running the server:
+
+* **[Running on PostgreSQL and S3-Compatible Storage](docs/postgres.md):** Start a local PostgreSQL and MinIO stack in containers, then point the server at your own database and bucket.
+* **[Running on Google Cloud](docs/google-cloud.md):** Deploy to Cloud Run, Compute Engine, or GKE with Cloud Spanner and Cloud Storage.
+* **[Running the Server on Cloud Spanner](docs/spanner.md):** Step-by-step guide to build jj-cc-server and the jj CLI, create a Cloud Spanner or emulator database, connect two workspaces, and verify concurrent-writer reconciliation with expected output for each step.
+* **[Developer and Deployment Guide](docs/development-and-deployment.md):** Workspace crate layout, building and running tests, local Docker/Podman and Kubernetes topologies, and cloud deployment workflows.
+
+Design and internals:
 
 * **[System Design](docs/design.md):** End-to-end architecture, how independent projects and shared repository pools work, pluggable `jj_lib` storage backends, life of a command, client workflows, and future directions.
 * **[Design Decisions](docs/decisions/README.md):** Why core boundaries exist, which designs were rejected, and the invariants across storage, reconciliation, process boundaries, hierarchy, portability, and access control.
 * **[Data Model and Storage Layout](docs/data-model.md):** Domain entities (projects, repositories, operations, views, workspaces, commits, trees, and blobs), canonical hashing, comparison with local Git storage, and database schemas.
 * **[Cloud Spanner and Cloud Storage Architecture](docs/spanner-and-gcs-design.md):** Separating graph metadata from file byte streams, Spanner table layout, lock-free operation-head concurrency, and cross-region replication-lag recovery.
-* **[Running the Server on Cloud Spanner](docs/spanner.md):** Step-by-step guide to build jj-cc-server and the jj CLI, create a Cloud Spanner or emulator database, connect two workspaces, and verify concurrent-writer reconciliation with expected output for each step.
-* **[Developer and Deployment Guide](docs/development-and-deployment.md):** Workspace crate layout, building and running tests, local Docker/Podman and Kubernetes topologies, and cloud deployment workflows.
+
+Project:
+
 * **[Contributing](docs/contributing.md):** Contribution workflow and Contributor License Agreement (CLA) details.
 
 ## License

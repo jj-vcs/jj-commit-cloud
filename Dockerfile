@@ -92,6 +92,14 @@ ENV HOME=/home/jj
 USER 65534:65534
 ENTRYPOINT ["jj"]
 
+# `--target try`: one self-contained image for a first look. It adds jj-cc-server to the client
+# image and starts it on loopback inside the container before opening a shell.
+FROM cli AS try
+COPY --from=builder /app/target/release/jj-cc-server /usr/local/bin/jj-cc-server
+COPY --chmod=0755 deploy/try/entrypoint.sh /usr/local/bin/jj-cc-try
+ENTRYPOINT ["/usr/local/bin/jj-cc-try"]
+CMD ["bash"]
+
 FROM scratch AS bins
 COPY --from=builder /app/target/release/jj-cc-server /jj-cc-server
 COPY --from=builder /app/target/release/jj-cc-daemon /jj-cc-daemon
