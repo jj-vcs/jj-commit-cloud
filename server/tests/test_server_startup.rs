@@ -985,6 +985,10 @@ async fn test_server_oidc_and_k8s_auth_flags_validation_and_non_loopback_bind() 
         ),
         ("JJ_CC_AUTH_K8S_CA_CERT", "--auth-k8s-ca-cert"),
         ("JJ_CC_AUTH_K8S_SA_TOKEN_FILE", "--auth-k8s-sa-token-file"),
+        (
+            "JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS",
+            "--auth-k8s-allowed-service-accounts",
+        ),
     ] {
         for blank in ["", "   "] {
             let env_out = run_server_cli(&[(env_var, blank)], &["--port=0"]);
@@ -2078,5 +2082,180 @@ fn test_migrate_only_fails_closed_on_memory_and_invalid_backend_configs() {
         spanner_emu_no_ep_stderr.contains("--spanner-endpoint")
             && spanner_emu_no_ep_stderr.contains("SPANNER_EMULATOR_HOST"),
         "unexpected stderr for spanner emulator without endpoint: {spanner_emu_no_ep_stderr}"
+    );
+}
+
+#[tokio::test]
+async fn test_server_k8s_allowed_service_accounts_startup_validation() {
+    // Blank, whitespace-only, and trailing/empty comma entries must fail closed at startup both
+    // via env var and CLI flag, even when TokenReview URL and audience are configured.
+    for bad in [
+        "",
+        "   ",
+        ",",
+        " , ",
+        "local/console,",
+        ",local/console",
+        "local/console,,local/seed",
+    ] {
+        let env_out = run_server_cli(
+            &[
+                (
+                    "JJ_CC_AUTH_K8S_TOKENREVIEW_URL",
+                    "https://kubernetes.default.svc",
+                ),
+                ("JJ_CC_AUTH_K8S_TOKENREVIEW_AUD", "cloud-jj"),
+                ("JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS", bad),
+            ],
+            &["--port=0"],
+        );
+        assert!(
+            !env_out.status.success(),
+            "JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS={bad:?} must fail closed"
+        );
+        let env_stderr = String::from_utf8_lossy(&env_out.stderr);
+        assert!(
+            env_stderr.contains("--auth-k8s-allowed-service-accounts"),
+            "unexpected stderr for env {bad:?}: {env_stderr}"
+        );
+
+        let cli_arg = format!("--auth-k8s-allowed-service-accounts={bad}");
+        let cli_out = run_server_cli(
+            &[],
+            &[
+                "--port=0",
+                "--auth-k8s-tokenreview-url=https://kubernetes.default.svc",
+                "--auth-k8s-tokenreview-aud=cloud-jj",
+                &cli_arg,
+            ],
+        );
+        assert!(!cli_out.status.success(), "{cli_arg:?} must fail closed");
+        let cli_stderr = String::from_utf8_lossy(&cli_out.stderr);
+        assert!(
+            cli_stderr.contains("--auth-k8s-allowed-service-accounts"),
+            "unexpected stderr for CLI {bad:?}: {cli_stderr}"
+        );
+    }
+
+    // Malformed ServiceAccount entries fail closed during validator construction.
+    for malformed in [
+        "invalid-no-slash",
+        "system:serviceaccount:local:sa/extra",
+        "system:serviceaccount:local:",
+    ] {
+        let cli_arg = format!("--auth-k8s-allowed-service-accounts={malformed}");
+        let out = run_server_cli(
+            &[],
+            &[
+                "--port=0",
+                "--auth-k8s-tokenreview-url=https://kubernetes.default.svc",
+                "--auth-k8s-tokenreview-aud=cloud-jj",
+                &cli_arg,
+            ],
+        );
+        assert!(
+            !out.status.success(),
+            "malformed allowlist entry {malformed:?} must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalid allowed Kubernetes ServiceAccount"),
+            "unexpected stderr for malformed {malformed:?}: {stderr}"
+        );
+    }
+
+    // Setting --auth-k8s-allowed-service-accounts (CLI or env) without --auth-k8s-tokenreview-url
+    // fails closed cleanly.
+    let no_url_cli = run_server_cli(
+        &[],
+        &[
+            "--port=0",
+            "--auth-k8s-allowed-service-accounts=local/console",
+        ],
+    );
+    assert!(
+        !no_url_cli.status.success(),
+        "--auth-k8s-allowed-service-accounts without --auth-k8s-tokenreview-url must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&no_url_cli.stderr).contains("--auth-k8s-tokenreview-url"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&no_url_cli.stderr)
+    );
+
+    let no_url_env = run_server_cli(
+        &[("JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS", "local/console")],
+        &["--port=0"],
+    );
+    assert!(
+        !no_url_env.status.success(),
+        "JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS without URL must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&no_url_env.stderr).contains("--auth-k8s-tokenreview-url"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&no_url_env.stderr)
+    );
+
+    // Valid comma-separated allowlist with TokenReview URL + audience starts cleanly.
+    let server = testutils::spawn_server_with_args(&[
+        "--auth-k8s-tokenreview-url=https://kubernetes.default.svc",
+        "--auth-k8s-tokenreview-aud=cloud-jj",
+        "--auth-k8s-allowed-service-accounts=local/console,system:serviceaccount:local:seed",
+    ])
+    .await;
+    let channel = tonic::transport::Endpoint::from_shared(server.url().to_string())
+        .expect("valid endpoint")
+        .connect()
+        .await
+        .expect("connect to k8s allowlist server succeeded");
+    let mut health = HealthClient::new(channel.clone());
+    let res = health
+        .check(HealthCheckRequest {
+            service: String::new(),
+        })
+        .await
+        .expect("health check should succeed");
+    assert_eq!(
+        res.into_inner().status(),
+        tonic_health::pb::health_check_response::ServingStatus::Serving
+    );
+    let mut backend = BackendServiceClient::new(channel);
+    let err = backend
+        .register_repository(Request::new(RegisterRepositoryRequest {
+            project_id: "k8s-allowlist-proj".to_string(),
+            repo_id: None,
+            name: None,
+            hash_algorithm: 0,
+        }))
+        .await
+        .expect_err("unauthenticated RPC must fail when k8s TokenReview allowlist is enabled");
+    assert_eq!(err.code(), Code::Unauthenticated);
+
+    // Repeated CLI flags are also accepted cleanly.
+    let repeated_server = testutils::spawn_server_with_args(&[
+        "--auth-k8s-tokenreview-url=https://kubernetes.default.svc",
+        "--auth-k8s-tokenreview-aud=cloud-jj",
+        "--auth-k8s-allowed-service-accounts=local/console",
+        "--auth-k8s-allowed-service-accounts=system:serviceaccount:local:seed",
+    ])
+    .await;
+    let repeated_channel =
+        tonic::transport::Endpoint::from_shared(repeated_server.url().to_string())
+            .expect("valid endpoint")
+            .connect()
+            .await
+            .expect("connect to repeated-flag k8s allowlist server succeeded");
+    let mut repeated_health = HealthClient::new(repeated_channel);
+    assert_eq!(
+        repeated_health
+            .check(HealthCheckRequest {
+                service: String::new(),
+            })
+            .await
+            .expect("health check should succeed")
+            .into_inner()
+            .status(),
+        tonic_health::pb::health_check_response::ServingStatus::Serving
     );
 }

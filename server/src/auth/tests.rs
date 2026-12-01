@@ -21,7 +21,9 @@ use super::bearer::{MAX_TOKEN_FILE_BYTES, ScrubbedToken};
 use super::oidc::{
     MAX_CANDIDATE_KEYS, OidcDiscoveryDocument, parse_worker_for_actor, validate_discovery_document,
 };
-use super::tokenreview::{extract_jwt_exp, has_compact_jwt_shape};
+use super::tokenreview::{
+    extract_jwt_exp, has_compact_jwt_shape, normalize_allowed_service_account,
+};
 use super::*;
 
 fn make_test_k8s_sa_jwt(label: &str) -> String {
@@ -3488,6 +3490,199 @@ async fn k8s_tokenreview_leader_deadline_exceeded_promotes_coalesced_waiter() {
         "system:serviceaccount:ns:promoted-sa"
     );
     assert_eq!(limited_validator.in_flight_len(), 0);
+
+    server.abort();
+}
+
+#[test]
+fn normalize_allowed_service_account_validates_short_and_canonical_forms() {
+    assert_eq!(
+        normalize_allowed_service_account("local/console").unwrap(),
+        "system:serviceaccount:local:console"
+    );
+    assert_eq!(
+        normalize_allowed_service_account("  prod-ns/my-sa  ").unwrap(),
+        "system:serviceaccount:prod-ns:my-sa"
+    );
+    assert_eq!(
+        normalize_allowed_service_account("system:serviceaccount:local:seed").unwrap(),
+        "system:serviceaccount:local:seed"
+    );
+    assert_eq!(
+        normalize_allowed_service_account(" system:serviceaccount:kube-system:default ").unwrap(),
+        "system:serviceaccount:kube-system:default"
+    );
+
+    for invalid in [
+        "",
+        "   ",
+        "invalid-no-slash",
+        "/console",
+        "local/",
+        "/",
+        "local/a/b",
+        "local:bad/console",
+        "local/con:sole",
+        "local/con sole",
+        "system:serviceaccount:",
+        "system:serviceaccount:local",
+        "system:serviceaccount::seed",
+        "system:serviceaccount:local:",
+        "system:serviceaccount:local:seed:extra",
+        "system:serviceaccount:ns:sa/extra",
+        "system:serviceaccount:ns/extra:sa",
+        "system:serviceaccount:ns/sa",
+        "system:serviceaccount:local:my sa",
+    ] {
+        assert!(
+            normalize_allowed_service_account(invalid).is_err(),
+            "invalid allowed service account {invalid:?} must be rejected"
+        );
+    }
+
+    for ctrl in [
+        "local/console\n",
+        "local/console\r\n",
+        "local/console\t",
+        "local/console\0",
+        "system:serviceaccount:local:seed\u{0085}",
+    ] {
+        let err = normalize_allowed_service_account(ctrl)
+            .expect_err("control characters in allowed service account must be rejected");
+        assert!(
+            err.contains("control characters"),
+            "unexpected error for {ctrl:?}: {err}"
+        );
+        assert!(
+            !err.contains('\r') && !err.contains('\n') && !err.contains('\0'),
+            "error must not echo raw control chars for {ctrl:?}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn k8s_tokenreview_allowed_service_accounts_enforces_allowlist() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for bad_entry in ["invalid-no-slash", "system:serviceaccount:local:sa/extra"] {
+        let mut bad_cfg = K8sTokenReviewConfig::new("https://kubernetes.default.svc", "cloud-jj");
+        bad_cfg.allowed_service_accounts = vec![bad_entry.to_string()];
+        assert!(
+            K8sTokenReviewValidator::new(bad_cfg).is_err(),
+            "malformed allowlist entry {bad_entry:?} must fail validator construction"
+        );
+    }
+
+    let console_token = make_test_k8s_sa_jwt("tok-console");
+    let seed_token = make_test_k8s_sa_jwt("tok-seed");
+    let intruder_token = make_test_k8s_sa_jwt("tok-intruder");
+
+    let console_tok_c = console_token.clone();
+    let seed_tok_c = seed_token.clone();
+    let intruder_tok_c = intruder_token.clone();
+    let review_requests = Arc::new(AtomicUsize::new(0));
+    let review_requests_srv = Arc::clone(&review_requests);
+    let app = axum::Router::new().route(
+        "/apis/authentication.k8s.io/v1/tokenreviews",
+        axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+            let console_tok = console_tok_c.clone();
+            let seed_tok = seed_tok_c.clone();
+            let intruder_tok = intruder_tok_c.clone();
+            let requests = Arc::clone(&review_requests_srv);
+            async move {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let token = payload["spec"]["token"].as_str().unwrap_or("");
+                let username = if token == console_tok {
+                    "system:serviceaccount:local:console"
+                } else if token == seed_tok {
+                    "system:serviceaccount:local:seed"
+                } else if token == intruder_tok {
+                    "system:serviceaccount:local:intruder"
+                } else {
+                    return (
+                        axum::http::StatusCode::CREATED,
+                        axum::Json(serde_json::json!({
+                            "apiVersion": "authentication.k8s.io/v1",
+                            "kind": "TokenReview",
+                            "status": {
+                                "authenticated": false,
+                                "error": "unexpected token in test"
+                            }
+                        })),
+                    );
+                };
+                (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(serde_json::json!({
+                        "apiVersion": "authentication.k8s.io/v1",
+                        "kind": "TokenReview",
+                        "status": {
+                            "authenticated": true,
+                            "audiences": ["cloud-jj"],
+                            "user": { "username": username }
+                        }
+                    })),
+                )
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut cfg = K8sTokenReviewConfig::new(format!("http://{addr}"), "cloud-jj");
+    cfg.allowed_service_accounts = vec![
+        "local/console".to_string(),
+        "system:serviceaccount:local:seed".to_string(),
+    ];
+    let validator = K8sTokenReviewValidator::new(cfg).unwrap();
+
+    let console = validator.verify_detailed(&console_token).await.unwrap();
+    assert_eq!(
+        console.identity.subject,
+        "system:serviceaccount:local:console"
+    );
+    let seed = validator.verify_detailed(&seed_token).await.unwrap();
+    assert_eq!(seed.identity.subject, "system:serviceaccount:local:seed");
+    let intruder = validator.verify_detailed(&intruder_token).await;
+    assert_eq!(
+        intruder,
+        Err(VerifyError::InvalidCredential(
+            "Kubernetes ServiceAccount 'system:serviceaccount:local:intruder' is not in allowed service accounts"
+                .to_string()
+        ))
+    );
+    assert_eq!(review_requests.load(Ordering::SeqCst), 3);
+
+    // A repeat request with the same disallowed ServiceAccount token is served from the
+    // short-TTL negative cache without sending another outbound TokenReview.
+    let intruder_cached = validator.verify_detailed(&intruder_token).await;
+    assert_eq!(
+        intruder_cached,
+        Err(VerifyError::InvalidCredential(
+            "Kubernetes ServiceAccount is not in allowed service accounts".to_string()
+        ))
+    );
+    assert_eq!(review_requests.load(Ordering::SeqCst), 3);
+
+    // Default empty allowlist permits any authenticated ServiceAccount.
+    let open_validator = K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(
+        format!("http://{addr}"),
+        "cloud-jj",
+    ))
+    .unwrap();
+    let intruder_open = open_validator
+        .verify_detailed(&intruder_token)
+        .await
+        .unwrap();
+    assert_eq!(
+        intruder_open.identity.subject,
+        "system:serviceaccount:local:intruder"
+    );
 
     server.abort();
 }

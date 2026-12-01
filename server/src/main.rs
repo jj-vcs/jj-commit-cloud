@@ -465,6 +465,15 @@ struct Args {
     #[arg(long = "auth-k8s-sa-token-file", env = "JJ_CC_AUTH_K8S_SA_TOKEN_FILE")]
     auth_k8s_sa_token_file: Option<PathBuf>,
 
+    /// Optional comma-separated allowlist of Kubernetes ServiceAccounts (`<namespace>/<name>` or
+    /// `system:serviceaccount:<namespace>:<name>`) permitted via `TokenReview` (omit to allow any
+    /// authenticated ServiceAccount; empty or blank values fail closed)
+    #[arg(
+        long = "auth-k8s-allowed-service-accounts",
+        env = "JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS"
+    )]
+    auth_k8s_allowed_service_accounts: Option<Vec<String>>,
+
     /// Optional HTTP listen address for unauthenticated observability endpoints
     /// (`/healthz`, `/statz`, `/metrics`), e.g. `127.0.0.1:9090` (disabled when unset or blank)
     #[arg(long, env = "METRICS_LISTEN")]
@@ -521,6 +530,46 @@ fn build_reconcile_kill_switch(args: &Args) -> Result<ReconcileKillSwitch, Strin
         &args.reconcile_bypass_repos,
         &args.reconcile_quarantine_repos,
     )
+}
+
+fn parse_k8s_allowed_service_accounts(
+    raw_groups: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    let Some(groups) = raw_groups else {
+        return Ok(Vec::new());
+    };
+    if groups.is_empty() {
+        return Err(
+            "--auth-k8s-allowed-service-accounts (or JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS) \
+             must not be empty or whitespace; unset it to disable"
+                .to_string(),
+        );
+    }
+    let mut entries = Vec::new();
+    for group in groups {
+        if group.bytes().any(|b| b.is_ascii_control()) || group.chars().any(char::is_control) {
+            return Err("--auth-k8s-allowed-service-accounts (or \
+                 JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS) must not contain control characters"
+                .to_string());
+        }
+        if group.trim().is_empty() {
+            return Err("--auth-k8s-allowed-service-accounts (or \
+                 JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS) must not be empty or whitespace; \
+                 unset it to disable"
+                .to_string());
+        }
+        for segment in group.split(',') {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                return Err("--auth-k8s-allowed-service-accounts (or \
+                     JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS) must not contain empty or \
+                     whitespace entries"
+                    .to_string());
+            }
+            entries.push(trimmed.to_string());
+        }
+    }
+    Ok(entries)
 }
 
 fn resolve_blob_cache_capacity_bytes(
@@ -1195,6 +1244,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "--auth-k8s-sa-token-file",
         "JJ_CC_AUTH_K8S_SA_TOKEN_FILE",
     )?;
+    let k8s_allowed_service_accounts =
+        parse_k8s_allowed_service_accounts(args.auth_k8s_allowed_service_accounts.take())?;
     let k8s_config = match k8s_url {
         Some(url) => {
             let audience = k8s_aud.ok_or(
@@ -1206,10 +1257,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 audience,
                 ca_cert: k8s_ca_cert,
                 sa_token_file: k8s_sa_token_file,
+                allowed_service_accounts: k8s_allowed_service_accounts,
             })
         }
         None => {
-            if k8s_aud.is_some() || k8s_ca_cert.is_some() || k8s_sa_token_file.is_some() {
+            if k8s_aud.is_some()
+                || k8s_ca_cert.is_some()
+                || k8s_sa_token_file.is_some()
+                || !k8s_allowed_service_accounts.is_empty()
+            {
                 return Err(
                     "--auth-k8s-tokenreview-url (or JJ_CC_AUTH_K8S_TOKENREVIEW_URL) is required \
                      when Kubernetes TokenReview options are configured"
@@ -3252,5 +3308,68 @@ mod tests {
             .unwrap_err()
             .contains("--postgres-max-conns")
         );
+    }
+
+    #[test]
+    fn test_cli_k8s_allowed_service_accounts_fail_closed_and_repeated_flags() {
+        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        assert_eq!(default_args.auth_k8s_allowed_service_accounts, None);
+        assert!(
+            parse_k8s_allowed_service_accounts(default_args.auth_k8s_allowed_service_accounts)
+                .unwrap()
+                .is_empty()
+        );
+
+        let comma_args = Args::try_parse_from([
+            "jj-cc-server",
+            "--auth-k8s-allowed-service-accounts=local/console, system:serviceaccount:local:seed",
+        ])
+        .unwrap();
+        assert_eq!(
+            parse_k8s_allowed_service_accounts(comma_args.auth_k8s_allowed_service_accounts)
+                .unwrap(),
+            vec![
+                "local/console".to_string(),
+                "system:serviceaccount:local:seed".to_string(),
+            ]
+        );
+
+        let repeated_args = Args::try_parse_from([
+            "jj-cc-server",
+            "--auth-k8s-allowed-service-accounts=local/console",
+            "--auth-k8s-allowed-service-accounts=system:serviceaccount:local:seed,prod/worker",
+        ])
+        .unwrap();
+        assert_eq!(
+            parse_k8s_allowed_service_accounts(repeated_args.auth_k8s_allowed_service_accounts)
+                .unwrap(),
+            vec![
+                "local/console".to_string(),
+                "system:serviceaccount:local:seed".to_string(),
+                "prod/worker".to_string(),
+            ]
+        );
+
+        for bad in [
+            "",
+            "   ",
+            ",",
+            " , ",
+            "local/console,",
+            ",local/console",
+            "local/console,,local/seed",
+            "local/console, ,local/seed",
+            "local/console\n",
+            "local/console\r\n",
+        ] {
+            let arg = format!("--auth-k8s-allowed-service-accounts={bad}");
+            let parsed = Args::try_parse_from(["jj-cc-server", &arg]).unwrap();
+            assert!(
+                parse_k8s_allowed_service_accounts(parsed.auth_k8s_allowed_service_accounts)
+                    .is_err(),
+                "malformed allowlist {bad:?} must fail closed"
+            );
+        }
+        assert!(parse_k8s_allowed_service_accounts(Some(Vec::new())).is_err());
     }
 }
