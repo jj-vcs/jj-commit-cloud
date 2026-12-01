@@ -262,6 +262,7 @@ fn sanitize_server_env_marks_all_server_vars_removed() {
         "JJ_CC_AUTH_K8S_TOKENREVIEW_AUD",
         "JJ_CC_AUTH_K8S_CA_CERT",
         "JJ_CC_AUTH_K8S_SA_TOKEN_FILE",
+        "JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS",
         "METRICS_LISTEN",
         "K_SERVICE",
         "RECONCILE_BYPASS_REPOS",
