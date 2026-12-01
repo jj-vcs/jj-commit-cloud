@@ -1,0 +1,4 @@
+# Shell scripts and the Dockerfile run inside Linux containers, so keep LF line
+# endings on every checkout, including Git for Windows with core.autocrlf=true.
+*.sh text eol=lf
+Dockerfile text eol=lf
