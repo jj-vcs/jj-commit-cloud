@@ -16,6 +16,8 @@ use cc_common::backend::backend_service_client::BackendServiceClient;
 use cc_common::backend::{ReadFileRequest, RegisterRepositoryRequest, WriteFileRequest};
 use cc_common::op_store::GetOpHeadsRequest;
 use cc_common::op_store::op_store_service_client::OpStoreServiceClient;
+use cc_common::server_info::GetServerInfoRequest;
+use cc_common::server_info::server_info_service_client::ServerInfoServiceClient;
 use cc_common::workspace::ListWorkspacesRequest;
 use cc_common::workspace::workspace_service_client::WorkspaceServiceClient;
 use tonic::{Code, Request};
@@ -69,6 +71,7 @@ async fn test_server_bearer_auth_enforces_tokens_while_keeping_health_open() {
         "commit_cloud.backend.BackendService",
         "commit_cloud.op_store.OpStoreService",
         "commit_cloud.workspace.WorkspaceService",
+        "commit_cloud.server_info.ServerInfoService",
     ] {
         let health_res = health
             .check(HealthCheckRequest {
@@ -894,4 +897,23 @@ async fn test_server_exits_cleanly_on_sigterm() {
         status.success(),
         "server should exit with status 0, got {status}"
     );
+}
+
+/// The deploy pipeline checks which commit a host serves before it holds client
+/// credentials, so the version call must answer without a Bearer token.
+#[tokio::test]
+async fn test_get_server_info_reports_build_commit_without_auth() {
+    let server =
+        testutils::spawn_server_with_env(&[("JJ_CC_SERVER_AUTH_TOKEN", "secret-token")], &[]).await;
+    let mut client = ServerInfoServiceClient::connect(server.url().to_string())
+        .await
+        .expect("connect succeeded");
+
+    let reply = client
+        .get_server_info(Request::new(GetServerInfoRequest {}))
+        .await
+        .expect("GetServerInfo should succeed without an auth token")
+        .into_inner();
+
+    assert_eq!(reply.build_commit, testutils::TEST_BUILD_COMMIT);
 }

@@ -17,6 +17,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+/// Commit id compiled into the jj-cc-server binary that tests spawn.
+const TEST_BUILD_COMMIT: &str = "7e57b17d0000000000000000000000000000c0de";
+
 fn main() {
     println!("cargo:rerun-if-changed=../server/src/");
     println!("cargo:rerun-if-changed=../server/Cargo.toml");
@@ -59,6 +62,10 @@ fn main() {
         cmd.arg("--release");
     }
     cmd.env("CARGO_TARGET_DIR", &server_target_dir);
+    // Stamp a fixed commit id so tests can check GetServerInfo end to end; it also
+    // keeps a JJ_CC_BUILD_COMMIT from the caller's shell out of the helper binaries.
+    cmd.env("JJ_CC_BUILD_COMMIT", TEST_BUILD_COMMIT);
+    println!("cargo:rustc-env=TESTUTILS_BUILD_COMMIT={TEST_BUILD_COMMIT}");
     // `cargo clippy` runs build scripts with clippy-driver as the rustc wrapper; the nested
     // build must compile the helper binaries with plain rustc.
     for var in ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CLIPPY_ARGS"] {

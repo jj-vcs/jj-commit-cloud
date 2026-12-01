@@ -25,7 +25,8 @@
 //! Loads optional Bearer tokens from `--auth-token` / `--auth-token-file`, scrubs raw
 //! secret buffers after building [`BearerAuthInterceptor`], fails closed on empty token
 //! specs or unauthenticated non-loopback binds (unless `--allow-unauthenticated`), and
-//! exposes gRPC health probes unauthenticated for readiness checks.
+//! exposes gRPC health probes and `ServerInfoService` unauthenticated for readiness
+//! and deploy-version checks.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use cc_common::backend::backend_service_server::BackendServiceServer;
 use cc_common::op_store::op_store_service_server::OpStoreServiceServer;
+use cc_common::server_info::server_info_service_server::ServerInfoServiceServer;
 use cc_common::workspace::workspace_service_server::WorkspaceServiceServer;
 use jj_commit_cloud_server::auth::{
     BearerAuthInterceptor, load_tokens_from_file, resolve_listen_addrs, scrub_tokens,
@@ -48,6 +50,7 @@ use jj_commit_cloud_server::backend::{
     DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
 };
 use jj_commit_cloud_server::op_store::CommitCloudOpStoreService;
+use jj_commit_cloud_server::server_info::{self, CommitCloudServerInfoService};
 use jj_commit_cloud_server::store::gcsblob::{normalize_bucket_identifiers, validate_gcs_endpoint};
 use jj_commit_cloud_server::store::{
     BlobStore, CompositeStore, CompositeStoreConfig, GcsBlobStore, GcsConnectConfig,
@@ -818,9 +821,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     health_reporter
         .set_serving::<WorkspaceServiceServer<CommitCloudWorkspaceService>>()
         .await;
+    health_reporter
+        .set_serving::<ServerInfoServiceServer<CommitCloudServerInfoService>>()
+        .await;
 
     let listener = tokio::net::TcpListener::bind(listen_addrs.as_slice()).await?;
     let local_addr = listener.local_addr()?;
+    info!("jj-cc-server build commit: {}", server_info::BUILD_COMMIT);
     info!("jj-cc-server listening on {}", local_addr);
 
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
@@ -840,6 +847,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Server::builder()
         .http2_max_header_list_size(64 * 1024)
         .add_service(health_service)
+        .add_service(ServerInfoServiceServer::new(
+            CommitCloudServerInfoService::default(),
+        ))
         .add_service(tonic::service::interceptor::InterceptedService::new(
             BackendServiceServer::new(backend_service)
                 .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
