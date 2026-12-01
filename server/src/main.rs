@@ -508,6 +508,12 @@ struct Args {
         default_value_t = DEFAULT_STREAM_RPC_TIMEOUT_SECS
     )]
     default_stream_rpc_timeout_secs: u64,
+
+    /// Apply metadata store schema migrations idempotently and exit 0 without binding gRPC/HTTP
+    /// listeners, preparing `--spill-dir`, or connecting to a blob store (for Kubernetes
+    /// migration Jobs)
+    #[arg(long, env = "MIGRATE_ONLY", default_value_t = false)]
+    migrate_only: bool,
 }
 
 fn build_reconcile_kill_switch(args: &Args) -> Result<ReconcileKillSwitch, String> {
@@ -873,6 +879,129 @@ where
     false
 }
 
+fn clean_opt_preserve_ctrl(opt: Option<String>) -> Option<String> {
+    opt.and_then(|raw| {
+        if raw.bytes().any(|b| b.is_ascii_control()) {
+            Some(raw)
+        } else {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    })
+}
+
+fn require_non_blank_path(
+    opt: Option<PathBuf>,
+    flag: &str,
+    env_var: &str,
+) -> Result<Option<PathBuf>, String> {
+    match opt {
+        None => Ok(None),
+        Some(path) => {
+            if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+                Err(format!(
+                    "{flag} (or {env_var}) must not be empty or whitespace; unset it to disable"
+                ))
+            } else {
+                Ok(Some(path))
+            }
+        }
+    }
+}
+
+fn resolve_postgres_url_and_max_conns(
+    postgres_url_arg: Option<String>,
+    database_url_env: Option<String>,
+    postgres_max_conns: usize,
+) -> Result<String, String> {
+    let url = clean_opt_preserve_ctrl(postgres_url_arg)
+        .or_else(|| clean_opt_preserve_ctrl(database_url_env))
+        .ok_or(
+            "--postgres-url (or POSTGRES_URL / DATABASE_URL) is required when \
+             --store-type=postgres",
+        )?;
+    if postgres_max_conns == 0 {
+        return Err("--postgres-max-conns must be greater than 0".to_string());
+    }
+    Ok(url)
+}
+
+async fn run_migrate_only(args: &mut Args) -> Result<(), Box<dyn std::error::Error>> {
+    let default_data_dir = default_server_data_dir();
+    match args.store_type {
+        StoreType::Memory => {
+            return Err(
+                "--migrate-only requires a persistent --store-type (sqlite, postgres, or spanner); \
+                 refusing no-op migration on memory store"
+                    .into(),
+            );
+        }
+        StoreType::Sqlite => {
+            let path = args
+                .sqlite_path
+                .clone()
+                .unwrap_or_else(|| default_data_dir.join("commit_cloud.db"));
+            if path == Path::new(":memory:") {
+                return Err(
+                    "--migrate-only requires a file-backed SQLite database; refusing no-op \
+                     migration on ':memory:'"
+                        .into(),
+                );
+            }
+            info!(
+                "--migrate-only: applying SQLite schema at {}",
+                path.display()
+            );
+            let _ = SqliteMetadataStore::open(&path)?;
+            info!("SQLite schema migrations applied");
+        }
+        StoreType::Postgres => {
+            let ca_cert = require_non_blank_path(
+                args.postgres_ca_cert.take(),
+                "--postgres-ca-cert",
+                "POSTGRES_CA_CERT",
+            )?;
+            let url = resolve_postgres_url_and_max_conns(
+                args.postgres_url.take(),
+                std::env::var("DATABASE_URL").ok(),
+                args.postgres_max_conns,
+            )?;
+            info!("--migrate-only: applying PostgreSQL schema migrations");
+            let cfg = PostgresConnectConfig {
+                url,
+                max_conns: 1,
+                auto_migrate: true,
+                ca_cert,
+                tx_retries: None,
+            };
+            let _ = PostgresMetadataStore::connect(&cfg).await?;
+            info!("PostgreSQL schema migrations applied");
+        }
+        StoreType::Spanner => {
+            let database = args.spanner_database.clone().ok_or(
+                "--spanner-database (or SPANNER_DATABASE) is required when --store-type=spanner",
+            )?;
+            let emulator_host_env = std::env::var("SPANNER_EMULATOR_HOST").ok();
+            let emulator_rest_host_env = std::env::var("SPANNER_EMULATOR_REST_HOST").ok();
+            let mut cfg = build_spanner_connect_config(
+                args,
+                database.clone(),
+                emulator_host_env.as_deref(),
+                emulator_rest_host_env.as_deref(),
+            )?;
+            cfg.auto_migrate = true;
+            info!("--migrate-only: applying Cloud Spanner schema migrations for '{database}'");
+            let _ = SpannerMetadataStore::connect(&cfg).await?;
+            info!("Cloud Spanner schema migrations applied");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
@@ -899,6 +1028,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     args.sqlite_path = args
         .sqlite_path
         .filter(|p| !p.as_os_str().is_empty() && p.to_str().is_none_or(|s| !s.trim().is_empty()));
+    args.spanner_database = args
+        .spanner_database
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if args.migrate_only {
+        return run_migrate_only(&mut args).await;
+    }
     args.blob_path = args
         .blob_path
         .filter(|p| !p.as_os_str().is_empty() && p.to_str().is_none_or(|s| !s.trim().is_empty()));
@@ -910,10 +1046,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     args.blob_location_id = args
         .blob_location_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    args.spanner_database = args
-        .spanner_database
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let metrics_listen_addr: Option<std::net::SocketAddr> = args
@@ -988,24 +1120,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     ))
                 } else {
                     Ok(Some(trimmed.to_string()))
-                }
-            }
-        }
-    };
-    let require_non_blank_path = |opt: Option<PathBuf>,
-                                  flag: &str,
-                                  env_var: &str|
-     -> Result<Option<PathBuf>, String> {
-        match opt {
-            None => Ok(None),
-            Some(path) => {
-                if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty())
-                {
-                    Err(format!(
-                        "{flag} (or {env_var}) must not be empty or whitespace; unset it to disable"
-                    ))
-                } else {
-                    Ok(Some(path))
                 }
             }
         }
@@ -1144,40 +1258,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let default_data_dir = default_server_data_dir();
-    let clean_opt_preserve_ctrl = |opt: Option<String>| -> Option<String> {
-        opt.and_then(|raw| {
-            if raw.bytes().any(|b| b.is_ascii_control()) {
-                Some(raw)
-            } else {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            }
-        })
-    };
 
     let resolved_sqlite_path = args
         .sqlite_path
         .clone()
         .unwrap_or_else(|| default_data_dir.join("commit_cloud.db"));
-    let postgres_url = clean_opt_preserve_ctrl(args.postgres_url.take())
-        .or_else(|| clean_opt_preserve_ctrl(std::env::var("DATABASE_URL").ok()));
-    let postgres_ca_cert = match args.postgres_ca_cert.take() {
-        None => None,
-        Some(path) => {
-            if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
-                return Err(
-                    "--postgres-ca-cert (or POSTGRES_CA_CERT) must not be empty or whitespace; \
-                     unset it to disable"
-                        .into(),
-                );
-            }
-            Some(path)
-        }
-    };
+    let postgres_ca_cert = require_non_blank_path(
+        args.postgres_ca_cert.take(),
+        "--postgres-ca-cert",
+        "POSTGRES_CA_CERT",
+    )?;
     let gcs_bucket = clean_opt_preserve_ctrl(args.gcs_bucket.clone());
     let s3_bucket = clean_opt_preserve_ctrl(args.s3_bucket.take());
     let s3_endpoint = clean_opt_preserve_ctrl(args.s3_endpoint.take());
@@ -1209,13 +1299,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let postgres_config_url = if args.store_type == StoreType::Postgres {
-        let url = postgres_url.ok_or(
-            "--postgres-url (or POSTGRES_URL / DATABASE_URL) is required when \
-             --store-type=postgres",
+        let url = resolve_postgres_url_and_max_conns(
+            args.postgres_url.take(),
+            std::env::var("DATABASE_URL").ok(),
+            args.postgres_max_conns,
         )?;
-        if args.postgres_max_conns == 0 {
-            return Err("--postgres-max-conns must be greater than 0".into());
-        }
         if args.blob_store.is_none() && !has_gcs_bucket && !has_s3_bucket && !has_blob_path {
             return Err(
                 "--store-type=postgres requires an explicit blob store: set \
@@ -3131,5 +3219,38 @@ mod tests {
         .unwrap();
         assert_eq!(disabled_args.default_rpc_timeout_secs, 0);
         assert_eq!(disabled_args.default_stream_rpc_timeout_secs, 0);
+    }
+
+    #[test]
+    fn test_cli_migrate_only_flag_and_postgres_validation_helper() {
+        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        assert!(!default_args.migrate_only);
+
+        let migrate_args = Args::try_parse_from(["jj-cc-server", "--migrate-only"]).unwrap();
+        assert!(migrate_args.migrate_only);
+
+        assert_eq!(
+            resolve_postgres_url_and_max_conns(
+                None,
+                Some("postgres://127.0.0.1:5432/jj".to_string()),
+                16,
+            )
+            .unwrap(),
+            "postgres://127.0.0.1:5432/jj"
+        );
+        assert!(
+            resolve_postgres_url_and_max_conns(None, None, 16)
+                .unwrap_err()
+                .contains("--postgres-url")
+        );
+        assert!(
+            resolve_postgres_url_and_max_conns(
+                Some("postgres://127.0.0.1:5432/jj".to_string()),
+                None,
+                0,
+            )
+            .unwrap_err()
+            .contains("--postgres-max-conns")
+        );
     }
 }
