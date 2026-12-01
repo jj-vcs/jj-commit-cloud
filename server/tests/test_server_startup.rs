@@ -1778,3 +1778,305 @@ fn test_server_cloud_run_rejects_sqlite_and_local_blobs_fail_closed() {
         "shared Postgres + S3 should pass K_SERVICE storage guard, got: {shared_stderr}"
     );
 }
+
+#[test]
+fn test_migrate_only_sqlite_skips_spill_blob_auth_and_is_idempotent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("migrate_only.db");
+    let db_path_str = db_path.to_str().expect("valid UTF-8 db path");
+
+    // Create a regular file as the parent of SPILL_DIR so `prepare_spill_dir` would deterministically
+    // fail with ENOTDIR (even if running as root) if `--migrate-only` attempted to prepare it.
+    let spill_blocker = dir.path().join("spill-not-a-dir");
+    std::fs::write(&spill_blocker, b"not a directory").expect("write spill blocker file");
+    let unwritable_spill_dir = spill_blocker.join("spills");
+    let unwritable_spill_str = unwritable_spill_dir
+        .to_str()
+        .expect("valid UTF-8 spill path");
+
+    // Kubernetes migration Jobs inherit non-loopback HOST, METRICS_LISTEN, and SPILL_DIR without
+    // auth tokens, a spill PVC, or blob-store credentials; --migrate-only must skip all of those,
+    // apply the SQLite schema, and exit 0.
+    let shared_env = [
+        ("METRICS_LISTEN", "0.0.0.0:50052"),
+        ("SPILL_DIR", unwritable_spill_str),
+        ("K_SERVICE", "jj-cc-server"),
+    ];
+    let out1 = run_server_cli(
+        &shared_env,
+        &[
+            "--migrate-only",
+            "--host=0.0.0.0",
+            "--store-type=sqlite",
+            "--sqlite-path",
+            db_path_str,
+        ],
+    );
+    assert!(
+        out1.status.success(),
+        "first jj-cc-server --migrate-only failed: stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(
+        db_path.exists(),
+        "expected SQLite DB to be initialized at {}",
+        db_path.display()
+    );
+    assert!(
+        !unwritable_spill_dir.exists(),
+        "--migrate-only must not create SPILL_DIR"
+    );
+    let mut sibling_blobs = db_path.as_os_str().to_os_string();
+    sibling_blobs.push(".blobs");
+    assert!(
+        !std::path::PathBuf::from(sibling_blobs).exists(),
+        "--migrate-only must not initialize local blob storage"
+    );
+
+    // Verify core schema tables were actually created.
+    let conn =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open migrated SQLite DB read-only");
+    for table in [
+        "projects",
+        "repositories",
+        "commits",
+        "operations",
+        "workspaces",
+    ] {
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .ok();
+        assert_eq!(
+            found.as_deref(),
+            Some(table),
+            "expected SQLite table '{table}' to exist after --migrate-only"
+        );
+    }
+    drop(conn);
+
+    // Running --migrate-only a second time on the already-migrated DB is idempotent.
+    let out2 = run_server_cli(
+        &shared_env,
+        &[
+            "--migrate-only",
+            "--host=0.0.0.0",
+            "--store-type=sqlite",
+            "--sqlite-path",
+            db_path_str,
+        ],
+    );
+    assert!(
+        out2.status.success(),
+        "second jj-cc-server --migrate-only failed: stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // `MIGRATE_ONLY=true` env var works identically to `--migrate-only`.
+    let env_db_path = dir.path().join("migrate_only_env.db");
+    let env_db_path_str = env_db_path.to_str().expect("valid UTF-8 env db path");
+    let env_out = run_server_cli(
+        &[
+            ("MIGRATE_ONLY", "true"),
+            ("METRICS_LISTEN", "0.0.0.0:50052"),
+            ("SPILL_DIR", unwritable_spill_str),
+        ],
+        &[
+            "--host=0.0.0.0",
+            "--store-type=sqlite",
+            "--sqlite-path",
+            env_db_path_str,
+        ],
+    );
+    assert!(
+        env_out.status.success(),
+        "MIGRATE_ONLY=true failed: stderr={}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    assert!(
+        env_db_path.exists(),
+        "expected SQLite DB to be initialized via MIGRATE_ONLY=true at {}",
+        env_db_path.display()
+    );
+    let env_conn = rusqlite::Connection::open_with_flags(
+        &env_db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open env-migrated SQLite DB read-only");
+    let env_repos: Option<String> = env_conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'repositories'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    assert_eq!(env_repos.as_deref(), Some("repositories"));
+
+    // `--help` documents `--migrate-only` and `MIGRATE_ONLY`.
+    let help = run_server_cli(&[], &["--help"]);
+    assert!(help.status.success());
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_stdout.contains("--migrate-only") && help_stdout.contains("MIGRATE_ONLY"),
+        "--help missing --migrate-only / MIGRATE_ONLY: {help_stdout}"
+    );
+}
+
+#[test]
+fn test_migrate_only_fails_closed_on_memory_and_invalid_backend_configs() {
+    // Default `--store-type` (memory) and explicit `--store-type=memory` must fail closed
+    // so a misconfigured migration Job with unset STORE_TYPE never silently exits 0.
+    for (env_vars, args, label) in [
+        (&[][..], &["--migrate-only"][..], "default memory via CLI"),
+        (
+            &[][..],
+            &["--migrate-only", "--store-type=memory"][..],
+            "explicit memory via CLI",
+        ),
+        (
+            &[("MIGRATE_ONLY", "true")][..],
+            &[][..],
+            "default memory via MIGRATE_ONLY=true",
+        ),
+    ] {
+        let out = run_server_cli(env_vars, args);
+        assert!(
+            !out.status.success(),
+            "--migrate-only on memory ({label}) must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--migrate-only") && stderr.contains("memory"),
+            "unexpected stderr for {label}: {stderr}"
+        );
+    }
+
+    // In-memory SQLite (`:memory:`) also fails closed under `--migrate-only`.
+    let sqlite_mem = run_server_cli(
+        &[],
+        &[
+            "--migrate-only",
+            "--store-type=sqlite",
+            "--sqlite-path=:memory:",
+        ],
+    );
+    assert!(
+        !sqlite_mem.status.success(),
+        "--migrate-only with --sqlite-path=:memory: must fail closed"
+    );
+    let sqlite_mem_stderr = String::from_utf8_lossy(&sqlite_mem.stderr);
+    assert!(
+        sqlite_mem_stderr.contains(":memory:"),
+        "unexpected stderr for sqlite :memory:: {sqlite_mem_stderr}"
+    );
+
+    // Postgres: missing URL fails fast cleanly.
+    let pg_no_url = run_server_cli(&[], &["--migrate-only", "--store-type=postgres"]);
+    assert!(!pg_no_url.status.success());
+    let pg_no_url_stderr = String::from_utf8_lossy(&pg_no_url.stderr);
+    assert!(
+        pg_no_url_stderr.contains("--postgres-url"),
+        "unexpected stderr for postgres missing URL: {pg_no_url_stderr}"
+    );
+
+    // Postgres: `--postgres-max-conns=0` fails fast cleanly instead of clamping.
+    let pg_zero_conns = run_server_cli(
+        &[],
+        &[
+            "--migrate-only",
+            "--store-type=postgres",
+            "--postgres-url=postgres://127.0.0.1:1/commit_cloud",
+            "--postgres-max-conns=0",
+        ],
+    );
+    assert!(!pg_zero_conns.status.success());
+    let pg_zero_conns_stderr = String::from_utf8_lossy(&pg_zero_conns.stderr);
+    assert!(
+        pg_zero_conns_stderr.contains("--postgres-max-conns"),
+        "unexpected stderr for postgres max_conns=0: {pg_zero_conns_stderr}"
+    );
+
+    // Postgres: blank `POSTGRES_CA_CERT` and contradictory `sslmode=disable` + `--postgres-ca-cert`
+    // fail closed without leaking passwords.
+    let pg_blank_ca = run_server_cli(
+        &[
+            ("POSTGRES_URL", "postgres://127.0.0.1:1/commit_cloud"),
+            ("POSTGRES_CA_CERT", "   "),
+        ],
+        &["--migrate-only", "--store-type=postgres"],
+    );
+    assert!(!pg_blank_ca.status.success());
+    let pg_blank_ca_stderr = String::from_utf8_lossy(&pg_blank_ca.stderr);
+    assert!(
+        pg_blank_ca_stderr.contains("--postgres-ca-cert"),
+        "unexpected stderr for blank POSTGRES_CA_CERT: {pg_blank_ca_stderr}"
+    );
+
+    let pg_bad_tls = run_server_cli(
+        &[(
+            "POSTGRES_URL",
+            "postgres://u:pg-migrate-secret@127.0.0.1:1/db?sslmode=disable",
+        )],
+        &[
+            "--migrate-only",
+            "--store-type=postgres",
+            "--postgres-ca-cert=/nonexistent/ca.pem",
+        ],
+    );
+    assert!(!pg_bad_tls.status.success());
+    let pg_bad_tls_stderr = String::from_utf8_lossy(&pg_bad_tls.stderr);
+    assert!(
+        pg_bad_tls_stderr.contains("--postgres-ca-cert") && pg_bad_tls_stderr.contains("disable"),
+        "unexpected stderr for postgres bad TLS: {pg_bad_tls_stderr}"
+    );
+    assert!(
+        !pg_bad_tls_stderr.contains("pg-migrate-secret"),
+        "stderr leaked password: {pg_bad_tls_stderr}"
+    );
+
+    // Spanner: missing `--spanner-database`, malformed resource path (missing project segment),
+    // and `--spanner-emulator` without an endpoint all fail fast cleanly.
+    let spanner_no_db = run_server_cli(&[], &["--migrate-only", "--store-type=spanner"]);
+    assert!(!spanner_no_db.status.success());
+    let spanner_no_db_stderr = String::from_utf8_lossy(&spanner_no_db.stderr);
+    assert!(
+        spanner_no_db_stderr.contains("--spanner-database"),
+        "unexpected stderr for spanner missing database: {spanner_no_db_stderr}"
+    );
+
+    let spanner_missing_project = run_server_cli(
+        &[],
+        &[
+            "--migrate-only",
+            "--store-type=spanner",
+            "--spanner-database=projects//instances/i/databases/d",
+        ],
+    );
+    assert!(!spanner_missing_project.status.success());
+    let spanner_missing_project_stderr = String::from_utf8_lossy(&spanner_missing_project.stderr);
+    assert!(
+        spanner_missing_project_stderr.contains("invalid Spanner database path"),
+        "unexpected stderr for spanner missing project: {spanner_missing_project_stderr}"
+    );
+
+    let spanner_emu_no_ep = run_server_cli(
+        &[],
+        &[
+            "--migrate-only",
+            "--store-type=spanner",
+            "--spanner-database=projects/p/instances/i/databases/d",
+            "--spanner-emulator",
+        ],
+    );
+    assert!(!spanner_emu_no_ep.status.success());
+    let spanner_emu_no_ep_stderr = String::from_utf8_lossy(&spanner_emu_no_ep.stderr);
+    assert!(
+        spanner_emu_no_ep_stderr.contains("--spanner-endpoint")
+            && spanner_emu_no_ep_stderr.contains("SPANNER_EMULATOR_HOST"),
+        "unexpected stderr for spanner emulator without endpoint: {spanner_emu_no_ep_stderr}"
+    );
+}

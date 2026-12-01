@@ -295,6 +295,7 @@ pub const SANITIZED_SERVER_ENV_VARS: &[&str] = &[
     "RECONCILE_QUARANTINE_REPOS",
     "DEFAULT_RPC_TIMEOUT_SECS",
     "DEFAULT_STREAM_RPC_TIMEOUT_SECS",
+    "MIGRATE_ONLY",
 ];
 
 enum StdoutStartupError {
@@ -1205,6 +1206,7 @@ mod tests {
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"RECONCILE_QUARANTINE_REPOS"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"DEFAULT_RPC_TIMEOUT_SECS"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"DEFAULT_STREAM_RPC_TIMEOUT_SECS"));
+        assert!(SANITIZED_SERVER_ENV_VARS.contains(&"MIGRATE_ONLY"));
     }
 
     #[tokio::test]

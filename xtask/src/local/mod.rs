@@ -113,6 +113,7 @@ pub const SERVER_SANITIZED_ENV_VARS: &[&str] = &[
     "RECONCILE_QUARANTINE_REPOS",
     "DEFAULT_RPC_TIMEOUT_SECS",
     "DEFAULT_STREAM_RPC_TIMEOUT_SECS",
+    "MIGRATE_ONLY",
 ];
 
 fn sanitize_server_env(cmd: &mut Command) {
