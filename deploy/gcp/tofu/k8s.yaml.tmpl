@@ -1,0 +1,151 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Kubernetes manifest template for deploy/gcp/tofu/up.sh on GKE Autopilot.
+# Mirrors deploy/k8s/gcp/gke.yaml, replacing the static Kubernetes Secret with GKE's managed
+# Secret Manager CSI add-on (`secrets-store-gke.csi.k8s.io`) so the bearer token never enters
+# OpenTofu state or Kubernetes etcd.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: __K8S_NAMESPACE__
+  labels:
+    app: jj-commit-cloud
+    setup: __K8S_NAMESPACE__
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: __K8S_SERVICE_ACCOUNT__
+  namespace: __K8S_NAMESPACE__
+  annotations:
+    iam.gke.io/gcp-service-account: "__SERVER_SERVICE_ACCOUNT__"
+---
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: jj-cc-auth-token
+  namespace: __K8S_NAMESPACE__
+spec:
+  provider: gke
+  parameters:
+    secrets: |
+      - resourceName: "projects/__PROJECT__/secrets/__AUTH_TOKEN_SECRET__/versions/latest"
+        path: "token"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jj-cc-server
+  namespace: __K8S_NAMESPACE__
+  labels:
+    app: jj-cc-server
+spec:
+  replicas: __REPLICAS__
+  selector:
+    matchLabels:
+      app: jj-cc-server
+  template:
+    metadata:
+      labels:
+        app: jj-cc-server
+    spec:
+      serviceAccountName: __K8S_SERVICE_ACCOUNT__
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: jj-cc-server
+          image: "__IMAGE_URI__"
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: HOST
+              value: "0.0.0.0"
+            - name: PORT
+              value: "8080"
+            - name: JJ_CC_SERVER_AUTH_TOKEN_FILE
+              value: "/run/secrets/jj-cc/token"
+            - name: STORE_TYPE
+              value: "spanner"
+            - name: SPANNER_DATABASE
+              value: "__SPANNER_DATABASE_URI__"
+            - name: BLOB_STORE
+              value: "gcs"
+            - name: GCS_BUCKET
+              value: "__GCS_BUCKET__"
+            - name: SPILL_DIR
+              value: "/tmp"
+            - name: STREAM_SPILL_BUDGET_MB
+              value: "1536"
+          volumeMounts:
+            - name: auth-token
+              mountPath: /run/secrets/jj-cc
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          ports:
+            - name: grpc
+              containerPort: 8080
+          readinessProbe:
+            grpc:
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            grpc:
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+              ephemeral-storage: "2560Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+              ephemeral-storage: "2560Mi"
+      volumes:
+        - name: auth-token
+          csi:
+            driver: secrets-store-gke.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: "jj-cc-auth-token"
+        - name: tmp
+          emptyDir:
+            sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jj-cc-server
+  namespace: __K8S_NAMESPACE__
+spec:
+  type: ClusterIP
+  selector:
+    app: jj-cc-server
+  ports:
+    - name: grpc
+      port: 8080
+      targetPort: 8080
