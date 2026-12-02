@@ -4,10 +4,10 @@
 
 One stateless, native-Rust server (jj-server) built over `jj_lib` serves all three client environments. The CLI links `jj_lib` directly through upstream storage traits, while repository authority, mutable head updates, and ordering stay on jj-server.
 
-* Workstations can opt into a per-user caching daemon (jj-server-daemon). Ephemeral containers and CI runners connect directly without a daemon. Thin clients, cloud IDEs, and headless services use the high-level `jj_server.v1.Workspaces` and `jj_server.v1.Admin` action API.
-* Milestone 1 ships the unified CLI with direct daemonless mode as the default, the stateless server (including in-process `jj_lib` high-level workspace actions with stateless `inline_changes`), and a synchronous write-through daemon over Unix domain socket gRPC with bounded L1 RAM and optional owner-only L2 SSD caches.
+* Workstations can opt into a per-user caching daemon (jj-server-daemon). Ephemeral containers and CI runners connect directly without a daemon, either with the full `jj_lib`-linked CLI or with the standalone thin workspace action client (jj-server-thin). Cloud IDEs and headless services talk to the `jj_server.v1.Workspaces` and `jj_server.v1.Admin` action API on jj-server.
+* Milestone 1 ships the unified CLI with direct daemonless mode as the default, the stateless server (including in-process `jj_lib` high-level workspace actions with stateless `inline_changes`), the standalone thin action client (jj-server-thin), and a synchronous write-through daemon over Unix domain socket gRPC with bounded L1 RAM and optional owner-only L2 SSD caches.
 * Milestone 2+ removes the legacy `WriteChanges` and `min_seq` wire-compatibility fields once demo callers move to stateless `inline_changes`, and adds narrow domain read endpoints with push invalidation, an optional unproven fail-open shared server read cache, and a measurement-gated asynchronous daemon work log.
-* JJ Server rejects whole-command PTY proxies, typed gRPC command-delegation forks, authoritative daemon databases, VFS magic control files, C++ FFI server hosting, Milestone 1 async write queues, and cross-RPC request state such as sequence numbers or in-memory write buffers.
+* JJ Server rejects whole-command PTY proxies, typed gRPC command-delegation forks of the jj CLI, authoritative daemon databases, VFS magic control files, C++ FFI server hosting, Milestone 1 async write queues, and cross-RPC request state such as sequence numbers or in-memory write buffers.
 
 ## Context and Constraints
 
@@ -42,11 +42,11 @@ flowchart TD
     end
 
     Sandbox("Ephemeral Container /<br/>Direct CLI Mode"):::client
-    Ide("Cloud IDE /<br/>Headless Service"):::companion
+    Thin("jj-server-thin / Cloud IDE /<br/>Headless Service"):::companion
 
     subgraph Server["jj-server"]
         StoreApi("Low-Level Storage API<br/>Batched Store RPCs"):::server
-        ActionApi("High-Level Action API<br/>Workspaces & Admin"):::server
+        ActionApi("Workspace Action API<br/>jj_server.v1.Workspaces & Admin"):::server
     end
 
     subgraph Data["Backing Stores"]
@@ -57,7 +57,7 @@ flowchart TD
     Daemon -->|"HTTP/2 gRPC"| StoreApi
     Cli -.->|"Direct / Fallback"| StoreApi
     Sandbox -->|"Direct gRPC"| StoreApi
-    Ide -->|"gRPC"| ActionApi
+    Thin -->|"HTTP/2 gRPC"| ActionApi
     StoreApi --> Meta
     StoreApi --> Blob
     ActionApi --> Meta
@@ -104,9 +104,13 @@ Keying immutable blobs and trees by project and content hash lets the CLI, daemo
 
 Ephemeral containers and CI runners execute short in-cluster bursts where daemon supervision adds lifecycle overhead for negligible latency gain. Direct daemonless mode is the Milestone 1 default on `main` (`JJ_SERVER_USE_DAEMON=0` or `jj server daemon disable`), trading warm local caches, persistent sessions, and push invalidations for zero daemon overhead, while workstations opt in via `JJ_SERVER_USE_DAEMON=1` or `jj server daemon enable`.
 
-### High-Level Server Actions
+### High-Level Server Actions and Thin Action Client
 
-Cloud IDEs, thin clients, review platforms, and headless services lack local checkouts. Stateless jj-server embeds `jj_lib` through in-process adapters to expose a high-level action API (`jj_server.v1.Workspaces` and `Admin`: open, describe, new, commit, edit, rebase, squash, abandon, restore, bookmark, merge, query, checkout, close) over the same storage coordinator and schema, avoiding sticky user affinity and failover deadlocks. `RunActions` and `Query` accept stateless `inline_changes` (referencing pre-uploaded `BackendService` blobs by `file_id` for large files) so edits need no cross-RPC staging state; legacy `WriteChanges` and `min_seq` fields return `UNIMPLEMENTED` on stateless replicas and are scheduled for removal in Milestone 2+. Planned Milestone 2+ additions add a durable DB-backed action queue for long-running work, narrow domain read RPCs with push invalidation (see [Oplog Reconciliation](oplog-reconciliation.md)), variable-size client caches, and server-side client version and rate-limit circuit breakers rather than monolithic aggregation RPCs.
+Cloud IDEs, coding-agent sandboxes, review platforms, and headless services often avoid linking `jj_lib` locally or holding local `.jj/` checkouts. Stateless jj-server embeds `jj_lib` through in-process adapters to expose the `jj_server.v1.Workspaces` and `Admin` action API (`OpenWorkspace`, `WriteChanges`, `RunActions`, `Query`, `Checkout`, `CloseWorkspace`, `ReadTree`, `ReadBlob`, and repository admin RPCs) over the same storage coordinator and schema, avoiding sticky user affinity and failover deadlocks. `RunActions` and `Query` accept stateless `inline_changes` (referencing pre-uploaded `BackendService` blobs by `file_id` for large files) so edits need no cross-RPC staging state; legacy `WriteChanges` and `min_seq` fields return `UNIMPLEMENTED` on stateless replicas and are scheduled for removal in Milestone 2+.
+
+To serve headless and agent environments without turning the jj CLI into a typed gRPC command-delegation fork, JJ Server ships a separate binary, [jj-server-thin](../../thin/), that links no `jj_lib` code and exposes a focused action-API command set (`open`, `sync`, `commit`, `describe`, `new`, `status`, `diff`, `log`, `query`, `checkout`, `rebase`, `merge`, `close`). Keeping jj-server-thin separate from jj preserves interactive upstream parity in the jj CLI and makes the server-executed boundary explicit. jj-server-thin tracks local edits with an `lstat` cache (plus a racy-mtime SHA-256 check) under `.jj-server-thin/state.json` and sends dirty files inline on `RunActions` or `Query` (pre-uploading files above 1 MiB through `BackendService.WriteFile`/`WriteFileStream` and referencing them by `file_id`), so commits finish in one stateless RPC with no background watcher daemon and no replica affinity.
+
+In Milestone 2+, planned additions add a durable database-backed action queue for long-running work, narrow domain read RPCs with push invalidation (see [Oplog Reconciliation](oplog-reconciliation.md)), variable-size client caches, and server-side client version and rate-limit circuit breakers rather than monolithic aggregation RPCs.
 
 High-level actions, event pipelines, and webhook handlers share centralized fail-closed authorization middleware closest to storage handlers (see [Access Control](access-control.md)). It enforces delegation intersection, workspace-to-repository membership, server-derived commit authority, cached compiled snapshots for future path ACLs, and least-privilege auth on every internal event endpoint. Each logical mutation has one transaction owner per caller, never parallel CLI and server writes. When the server owns a CLI-started mutation, the CLI refreshes its operation heads before the next command to preserve read-your-writes. Multi-step server actions stay atomic on failure, and interactive clients serialize outgoing per-workspace mutations.
 
@@ -168,6 +172,7 @@ Bundle dependent data into one request when it is small, such as inlining small 
 * **Daemon L1/L2 cache:** 256 MiB L1 RAM LRU (4 MiB admission cap) and optional atomic, umask-independent `0600` L2 disk CAS under `$XDG_CACHE_HOME/jj-server` (`0700` dirs, 10 GiB default quota with background LRU eviction, 512 MiB per-object spool cap, 64 KiB streaming, `--disable-disk-cache`, `jj server daemon clear-cache`).
 * **Daemon cache isolation:** Partitioned by server URL, namespace ID, and verified caller isolation key (`x-jj-server-caller-key` on OIDC/TokenReview auth, else SHA-256 auth-header fingerprint), no raw tokens on disk. Commits, views, and operations stay per scope without commit write-through. Trees, files, and symlinks deduplicate behind per-scope auth markers.
 * **Server resilience, workspace actions, and observability:** Stateless jj-server linking `jj_lib` in-process for operation-head reconciliation and `jj_server.v1.Workspaces`/`Admin` high-level actions (`OpenWorkspace`, `RunActions`, `Query`, `Checkout`, `CloseWorkspace`, `ReadTree`, `ReadBlob`, honoring `ReconcileKillSwitch`, syncing `MetadataStore`'s `Workspaces` table, and enforcing `CommitTokenScope` on `Checkout`, `ReadTree`, and `ReadBlob`). `RunActions` and `Query` accept stateless `inline_changes` (up to 1 MiB per inline file, 100 MiB total, and 10,000 entries per request; larger files are pre-uploaded through `BackendService.WriteFile`/`WriteFileStream` and referenced by `file_id`), so one-round-trip commits need no cross-RPC server state or replica affinity. `WriteChanges` and `min_seq` exist only for wire compatibility with the demo thin client and return `UNIMPLEMENTED` on stateless replicas. Includes request-wide panic unwind boundaries, UTF-8 gRPC error sanitization, RPC deadline propagation, centralized Bearer/OIDC/TokenReview/commit-token auth, and `/healthz`, `/statz`, `/perfz`, and `/metrics` endpoints.
+* **Standalone thin action client (jj-server-thin):** Separate jj-server-thin binary ([thin/](../../thin/)) speaking `jj_server.v1.Workspaces` and `BackendService` without linking `jj_lib`, using an owner-only `.jj-server-thin/state.json` stat cache (`0700`/`0600`, no tokens on disk), 256 MiB configurable gRPC message limits, and single-RPC stateless `inline_changes` on `RunActions`/`Query` with large-file pre-upload.
 
 **Planned evolution (Hardening and Milestone 2+):**
 

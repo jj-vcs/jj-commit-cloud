@@ -1,0 +1,35 @@
+[package]
+name = "jj-server-thin"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "jj_server_thin"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jj-server-thin"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+jj-server-common = { path = "../common" }
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+hex = "0.4"
+prost = "0.13.3"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1.39", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tonic = { version = "0.12.3", features = ["tls-roots"] }
+walkdir = "2"
+
+[dev-dependencies]
+assert_cmd = "2.0"
+predicates = "3.1"
+tempfile = "3"
+testutils = { path = "../testutils" }
