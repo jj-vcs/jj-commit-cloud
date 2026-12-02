@@ -13,14 +13,15 @@
 // limitations under the License.
 
 //! Server observability primitives: lock-free counters, latency histograms, Tonic
-//! instrumentation middleware, and the unauthenticated HTTP `/healthz`, `/statz`, and
-//! Prometheus `/metrics` listener.
+//! instrumentation middleware, and the unauthenticated HTTP `/healthz`, `/statz`, `/perfz`
+//! (with loopback-only `POST /perfz/reset`), and Prometheus `/metrics` listener.
 //!
 //! # Concurrency and Merge Invariants
 //! Counters, sliding-window commit-rate buckets, and Prometheus latency histogram buckets
 //! update via lock-free atomics (non-cumulative per-bucket counts prevent torn cumulative
 //! inversions at scrape time). Percentile sampling uses a fixed 4,096-entry ring buffer and
-//! active workspace tracking uses a bounded key set so memory stays O(1) under load.
+//! active workspace tracking uses a bounded key set so memory stays O(1) under load; `/perfz`
+//! snapshots drop the phase lock before sorting and swap the map in O(1) on reset.
 //!
 //! # Cross-Process and RPC Boundaries
 //! [`MetricsLayer`] measures authenticated gRPC calls on the three JJ Server services
@@ -30,7 +31,7 @@
 //! [`bind_and_serve_metrics`] binds its TCP listener before returning so port conflicts fail
 //! server startup immediately.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -40,7 +41,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -141,6 +142,78 @@ struct ReplicationStatsSnapshot {
     singleflight_coalesced: u64,
 }
 
+/// Per-phase latency summary returned by `GET /perfz` and loopback `POST /perfz/reset`.
+/// `count`, `total_ms`, `mean_ms`, and `max_ms` are cumulative since the last reset, while
+/// `p50_ms`, `p95_ms`, and `p99_ms` cover the most recent 4,096 samples in the ring buffer.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PhaseSummary {
+    pub count: u64,
+    pub total_ms: f64,
+    pub mean_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+}
+
+#[derive(Default)]
+struct PhaseWindow {
+    count: u64,
+    total_ms: f64,
+    max_ms: f64,
+    ring: LatencyRing,
+}
+
+impl PhaseWindow {
+    fn record(&mut self, ms: f64) {
+        self.count += 1;
+        self.total_ms += ms;
+        if ms > self.max_ms {
+            self.max_ms = ms;
+        }
+        self.ring.record(ms);
+    }
+
+    fn snapshot_raw(&self) -> (u64, f64, f64, Vec<f64>) {
+        (
+            self.count,
+            self.total_ms,
+            self.max_ms,
+            self.ring.snapshot_samples(),
+        )
+    }
+
+    fn into_raw(self) -> (u64, f64, f64, Vec<f64>) {
+        (
+            self.count,
+            self.total_ms,
+            self.max_ms,
+            self.ring.into_samples(),
+        )
+    }
+}
+
+fn summarize_phase(count: u64, total_ms: f64, max_ms: f64, mut samples: Vec<f64>) -> PhaseSummary {
+    samples.sort_by(f64::total_cmp);
+    let p50_ms = nearest_rank_percentile(&samples, 0.50);
+    let p95_ms = nearest_rank_percentile(&samples, 0.95);
+    let p99_ms = nearest_rank_percentile(&samples, 0.99);
+    let mean_ms = if count > 0 {
+        total_ms / count as f64
+    } else {
+        0.0
+    };
+    PhaseSummary {
+        count,
+        total_ms,
+        mean_ms,
+        p50_ms,
+        p95_ms,
+        p99_ms,
+        max_ms,
+    }
+}
+
 #[derive(Default)]
 struct LatencyRing {
     samples_ms: Vec<f64>,
@@ -159,6 +232,10 @@ impl LatencyRing {
 
     fn snapshot_samples(&self) -> Vec<f64> {
         self.samples_ms.clone()
+    }
+
+    fn into_samples(self) -> Vec<f64> {
+        self.samples_ms
     }
 }
 
@@ -245,6 +322,7 @@ struct ServerMetricsInner {
     reconcile_kill_switch: Mutex<Option<ReconcileKillSwitch>>,
     replication_stats: Mutex<Option<Arc<ReplicationStats>>>,
     latency_ring: Mutex<LatencyRing>,
+    phases: Mutex<HashMap<&'static str, PhaseWindow>>,
     histogram_buckets: [AtomicU64; HISTOGRAM_BUCKET_COUNT],
     histogram_sum_micros: AtomicU64,
     panics_total: AtomicU64,
@@ -280,11 +358,59 @@ impl ServerMetrics {
                 reconcile_kill_switch: Mutex::new(None),
                 replication_stats: Mutex::new(None),
                 latency_ring: Mutex::new(LatencyRing::default()),
+                phases: Mutex::new(HashMap::new()),
                 histogram_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
                 histogram_sum_micros: AtomicU64::new(0),
                 panics_total: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Records a single phase duration (in milliseconds) for `GET /perfz`.
+    pub fn record_phase(&self, phase: &'static str, duration: Duration) {
+        let ms = duration.as_secs_f64() * 1_000.0;
+        let mut phases = self.inner.phases.lock().unwrap_or_else(|e| e.into_inner());
+        phases.entry(phase).or_default().record(ms);
+    }
+
+    /// Returns per-phase latency summaries for `GET /perfz`, optionally clearing recorded
+    /// samples when `reset` is true. Drops the phases mutex before sorting latency rings, and
+    /// swaps the map out in O(1) on reset so ring buffers are not cloned under the lock.
+    pub fn snapshot_phases(&self, reset: bool) -> BTreeMap<String, PhaseSummary> {
+        if reset {
+            let taken = {
+                let mut phases = self.inner.phases.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *phases)
+            };
+            return taken
+                .into_iter()
+                .map(|(k, v)| {
+                    let (count, total_ms, max_ms, samples) = v.into_raw();
+                    (
+                        k.to_string(),
+                        summarize_phase(count, total_ms, max_ms, samples),
+                    )
+                })
+                .collect();
+        }
+        let raw: Vec<(&'static str, u64, f64, f64, Vec<f64>)> = {
+            let phases = self.inner.phases.lock().unwrap_or_else(|e| e.into_inner());
+            phases
+                .iter()
+                .map(|(k, v)| {
+                    let (count, total_ms, max_ms, samples) = v.snapshot_raw();
+                    (*k, count, total_ms, max_ms, samples)
+                })
+                .collect()
+        };
+        raw.into_iter()
+            .map(|(k, count, total_ms, max_ms, samples)| {
+                (
+                    k.to_string(),
+                    summarize_phase(count, total_ms, max_ms, samples),
+                )
+            })
+            .collect()
     }
 
     /// Returns a shared handle to the database transaction retry counter so Spanner
@@ -902,6 +1028,18 @@ async fn statz_handler(State(metrics): State<ServerMetrics>) -> Json<StatzSnapsh
     Json(metrics.snapshot())
 }
 
+async fn perfz_handler(
+    State(metrics): State<ServerMetrics>,
+) -> Json<BTreeMap<String, PhaseSummary>> {
+    Json(metrics.snapshot_phases(false))
+}
+
+async fn perfz_reset_handler(
+    State(metrics): State<ServerMetrics>,
+) -> Json<BTreeMap<String, PhaseSummary>> {
+    Json(metrics.snapshot_phases(true))
+}
+
 async fn metrics_handler(
     State(metrics): State<ServerMetrics>,
 ) -> ([(http::header::HeaderName, &'static str); 1], String) {
@@ -915,18 +1053,30 @@ async fn metrics_handler(
 }
 
 /// Builds the unauthenticated observability `axum::Router` exposing `/healthz`, `/statz`,
-/// and `/metrics`.
-pub fn metrics_router(metrics: ServerMetrics) -> Router {
-    Router::new()
+/// `/perfz` (read-only), `/metrics`, and (when `allow_perfz_reset` is true, i.e. loopback binds)
+/// `POST /perfz/reset`.
+pub fn metrics_router_with_reset(metrics: ServerMetrics, allow_perfz_reset: bool) -> Router {
+    let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/statz", get(statz_handler))
-        .route("/metrics", get(metrics_handler))
-        .with_state(metrics)
+        .route("/perfz", get(perfz_handler))
+        .route("/metrics", get(metrics_handler));
+    if allow_perfz_reset {
+        router = router.route("/perfz/reset", post(perfz_reset_handler));
+    }
+    router.with_state(metrics)
+}
+
+/// Builds the unauthenticated read-only observability `axum::Router` (`POST /perfz/reset`
+/// disabled by default so callers fail closed on non-loopback binds).
+pub fn metrics_router(metrics: ServerMetrics) -> Router {
+    metrics_router_with_reset(metrics, false)
 }
 
 /// Binds the observability HTTP listener synchronously before spawning the Axum server task,
 /// failing fast on port-in-use errors and returning the bound address (supporting port `0`)
-/// together with the server task handle for graceful shutdown draining.
+/// together with the server task handle for graceful shutdown draining. Non-loopback binds stay
+/// strictly read-only (`POST /perfz/reset` is mounted only on loopback).
 pub async fn bind_and_serve_metrics<F>(
     addr: SocketAddr,
     metrics: ServerMetrics,
@@ -937,7 +1087,7 @@ where
 {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
-    let app = metrics_router(metrics);
+    let app = metrics_router_with_reset(metrics, local_addr.ip().is_loopback());
     let handle = tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown)
@@ -1258,5 +1408,212 @@ mod tests {
                 .render_prometheus()
                 .contains("jj_server_panics_total 2\n")
         );
+    }
+
+    #[tokio::test]
+    async fn perfz_get_is_read_only_and_post_reset_clears_phases() {
+        use tower::ServiceExt as _;
+
+        let metrics = ServerMetrics::new();
+
+        // Empty snapshot returns `{}` with no NaN or panic.
+        let readonly_app = metrics_router(metrics.clone());
+        let empty_resp = readonly_app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/perfz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), http::StatusCode::OK);
+        let empty_body = axum::body::to_bytes(empty_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let empty_snap: BTreeMap<String, PhaseSummary> =
+            serde_json::from_slice(&empty_body).unwrap();
+        assert!(empty_snap.is_empty());
+
+        metrics.record_phase("alpha", Duration::from_millis(10));
+        metrics.record_phase("alpha", Duration::from_millis(30));
+
+        // Default `metrics_router` fails closed: POST /perfz/reset is not mounted (404).
+        let default_post = readonly_app
+            .oneshot(
+                http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/perfz/reset")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(default_post.status(), http::StatusCode::NOT_FOUND);
+
+        let app = metrics_router_with_reset(metrics.clone(), true);
+        // Even with `?reset=true`, GET /perfz must not mutate state.
+        let get_resp = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/perfz?reset=true")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), http::StatusCode::OK);
+        let body = axum::body::to_bytes(get_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let snap: BTreeMap<String, PhaseSummary> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(snap["alpha"].count, 2);
+        assert_eq!(snap["alpha"].total_ms, 40.0);
+        assert_eq!(snap["alpha"].mean_ms, 20.0);
+        assert_eq!(snap["alpha"].p50_ms, 10.0);
+        assert_eq!(snap["alpha"].p95_ms, 30.0);
+        assert_eq!(snap["alpha"].p99_ms, 30.0);
+        assert_eq!(snap["alpha"].max_ms, 30.0);
+
+        // GET /perfz/reset is rejected with 405 Method Not Allowed when mounted.
+        let get_reset_resp = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri("/perfz/reset")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            get_reset_resp.status(),
+            http::StatusCode::METHOD_NOT_ALLOWED
+        );
+
+        // Samples remain intact after GET and rejected non-loopback POST.
+        assert_eq!(metrics.snapshot_phases(false)["alpha"].count, 2);
+
+        // POST /perfz/reset returns the snapshot and clears recorded windows.
+        let post_resp = app
+            .oneshot(
+                http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/perfz/reset")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), http::StatusCode::OK);
+        let post_body = axum::body::to_bytes(post_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let reset_snap: BTreeMap<String, PhaseSummary> =
+            serde_json::from_slice(&post_body).unwrap();
+        assert_eq!(reset_snap, snap);
+        assert!(metrics.snapshot_phases(false).is_empty());
+
+        // Exercise Duration::ZERO and LatencyRing wrap-around (> LATENCY_WINDOW_CAPACITY samples):
+        // cumulative count/total/max retain all samples while percentiles reflect the recent ring.
+        metrics.record_phase("wrap", Duration::from_millis(500));
+        for _ in 0..LATENCY_WINDOW_CAPACITY {
+            metrics.record_phase("wrap", Duration::ZERO);
+        }
+        let wrap_snap = metrics.snapshot_phases(false);
+        assert_eq!(wrap_snap["wrap"].count, LATENCY_WINDOW_CAPACITY as u64 + 1);
+        assert_eq!(wrap_snap["wrap"].max_ms, 500.0);
+        assert_eq!(wrap_snap["wrap"].total_ms, 500.0);
+        assert_eq!(wrap_snap["wrap"].p50_ms, 0.0);
+        assert_eq!(wrap_snap["wrap"].p99_ms, 0.0);
+    }
+
+    async fn send_http_request(addr: SocketAddr, method: &str, path: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to observability listener");
+        let req = if method == "GET" {
+            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        };
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).expect("HTTP response should be valid UTF-8");
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .expect("HTTP response must contain header/body separator");
+        let status: u16 = head
+            .lines()
+            .next()
+            .expect("status line")
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("numeric status code");
+        (status, body.to_string())
+    }
+
+    #[tokio::test]
+    async fn bind_and_serve_metrics_mounts_perfz_reset_only_on_loopback() {
+        // Non-loopback bind (0.0.0.0:0) keeps POST /perfz/reset unmounted (404) while GET /perfz works.
+        let non_loopback_metrics = ServerMetrics::new();
+        non_loopback_metrics.record_phase("alpha", Duration::from_millis(12));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (bound_addr, handle) = bind_and_serve_metrics(
+            "0.0.0.0:0".parse().unwrap(),
+            non_loopback_metrics.clone(),
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!bound_addr.ip().is_loopback());
+        let connect_addr = SocketAddr::from(([127, 0, 0, 1], bound_addr.port()));
+
+        let (get_status, _) = send_http_request(connect_addr, "GET", "/perfz").await;
+        assert_eq!(get_status, 200);
+        let (post_status, _) = send_http_request(connect_addr, "POST", "/perfz/reset").await;
+        assert_eq!(post_status, 404);
+        assert_eq!(
+            non_loopback_metrics.snapshot_phases(false)["alpha"].count,
+            1
+        );
+
+        let _ = shutdown_tx.send(());
+        handle.await.unwrap();
+
+        // Loopback bind (127.0.0.1:0) mounts POST /perfz/reset (200) and clears recorded phases.
+        let loopback_metrics = ServerMetrics::new();
+        loopback_metrics.record_phase("alpha", Duration::from_millis(12));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (bound_addr, handle) = bind_and_serve_metrics(
+            "127.0.0.1:0".parse().unwrap(),
+            loopback_metrics.clone(),
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+        assert!(bound_addr.ip().is_loopback());
+
+        let (post_status, post_body) = send_http_request(bound_addr, "POST", "/perfz/reset").await;
+        assert_eq!(post_status, 200);
+        let reset_snap: BTreeMap<String, PhaseSummary> = serde_json::from_str(&post_body).unwrap();
+        assert_eq!(reset_snap["alpha"].count, 1);
+        assert!(loopback_metrics.snapshot_phases(false).is_empty());
+
+        let _ = shutdown_tx.send(());
+        handle.await.unwrap();
     }
 }

@@ -484,7 +484,8 @@ struct Args {
     auth_k8s_allowed_service_accounts: Option<Vec<String>>,
 
     /// Optional HTTP listen address for unauthenticated observability endpoints
-    /// (`/healthz`, `/statz`, `/metrics`), e.g. `127.0.0.1:9090` (disabled when unset or blank)
+    /// (`/healthz`, `/statz`, `/perfz`, `/metrics`, plus loopback-only `POST /perfz/reset`),
+    /// e.g. `127.0.0.1:9090` (disabled when unset or blank)
     #[arg(long, env = "METRICS_LISTEN")]
     metrics_listen: Option<String>,
 
@@ -1881,7 +1882,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if !bound.ip().is_loopback() {
             warn!(
                 "Observability HTTP server (--metrics-listen) bound to non-loopback address {}; \
-                 /healthz, /statz, and /metrics are unauthenticated",
+                 /healthz, /statz, /perfz, and /metrics are unauthenticated (read-only)",
                 bound
             );
         }
