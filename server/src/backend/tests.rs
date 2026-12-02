@@ -3155,6 +3155,7 @@ async fn test_write_file_stream_aligns_size_limit_with_blob_store_capacity() {
     struct CappedMemoryBlobStore {
         inner: crate::store::MemoryBlobStore,
         cap_bytes: u64,
+        put_blob_calls: Arc<AtomicUsize>,
         from_file_calls: Arc<AtomicUsize>,
     }
 
@@ -3173,6 +3174,7 @@ async fn test_write_file_stream_aligns_size_limit_with_blob_store_capacity() {
             blob_id: &[u8],
             data: bytes::Bytes,
         ) -> crate::store::StoreResult<()> {
+            self.put_blob_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.put_blob(blob_id, data).await
         }
 
@@ -3196,10 +3198,12 @@ async fn test_write_file_stream_aligns_size_limit_with_blob_store_capacity() {
         }
     }
 
+    let put_blob_calls = Arc::new(AtomicUsize::new(0));
     let from_file_calls = Arc::new(AtomicUsize::new(0));
     let capped_blobs = Arc::new(CappedMemoryBlobStore {
         inner: crate::store::MemoryBlobStore::new(),
         cap_bytes: 32 * 1024,
+        put_blob_calls: Arc::clone(&put_blob_calls),
         from_file_calls: Arc::clone(&from_file_calls),
     });
     let capped_store = Arc::new(CompositeStore::new(
@@ -3230,6 +3234,29 @@ async fn test_write_file_stream_aligns_size_limit_with_blob_store_capacity() {
         .unwrap_err();
     assert_eq!(declared_err.code(), tonic::Code::ResourceExhausted);
     assert_eq!(from_file_calls.load(Ordering::SeqCst), 0);
+
+    // Unary WriteFile > 32 KiB rejected with ResourceExhausted before reaching put_blob.
+    let unary_over_err = capped_client
+        .write_file(WriteFileRequest {
+            project_id: "proj-custom-cap".to_string(),
+            content: vec![0x33; 32 * 1024 + 1],
+            path: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unary_over_err.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(put_blob_calls.load(Ordering::SeqCst), 0);
+
+    // Unary WriteFile of exactly 32 KiB succeeds and reaches put_blob.
+    capped_client
+        .write_file(WriteFileRequest {
+            project_id: "proj-custom-cap".to_string(),
+            content: vec![0x44; 32 * 1024],
+            path: String::new(),
+        })
+        .await
+        .expect("unary WriteFile at exact cap should succeed");
+    assert_eq!(put_blob_calls.load(Ordering::SeqCst), 1);
 
     // Undeclared stream growing past 32 KiB rejected mid-stream before `put_blob_from_file`.
     let undeclared_err = capped_client

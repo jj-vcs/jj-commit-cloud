@@ -294,6 +294,7 @@ pub const SANITIZED_SERVER_ENV_VARS: &[&str] = &[
     "JJ_SERVER_AUTH_K8S_SA_TOKEN_FILE",
     "JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS",
     "METRICS_LISTEN",
+    "GRPC_MAX_MESSAGE_BYTES",
     "K_SERVICE",
     "RECONCILE_BYPASS_REPOS",
     "RECONCILE_QUARANTINE_REPOS",
@@ -1208,6 +1209,7 @@ mod tests {
 
     #[test]
     fn sanitized_server_env_vars_includes_reconcile_kill_switch_vars() {
+        assert!(SANITIZED_SERVER_ENV_VARS.contains(&"GRPC_MAX_MESSAGE_BYTES"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"RECONCILE_BYPASS_REPOS"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"RECONCILE_QUARANTINE_REPOS"));
         assert!(SANITIZED_SERVER_ENV_VARS.contains(&"DEFAULT_RPC_TIMEOUT_SECS"));
