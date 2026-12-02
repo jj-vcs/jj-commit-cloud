@@ -38,26 +38,25 @@ use jj_server_lib::backend::commit_to_proto;
 
 use crate::hash_utils::verify_or_compute_git_commit_hash;
 
+/// Maximum UTF-8 byte length of a single path component, matching Spanner's
+/// `TreeEntries.Name STRING(1024)` ceiling.
+const MAX_REPO_PATH_COMPONENT_BYTES: usize = 1_024;
+
 /// Validates a repository-relative slash-separated path and converts it to `RepoPathBuf`.
-/// Rejects empty paths, leading/trailing `/`, NUL bytes, `.` or `..` segments, and `.jj`.
+/// Rejects empty paths, paths exceeding [`jj_server_common::MAX_REPO_PATH_BYTES`] (4,096 bytes),
+/// components exceeding 1,024 bytes, leading/trailing `/`, NUL bytes, `.` or `..` segments,
+/// and `.jj`.
 pub(crate) fn parse_safe_repo_path(path: &str) -> Result<RepoPathBuf, tonic::Status> {
     if path.is_empty() {
         return Err(tonic::Status::invalid_argument("path must not be empty"));
     }
-    if path.starts_with('/') || path.ends_with('/') {
-        return Err(tonic::Status::invalid_argument(format!(
-            "invalid path {path:?}: must not start or end with '/'"
-        )));
-    }
-    if path.contains('\0') {
-        return Err(tonic::Status::invalid_argument(format!(
-            "invalid path {path:?}: must not contain NUL byte"
-        )));
-    }
+    jj_server_common::validate_optional_repo_path(path)
+        .map_err(|e| tonic::Status::invalid_argument(format!("invalid path: {e}")))?;
     for (idx, seg) in path.split('/').enumerate() {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.len() > MAX_REPO_PATH_COMPONENT_BYTES {
             return Err(tonic::Status::invalid_argument(format!(
-                "invalid path segment {seg:?} in {path:?}"
+                "path component length {} exceeds maximum of {MAX_REPO_PATH_COMPONENT_BYTES} bytes",
+                seg.len()
             )));
         }
         if idx == 0 && seg == ".jj" {

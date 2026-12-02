@@ -12,27 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Materializing tree diffs as filesystem-safe `ChangeEntry` lists (`Checkout` and
-//! `working_copy_changes`) and collecting conflicted paths.
+//! Applying stateless inline workspace changes onto a `MergedTree`, materializing tree diffs
+//! as filesystem-safe `ChangeEntry` lists (`Checkout` and `working_copy_changes`), and
+//! collecting conflicted paths.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::sync::Arc;
 
 use futures::{AsyncReadExt as _, StreamExt as _};
-use jj_lib::backend::{BackendError, FileId, MergedTreeValueExt as _, TreeValue};
+use jj_lib::backend::{
+    BackendError, CopyId, FileId, MergedTreeValue, MergedTreeValueExt as _, SymlinkId, TreeValue,
+};
 use jj_lib::conflicts::{
-    ConflictMarkerStyle, ConflictMaterializeOptions, materialize_merge_result,
-    resolve_file_executable,
+    ConflictMarkerStyle, ConflictMaterializeOptions, choose_materialized_conflict_marker_len,
+    extract_as_single_hunk, materialize_merge_result, resolve_file_executable, update_from_content,
 };
 use jj_lib::matchers::EverythingMatcher;
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
-use jj_lib::repo_path::RepoPath;
+use jj_lib::merged_tree_builder::MergedTreeBuilder;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 use jj_lib::store::Store as JjStore;
 use jj_server_common::v1::{ChangeEntry, ChangeKind};
 
 use crate::jj_lib_adapters::ServerBackend;
+use crate::store::CompositeStore;
 
 /// Maximum number of `ChangeEntry` records materialized by a single `diff_trees_to_changes` call.
 pub(crate) const MAX_DIFF_CHANGE_ENTRIES: usize = 100_000;
@@ -41,6 +47,34 @@ pub(crate) const MAX_DIFF_CHANGE_ENTRIES: usize = 100_000;
 /// materialization fails fast with `RESOURCE_EXHAUSTED`.
 const MAX_CONFLICT_INPUT_BYTES: u64 = jj_server_common::MAX_GRPC_MESSAGE_BYTES as u64;
 
+/// Maximum cumulative bytes (replicated incoming file bytes across simplified conflict terms plus
+/// existing conflict-side blobs) scanned for conflict markers across all conflicted paths in a
+/// single `apply_inline_changes_to_tree` call (16 MiB). Once exceeded, remaining conflicted paths
+/// fall back to plain file replacement.
+pub(crate) const MAX_CONFLICT_SCAN_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum number of simplified conflict terms (17 sides = 33 terms) scanned for conflict markers
+/// in `apply_inline_changes_to_tree`. Higher-arity conflicts fall back to plain file replacement
+/// before fetching blob sizes or reading conflict-side blobs.
+pub(crate) const MAX_CONFLICT_SCAN_TERMS: usize = 33;
+
+/// Classification of a validated, persisted inline working-copy change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InlineChangeKind {
+    File,
+    Executable,
+    Symlink,
+    Delete,
+}
+
+/// A validated inline change whose content (if any) is already persisted in `CompositeStore`.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedInlineChange {
+    pub path: RepoPathBuf,
+    pub kind: InlineChangeKind,
+    pub object_id: Option<Vec<u8>>,
+    pub size_bytes: u64,
+}
 fn backend_err(err: BackendError) -> tonic::Status {
     super::engine::backend_status("jj tree backend error", err)
 }
@@ -137,6 +171,214 @@ pub(crate) async fn read_file_bounded(
     Ok(Some(content))
 }
 
+/// Applies `changes` onto `base_tree`, writing any new trees, and returns the resulting tree.
+/// File and symlink objects must already be persisted in `composite`.
+pub(crate) async fn apply_inline_changes_to_tree(
+    composite: &CompositeStore,
+    project_id: &str,
+    store: &Arc<JjStore>,
+    base_tree: &MergedTree,
+    changes: &[PreparedInlineChange],
+) -> Result<MergedTree, tonic::Status> {
+    if changes.is_empty() {
+        return Ok(base_tree.clone());
+    }
+
+    let mut overrides: BTreeMap<RepoPathBuf, MergedTreeValue> = BTreeMap::new();
+    let mut conflict_scan_bytes: u64 = 0;
+
+    for change in changes {
+        let repo_path = &change.path;
+        // Drop any earlier overrides in this batch strictly underneath `repo_path`
+        // (directory replaced by a file, symlink, or deletion). `MergedTreeBuilder`
+        // replaces base-tree subtrees directly without walking them.
+        let under: Vec<RepoPathBuf> = overrides
+            .range::<RepoPath, _>((
+                std::ops::Bound::Excluded(repo_path.as_ref()),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(|(k, _)| k.starts_with(repo_path))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in under {
+            overrides.remove(&k);
+        }
+
+        let oid = match change.kind {
+            InlineChangeKind::Delete => {
+                overrides.insert(repo_path.clone(), Merge::absent());
+                continue;
+            }
+            _ => change.object_id.as_ref().ok_or_else(|| {
+                tonic::Status::internal(format!(
+                    "inline change for {:?} is missing its object ID",
+                    repo_path.as_internal_file_string()
+                ))
+            })?,
+        };
+
+        // Flip any strict ancestor already present in `overrides` to `Merge::absent()`
+        // so this descendant replaces an earlier non-tree override in the same batch,
+        // and track whether a strict ancestor was cleared so we do not merge against a
+        // deleted base-tree conflict below it. Base-tree file/dir transitions are
+        // handled by `MergedTreeBuilder` without wiping sibling files under conflicts.
+        let mut ancestor_cleared = false;
+        let mut cur = repo_path.parent();
+        while let Some(anc) = cur {
+            if anc.is_root() {
+                break;
+            }
+            if let Some(prev) = overrides.get_mut(anc) {
+                if !prev.is_absent() {
+                    *prev = Merge::absent();
+                }
+                ancestor_cleared = true;
+            }
+            cur = anc.parent();
+        }
+
+        let new_val = match change.kind {
+            InlineChangeKind::Symlink => {
+                Merge::normal(TreeValue::Symlink(SymlinkId::from_bytes(oid)))
+            }
+            InlineChangeKind::File | InlineChangeKind::Executable => {
+                let executable = matches!(change.kind, InlineChangeKind::Executable);
+                let plain = || {
+                    Merge::normal(TreeValue::File {
+                        id: FileId::from_bytes(oid),
+                        executable,
+                        copy_id: CopyId::placeholder(),
+                    })
+                };
+                if ancestor_cleared
+                    || !base_tree.has_conflict()
+                    || change.size_bytes > super::MAX_INLINE_FILE_BYTES as u64
+                    || conflict_scan_bytes.saturating_add(change.size_bytes)
+                        > MAX_CONFLICT_SCAN_TOTAL_BYTES
+                {
+                    plain()
+                } else {
+                    let old_val = base_tree.path_value(repo_path).await.map_err(backend_err)?;
+                    match old_val.to_file_merge() {
+                        // Writing a small file with conflict markers over a conflicted file keeps
+                        // the conflict algebraic: unchanged sides stay, edited hunks resolve. Guard
+                        // arity, per-side blob size, and cumulative scan/output bytes via metadata
+                        // before reading any conflict-side blobs so large or high-arity conflicts
+                        // cannot amplify RAM or storage writes.
+                        Some(file_ids) if !old_val.is_resolved() => {
+                            let simplified_file_ids = file_ids.simplify();
+                            let term_count = simplified_file_ids.iter().len();
+                            let replicated_input_bytes = change
+                                .size_bytes
+                                .saturating_mul(u64::try_from(term_count).unwrap_or(u64::MAX));
+                            if term_count > MAX_CONFLICT_SCAN_TERMS
+                                || conflict_scan_bytes.saturating_add(replicated_input_bytes)
+                                    > MAX_CONFLICT_SCAN_TOTAL_BYTES
+                            {
+                                plain()
+                            } else {
+                                let mut unique_side_ids: Vec<Vec<u8>> = Vec::new();
+                                let mut seen_side_ids: HashSet<&[u8]> = HashSet::new();
+                                for fid in simplified_file_ids.iter().flatten() {
+                                    if seen_side_ids.insert(fid.as_bytes()) {
+                                        unique_side_ids.push(fid.as_bytes().to_vec());
+                                    }
+                                }
+                                let side_sizes = if unique_side_ids.is_empty() {
+                                    HashMap::new()
+                                } else {
+                                    composite
+                                        .get_blob_sizes_batch(project_id, &unique_side_ids)
+                                        .await
+                                        .map_err(tonic::Status::from)?
+                                };
+                                let mut path_scan_bytes = replicated_input_bytes;
+                                let mut side_too_large = false;
+                                for fid in simplified_file_ids.iter().flatten() {
+                                    let size =
+                                        side_sizes.get(fid.as_bytes()).copied().ok_or_else(|| {
+                                            tonic::Status::internal(format!(
+                                                "conflict side blob {} for {:?} missing from metadata store",
+                                                fid.hex(),
+                                                repo_path.as_internal_file_string()
+                                            ))
+                                        })?;
+                                    if size > super::MAX_INLINE_FILE_BYTES as u64 {
+                                        side_too_large = true;
+                                    }
+                                    path_scan_bytes = path_scan_bytes.saturating_add(size);
+                                }
+                                let next_scan_bytes =
+                                    conflict_scan_bytes.saturating_add(path_scan_bytes);
+                                if side_too_large || next_scan_bytes > MAX_CONFLICT_SCAN_TOTAL_BYTES
+                                {
+                                    plain()
+                                } else {
+                                    conflict_scan_bytes = next_scan_bytes;
+                                    let old_contents = extract_as_single_hunk(
+                                        &simplified_file_ids,
+                                        store,
+                                        repo_path,
+                                    )
+                                    .await
+                                    .map_err(backend_err)?;
+                                    let marker_len =
+                                        choose_materialized_conflict_marker_len(&old_contents);
+                                    drop(old_contents);
+                                    let raw = composite
+                                        .get_file_range(
+                                            project_id,
+                                            oid,
+                                            0,
+                                            Some(super::MAX_INLINE_FILE_BYTES as u64),
+                                        )
+                                        .await?;
+                                    let updated = update_from_content(
+                                        &file_ids, store, repo_path, &raw, marker_len,
+                                    )
+                                    .await
+                                    .map_err(backend_err)?;
+                                    match updated.into_resolved() {
+                                        Ok(Some(id)) => Merge::normal(TreeValue::File {
+                                            id,
+                                            executable,
+                                            copy_id: CopyId::placeholder(),
+                                        }),
+                                        Ok(None) => Merge::absent(),
+                                        Err(new_file_ids)
+                                            if new_file_ids.num_sides() == old_val.num_sides()
+                                                && new_file_ids.num_sides()
+                                                    == base_tree.tree_ids().num_sides() =>
+                                        {
+                                            if new_file_ids == file_ids {
+                                                old_val
+                                            } else {
+                                                old_val.with_new_file_ids(&new_file_ids)
+                                            }
+                                        }
+                                        Err(_) => plain(),
+                                    }
+                                }
+                            }
+                        }
+                        _ => plain(),
+                    }
+                }
+            }
+            InlineChangeKind::Delete => unreachable!("handled above"),
+        };
+        overrides.insert(repo_path.clone(), new_val);
+    }
+
+    let mut builder = MergedTreeBuilder::new(base_tree.clone());
+    for (path, val) in overrides {
+        builder
+            .set_or_remove_merge(path, val)
+            .map_err(|e| tonic::Status::internal(format!("snapshot tree override: {e}")))?;
+    }
+    builder.write_tree().await.map_err(backend_err)
+}
+
 /// Computes the `ChangeEntry` list that transforms `from_tree` into `to_tree` on a filesystem:
 /// deletes first (deepest paths first) so file/directory replacements never collide, then
 /// writes sorted by path. Conflicted files materialize with conflict markers. Fails fast with
@@ -166,6 +408,7 @@ pub(crate) async fn diff_trees_to_changes(
             symlink_target: target,
             executable: exec,
             seq: 0,
+            file_id: Vec::new(),
         }
     };
 
