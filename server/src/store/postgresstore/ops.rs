@@ -118,6 +118,74 @@ impl PostgresMetadataStore {
         } else {
             Vec::new()
         };
+
+        // Fast path: validate repo project binding, view, and parent ops and insert the operation
+        // in one prepared CTE round trip. Falls back to the transactional path if a dependency is
+        // missing (which also handles idempotent re-writes of already-existing operations and
+        // produces exact missing-dependency IDs) or if parent count exceeds UNNEST_BATCH_SIZE.
+        if required_parents.len() <= UNNEST_BATCH_SIZE {
+            let mut conn = self.checkout_guarded_client().await?;
+            let stmt = conn
+                .prepare_cached(
+                    "WITH repo AS (
+                       SELECT project_id FROM repositories WHERE repo_id = $1 FOR KEY SHARE
+                     ),
+                     view_ok AS (
+                       SELECT ($5::BYTEA IS NULL) OR EXISTS (
+                         SELECT 1 FROM views WHERE repo_id = $1 AND view_id = $5
+                       ) AS ok
+                     ),
+                     parents_ok AS (
+                       SELECT (CARDINALITY($6::BYTEA[]) = 0) OR (
+                         (SELECT COUNT(*) FROM operations WHERE repo_id = $1 AND op_id = ANY($6::BYTEA[]))
+                           = CARDINALITY($6::BYTEA[])
+                       ) AS ok
+                     ),
+                     ins AS (
+                       INSERT INTO operations (repo_id, op_id, published, proto_bytes)
+                       SELECT $1, $2, FALSE, $3
+                       FROM repo, view_ok, parents_ok
+                       WHERE repo.project_id = $4 AND view_ok.ok AND parents_ok.ok
+                       ON CONFLICT (repo_id, op_id) DO NOTHING
+                     )
+                     SELECT
+                       (SELECT project_id FROM repo),
+                       (SELECT ok FROM view_ok),
+                       (SELECT ok FROM parents_ok)",
+                )
+                .await?;
+            conn.arm_for_query("PostgreSQL write")?;
+            let res = run_pg_bounded(
+                "PostgreSQL write",
+                conn.client().query_one(
+                    &stmt,
+                    &[
+                        &repo_id,
+                        &op_id,
+                        &proto_bytes,
+                        &expected_project_id,
+                        &required_view_id,
+                        &required_parents,
+                    ],
+                ),
+            )
+            .await?;
+            conn.mark_clean_if_healthy(&res);
+            let row = res.map_err(map_pg_err)?;
+            let actual: Option<String> = row.get(0);
+            crate::store::verify_optional_repo_project(
+                &repo_id,
+                actual.as_deref(),
+                Some(expected_project_id.as_str()),
+                "writing operations",
+            )?;
+            let view_ok: bool = row.get(1);
+            let parents_ok: bool = row.get(2);
+            if view_ok && parents_ok {
+                return Ok(());
+            }
+        }
+
         self.run_tx_with_retry(|tx| {
             let repo_id = repo_id.clone();
             let expected_project_id = expected_project_id.clone();
@@ -240,41 +308,38 @@ impl PostgresMetadataStore {
             return Ok(());
         };
 
-        let repo_id = repo_id.to_string();
-        let expected_project_id = expected_project_id.to_string();
-        let view_id = view_id.to_vec();
-        self.run_tx_with_retry(|tx| {
-            let repo_id = repo_id.clone();
-            let expected_project_id = expected_project_id.clone();
-            let view_id = view_id.clone();
-            let proto_bytes = proto_bytes.clone();
-            Box::pin(async move {
-                let row = tx
-                    .query_opt(
-                        "SELECT project_id FROM repositories WHERE repo_id = $1 FOR KEY SHARE",
-                        &[&repo_id],
-                    )
-                    .await?;
-                let actual: Option<String> = row.map(|r| r.get(0));
-                if let Err(e) = crate::store::verify_optional_repo_project(
-                    &repo_id,
-                    actual.as_deref(),
-                    Some(expected_project_id.as_str()),
-                    "writing views",
-                ) {
-                    return Ok(Err(e));
-                }
-                tx.execute(
-                    "INSERT INTO views (repo_id, view_id, proto_bytes)
-                     VALUES ($1, $2, $3)
-                     ON CONFLICT (repo_id, view_id) DO NOTHING",
-                    &[&repo_id, &view_id, &proto_bytes],
-                )
-                .await?;
-                Ok(Ok(()))
-            })
-        })
-        .await
+        let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached(
+                "WITH repo AS (
+                   SELECT project_id FROM repositories WHERE repo_id = $1 FOR KEY SHARE
+                 ),
+                 ins AS (
+                   INSERT INTO views (repo_id, view_id, proto_bytes)
+                   SELECT $1, $2, $3 FROM repo WHERE project_id = $4
+                   ON CONFLICT (repo_id, view_id) DO NOTHING
+                 )
+                 SELECT project_id FROM repo",
+            )
+            .await?;
+        conn.arm_for_query("PostgreSQL write")?;
+        let res = run_pg_bounded(
+            "PostgreSQL write",
+            conn.client().query_opt(
+                &stmt,
+                &[&repo_id, &view_id, &proto_bytes, &expected_project_id],
+            ),
+        )
+        .await?;
+        conn.mark_clean_if_healthy(&res);
+        let row = res.map_err(map_pg_err)?;
+        let actual: Option<String> = row.map(|r| r.get(0));
+        crate::store::verify_optional_repo_project(
+            repo_id,
+            actual.as_deref(),
+            Some(expected_project_id),
+            "writing views",
+        )
     }
 
     pub(super) async fn update_op_heads_inner(
@@ -505,12 +570,12 @@ impl PostgresMetadataStore {
             let expected_old_ids = expected_old_ids.clone();
             let new_id = new_id.clone();
             Box::pin(async move {
-                let locked = tx
-                    .query_opt(
+                let lock_stmt = tx
+                    .prepare_cached(
                         "SELECT project_id FROM repositories WHERE repo_id = $1 FOR NO KEY UPDATE",
-                        &[&repo_id],
                     )
                     .await?;
+                let locked = tx.query_opt(&lock_stmt, &[&repo_id]).await?;
                 let actual: Option<String> = locked.map(|r| r.get(0));
                 if let Err(e) = crate::store::verify_optional_repo_project(
                     &repo_id,
@@ -519,6 +584,68 @@ impl PostgresMetadataStore {
                     "comparing and swapping op heads",
                 ) {
                     return Ok(Err(e));
+                }
+
+                // Fast path for single expected head (when changing to a different op_id):
+                // runs as a separate statement *after* acquiring `FOR NO KEY UPDATE` on
+                // `repositories` so PostgreSQL `READ COMMITTED` takes a fresh snapshot that
+                // observes any prior committer's `op_heads` update.
+                if expected_old_ids.len() == 1 && expected_old_ids[0].as_slice() != new_id.as_slice()
+                {
+                    let expected_head = &expected_old_ids[0];
+                    let cas_stmt = tx
+                        .prepare_cached(
+                            "WITH op_row AS (
+                               SELECT 1 FROM operations WHERE repo_id = $1 AND op_id = $2
+                             ),
+                             heads AS (
+                               SELECT op_id FROM op_heads WHERE repo_id = $1 LIMIT 2
+                             ),
+                             check_res AS (
+                               SELECT
+                                 (NOT $3::BOOL OR EXISTS (SELECT 1 FROM op_row)) AS op_ok,
+                                 ((SELECT COUNT(*) FROM heads) = 1
+                                   AND EXISTS (SELECT 1 FROM heads WHERE op_id = $4)) AS heads_ok
+                             ),
+                             ok AS (
+                               SELECT (op_ok AND heads_ok) AS passed FROM check_res
+                             ),
+                             del AS (
+                               DELETE FROM op_heads
+                               WHERE repo_id = $1 AND op_id = $4 AND (SELECT passed FROM ok)
+                             ),
+                             ins AS (
+                               INSERT INTO op_heads (repo_id, op_id)
+                               SELECT $1, $2 FROM ok WHERE passed
+                             ),
+                             upd AS (
+                               UPDATE operations SET published = TRUE
+                               WHERE repo_id = $1 AND op_id = $2 AND (SELECT passed FROM ok) AND NOT published
+                             )
+                             SELECT op_ok, heads_ok FROM check_res",
+                        )
+                        .await?;
+                    let row = tx
+                        .query_one(
+                            &cas_stmt,
+                            &[&repo_id, &new_id, &require_op_exists, expected_head],
+                        )
+                        .await?;
+                    let op_ok: bool = row.get(0);
+                    let heads_ok: bool = row.get(1);
+                    if !op_ok {
+                        return Ok(Err(StoreError::MissingDependency {
+                            parent_kind: "op_heads",
+                            missing_kind: "operation",
+                            id_hex: hex::encode(&new_id),
+                        }));
+                    }
+                    if !heads_ok {
+                        return Ok(Err(StoreError::CasConflict(format!(
+                            "op heads changed concurrently in repo '{repo_id}'"
+                        ))));
+                    }
+                    return Ok(Ok(()));
                 }
 
                 let published_row = tx

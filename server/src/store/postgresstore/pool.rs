@@ -16,10 +16,11 @@
 //!
 //! # Concurrency and Merge Invariants
 //! Configures bounded `deadpool-postgres` wait, create, and recycle timeouts plus per-connection
-//! session timeouts (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`)
-//! via `post_create`, starts every mutable transaction with explicit
-//! `IsolationLevel::ReadCommitted`, and retries serialization failures (`40001`) and deadlocks
-//! (`40P01`) with exponential backoff and jitter, returning pooled connections before sleeping.
+//! session defaults (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`,
+//! `default_transaction_isolation = 'read committed'`) via `post_create`, starts every mutable
+//! transaction with explicit `IsolationLevel::ReadCommitted`, and retries serialization failures
+//! (`40001`) and deadlocks (`40P01`) with exponential backoff and jitter, returning pooled
+//! connections before sleeping.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -27,7 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use deadpool_postgres::{Hook, HookError, Object, Timeouts};
+use deadpool_postgres::{Hook, HookError, Object, Timeouts, Transaction as PoolTransaction};
 use tokio::sync::Semaphore;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{IsolationLevel, NoTls, Transaction};
@@ -53,13 +54,19 @@ pub(super) const SESSION_STATEMENT_TIMEOUT: Duration = Duration::from_secs(60);
 /// `tokio::time::timeout` still enforces the exact RPC deadline client-side.
 pub(super) const STATEMENT_TIMEOUT_SLACK: Duration = Duration::from_secs(5);
 
-/// Session-level timeout defaults applied to every newly created pooled connection so stuck
-/// statements, `FOR NO KEY UPDATE` lock waits, and idle-in-transaction sessions cannot pin
-/// cluster-wide `pg_snapshot_xmin` or starve pool capacity.
+/// Session defaults applied to every newly created pooled connection so stuck statements,
+/// `FOR NO KEY UPDATE` lock waits, and idle-in-transaction sessions cannot pin cluster-wide
+/// `pg_snapshot_xmin` or starve pool capacity, and autocommit CTEs run under `READ COMMITTED`
+/// even when the database or role defaults to `serializable`.
+///
+/// Behind a transaction-mode connection pooler, session-level `SET` defaults (including
+/// `default_transaction_isolation = 'read committed'`) are lost across transactions unless the
+/// pooler tracks session parameters or the server/role already defaults to `READ COMMITTED`.
 pub(super) const SESSION_TIMEOUTS_SQL: &str = "\
 SET statement_timeout = '60s'; \
 SET lock_timeout = '10s'; \
-SET idle_in_transaction_session_timeout = '30s';";
+SET idle_in_transaction_session_timeout = '30s'; \
+SET default_transaction_isolation = 'read committed';";
 
 const MAX_TX_ATTEMPTS: usize = 5;
 
@@ -451,7 +458,7 @@ impl PostgresMetadataStore {
     pub(super) async fn run_tx_with_retry<T, F>(&self, mut op: F) -> StoreResult<T>
     where
         F: for<'a, 'b> FnMut(
-            &'a Transaction<'b>,
+            &'a PoolTransaction<'b>,
         ) -> Pin<
             Box<dyn Future<Output = Result<StoreResult<T>, tokio_postgres::Error>> + Send + 'a>,
         >,

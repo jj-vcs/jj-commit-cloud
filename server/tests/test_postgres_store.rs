@@ -2270,6 +2270,17 @@ async fn test_postgres_auto_migrate_and_writes_use_explicit_read_committed() {
         .get(0);
     assert!(has_xid_col, "migrated schema must have commits.commit_xid");
 
+    let session_iso: String = check_client
+        .query_one("SHOW default_transaction_isolation", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        session_iso, "read committed",
+        "post_create must override serializable session default to read committed"
+    );
+    drop(check_client);
+
     let proj = "ser-proj";
     isolated.register_project(proj, None).await.unwrap();
     let cid = vec![0x66; 20];
@@ -2295,7 +2306,51 @@ async fn test_postgres_auto_migrate_and_writes_use_explicit_read_committed() {
     assert_eq!(bound_proj, proj);
     assert_eq!(heads, vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()]);
 
-    drop(check_client);
+    // Seed a non-root parent operation so the concurrent put_operation_for_project CTEs read
+    // operations (parents_ok) while inserting into operations; under serializable isolation
+    // this triggers unretried 40001 SSI conflicts.
+    let parent_op_id = vec![0x80; cc_common::OPERATION_ID_LENGTH];
+    let parent_op = Operation {
+        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        metadata: None,
+        commit_predecessors: Vec::new(),
+        commit_predecessors_set: true,
+    };
+    isolated
+        .put_operation_for_project("ser-repo", proj, &parent_op_id, &parent_op, true)
+        .await
+        .unwrap();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut handles = Vec::with_capacity(8);
+    for i in 0u8..8 {
+        let isolated = Arc::clone(&isolated);
+        let barrier = Arc::clone(&barrier);
+        let parent_op_id = parent_op_id.clone();
+        handles.push(tokio::spawn(async move {
+            let mut op_id = vec![0x88; cc_common::OPERATION_ID_LENGTH];
+            op_id[0] = i.wrapping_add(1);
+            let op = Operation {
+                view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                parents: vec![parent_op_id],
+                metadata: None,
+                commit_predecessors: Vec::new(),
+                commit_predecessors_set: true,
+            };
+            barrier.wait().await;
+            isolated
+                .put_operation_for_project("ser-repo", proj, &op_id, &op, true)
+                .await
+        }));
+    }
+    for handle in handles {
+        handle
+            .await
+            .unwrap()
+            .expect("concurrent put_operation_for_project under serializable default must succeed");
+    }
+
     drop(isolated);
     admin
         .batch_execute(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
@@ -2597,4 +2652,218 @@ async fn test_postgres_concurrent_repo_registration_in_shared_project() {
             .await,
         Err(StoreError::RepoAlreadyExists(_))
     ));
+}
+
+#[tokio::test]
+async fn test_postgres_concurrent_single_head_cas_and_cte_atomicity() {
+    let _tx_gate = PG_CLUSTER_TX_GATE.read().await;
+    let Some(meta) =
+        connect_or_skip("test_postgres_concurrent_single_head_cas_and_cte_atomicity").await
+    else {
+        return;
+    };
+
+    let project_id = unique_id("pg_cas_proj");
+    let repo_id = unique_id("pg_cas_repo");
+    meta.register_repo_in_project(&repo_id, &project_id, None)
+        .await
+        .unwrap();
+
+    // Missing-project put_blob_record CTE must fail with RepoNotFound and leave no orphan blob row.
+    let orphan_blob_id = random_bytes(cc_common::FILE_ID_LENGTH);
+    let orphan_err = meta
+        .put_blob_record(
+            &unique_id("pg_missing_proj"),
+            &BlobRecord {
+                blob_id: orphan_blob_id.clone(),
+                content_size: 4,
+                inline_content: Some(Bytes::from_static(b"abcd")),
+                primary_location: None,
+                replicated_locations: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("put_blob_record for missing project must fail");
+    assert!(matches!(orphan_err, StoreError::RepoNotFound { .. }));
+    assert!(
+        meta.get_global_blob_record(&orphan_blob_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "failed put_blob_record CTE must roll back blobs insert"
+    );
+
+    // Missing-project put_tree CTE must fail with RepoNotFound and leave no orphan rows.
+    let missing_tree_proj = unique_id("pg_missing_tree_proj");
+    let orphan_tree_id = random_bytes(cc_common::TREE_ID_LENGTH);
+    let orphan_tree_err = meta
+        .put_tree(
+            &missing_tree_proj,
+            &orphan_tree_id,
+            &[TreeEntry {
+                name: "file.txt".to_string(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::File(File {
+                        id: random_bytes(cc_common::FILE_ID_LENGTH),
+                        executable: false,
+                        copy_id: Vec::new(),
+                        size_bytes: None,
+                    })),
+                }),
+            }],
+        )
+        .await
+        .expect_err("put_tree for missing project must fail");
+    assert!(matches!(orphan_tree_err, StoreError::RepoNotFound { .. }));
+    let pg_client = meta.checkout_client_for_test().await.unwrap();
+    let orphan_trees: i64 = pg_client
+        .query_one(
+            "SELECT COUNT(*) FROM trees WHERE project_id = $1 AND tree_id = $2",
+            &[&missing_tree_proj, &orphan_tree_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let orphan_entries: i64 = pg_client
+        .query_one(
+            "SELECT COUNT(*) FROM tree_entries WHERE project_id = $1 AND tree_id = $2",
+            &[&missing_tree_proj, &orphan_tree_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        orphan_trees, 0,
+        "failed put_tree CTE must leave no trees row"
+    );
+    assert_eq!(
+        orphan_entries, 0,
+        "failed put_tree CTE must leave no tree_entries rows"
+    );
+
+    // Prepare 8 candidate operations off the initial root head.
+    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let mut candidate_ops = Vec::with_capacity(8);
+    for i in 0u8..8 {
+        let mut op_id = random_bytes(cc_common::OPERATION_ID_LENGTH);
+        op_id[0] = i.wrapping_add(1);
+        let op = Operation {
+            view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+            parents: vec![root_op.clone()],
+            metadata: None,
+            commit_predecessors: Vec::new(),
+            commit_predecessors_set: true,
+        };
+        meta.put_operation_for_project(&repo_id, &project_id, &op_id, &op, true)
+            .await
+            .unwrap();
+        candidate_ops.push(op_id);
+    }
+
+    // Race all 8 single-head CAS operations simultaneously against root_op.
+    // Exactly one must win and the remaining 7 must receive CasConflict, leaving a single head.
+    let barrier = Arc::new(tokio::sync::Barrier::new(candidate_ops.len()));
+    let mut handles = Vec::with_capacity(candidate_ops.len());
+    for op_id in candidate_ops.clone() {
+        let meta = Arc::clone(&meta);
+        let repo_id = repo_id.clone();
+        let root_op = root_op.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            let res = meta
+                .compare_and_swap_op_heads(&repo_id, &[root_op], &op_id)
+                .await;
+            (op_id, res)
+        }));
+    }
+
+    let mut winners = Vec::new();
+    let mut conflicts = 0usize;
+    for handle in handles {
+        let (op_id, res) = handle.await.unwrap();
+        match res {
+            Ok(()) => winners.push(op_id),
+            Err(StoreError::CasConflict(_)) => conflicts += 1,
+            Err(other) => panic!("unexpected CAS error: {other:?}"),
+        }
+    }
+    assert_eq!(winners.len(), 1, "exactly one CAS racer must win");
+    assert_eq!(conflicts, candidate_ops.len() - 1);
+    let winner = winners[0].clone();
+    let final_heads = meta.get_op_heads(&repo_id).await.unwrap().unwrap();
+    assert_eq!(final_heads, winners);
+
+    // Verify published flag: TRUE for the CAS winner and FALSE for every loser.
+    for op_id in &candidate_ops {
+        let published: bool = pg_client
+            .query_one(
+                "SELECT published FROM operations WHERE repo_id = $1 AND op_id = $2",
+                &[&repo_id, op_id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            published,
+            op_id == &winner,
+            "published flag must be true only for the CAS winner"
+        );
+    }
+
+    // Single-head CAS CTE with require_op_exists = true must reject a missing new_id
+    // with MissingDependency and leave op_heads untouched.
+    let missing_op_id = random_bytes(cc_common::OPERATION_ID_LENGTH);
+    let missing_err = meta
+        .update_op_heads_cas_for_project(
+            &repo_id,
+            &project_id,
+            std::slice::from_ref(&winner),
+            &missing_op_id,
+            true,
+        )
+        .await
+        .expect_err("CAS to missing op_id with require_op_exists=true must fail");
+    assert!(matches!(missing_err, StoreError::MissingDependency { .. }));
+    assert_eq!(
+        meta.get_op_heads(&repo_id).await.unwrap().unwrap(),
+        vec![winner.clone()],
+        "failed single-head CAS must not modify op_heads"
+    );
+
+    // Replay-resurrection protection: once winner is superseded, replaying an update_op_heads
+    // for winner must not add it back because operations.published is already TRUE.
+    let newer_op_id = random_bytes(cc_common::OPERATION_ID_LENGTH);
+    let newer_op = Operation {
+        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        parents: vec![winner.clone()],
+        metadata: None,
+        commit_predecessors: Vec::new(),
+        commit_predecessors_set: true,
+    };
+    meta.put_operation_for_project(&repo_id, &project_id, &newer_op_id, &newer_op, true)
+        .await
+        .unwrap();
+    meta.update_op_heads_cas_for_project(
+        &repo_id,
+        &project_id,
+        std::slice::from_ref(&winner),
+        &newer_op_id,
+        true,
+    )
+    .await
+    .unwrap();
+    let after_replay = meta
+        .update_op_heads(&repo_id, &[root_op], &winner)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_replay,
+        vec![newer_op_id.clone()],
+        "replaying already-published CAS winner must not resurrect it"
+    );
+    assert_eq!(
+        meta.get_op_heads(&repo_id).await.unwrap().unwrap(),
+        vec![newer_op_id]
+    );
 }
