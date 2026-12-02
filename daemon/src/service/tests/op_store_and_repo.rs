@@ -22,7 +22,9 @@ use jj_server_common::backend::backend_service_server::{BackendService, BackendS
 use jj_server_common::backend::*;
 use jj_server_common::op_store::op_store_service_server::OpStoreService;
 use jj_server_common::op_store::*;
-use jj_server_common::{EMPTY_TREE_ID_BYTES, ROOT_COMMIT_ID_BYTES, ROOT_OPERATION_ID_BYTES};
+use jj_server_common::{
+    COMMIT_ID_LENGTH, EMPTY_TREE_ID_BYTES, ROOT_COMMIT_ID_BYTES, ROOT_OPERATION_ID_BYTES,
+};
 use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -106,6 +108,83 @@ async fn publish_operation_caches_view_and_operation_for_subsequent_reads() {
     assert_eq!(read_op.metadata.unwrap().description, "published op");
     assert_eq!(mock.state.lock().unwrap().read_view_calls, 0);
     assert_eq!(mock.state.lock().unwrap().read_op_calls, 0);
+}
+
+#[tokio::test]
+async fn write_view_and_publish_operation_cache_canonical_head_ids() {
+    let mock = MockUpstream::default();
+    let url = spawn_mock_upstream(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 8 * 1024 * 1024).unwrap());
+    let proxy = DaemonProxy::new(cache, Arc::new(UpstreamPool::new(None)), None);
+    let (c1, c2) = (vec![0x31; COMMIT_ID_LENGTH], vec![0x32; COMMIT_ID_LENGTH]);
+    let view = |head_ids: Vec<Vec<u8>>| View {
+        head_ids,
+        ..Default::default()
+    };
+
+    let written = OpStoreService::write_view(
+        &proxy,
+        req_with_upstream(
+            WriteViewRequest {
+                repo_id: "view-repo".to_string(),
+                view: Some(view(vec![c2.clone(), c1.clone(), c2.clone()])),
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    let published = OpStoreService::publish_operation(
+        &proxy,
+        req_with_upstream(
+            PublishOperationRequest {
+                repo_id: "publish-repo".to_string(),
+                view: Some(view(vec![c1.clone(), c2.clone(), c1.clone()])),
+                operation: Some(Operation {
+                    parents: vec![ROOT_OPERATION_ID_BYTES.to_vec()],
+                    metadata: Some(OperationMetadata::default()),
+                    commit_predecessors_set: true,
+                    ..Default::default()
+                }),
+                old_op_head_ids: vec![ROOT_OPERATION_ID_BYTES.to_vec()],
+            },
+            &url,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+
+    for (repo_id, view_id) in [
+        ("view-repo", written.view_id),
+        ("publish-repo", published.view_id),
+    ] {
+        let read = OpStoreService::read_view(
+            &proxy,
+            req_with_upstream(
+                ReadViewRequest {
+                    repo_id: repo_id.to_string(),
+                    view_id,
+                },
+                &url,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            read.view.unwrap().head_ids,
+            [c1.clone(), c2.clone()],
+            "{repo_id}"
+        );
+    }
+    // Both reads came from the daemon cache, not the mock upstream (which keeps client order).
+    assert_eq!(mock.state.lock().unwrap().read_view_calls, 0);
 }
 
 #[tokio::test]

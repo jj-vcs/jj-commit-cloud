@@ -32,6 +32,7 @@ use jj_server_common::MAX_GRPC_MESSAGE_BYTES;
 use jj_server_common::op_store::op_store_service_client::OpStoreServiceClient;
 use jj_server_common::op_store::op_store_service_server::OpStoreService;
 use jj_server_common::op_store::*;
+use jj_server_common::with_canonical_head_ids;
 use prost::Message;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
@@ -404,7 +405,7 @@ impl OpStoreService for DaemonProxy {
                     scope,
                     ObjectKind::View,
                     res.view_id.clone(),
-                    Bytes::from(v.encode_to_vec()),
+                    Bytes::from(with_canonical_head_ids(&v).encode_to_vec()),
                     Some(cache_epoch),
                 )
                 .await;
@@ -511,7 +512,7 @@ impl OpStoreService for DaemonProxy {
                     scope.clone(),
                     ObjectKind::View,
                     res.view_id.clone(),
-                    Bytes::from(v.encode_to_vec()),
+                    Bytes::from(with_canonical_head_ids(&v).encode_to_vec()),
                     Some(cache_epoch),
                 )
                 .await;

@@ -17,6 +17,8 @@
 //! # Authority and Crash-Safety Ordering
 //! `put_view`, `put_operation`, and `publish_operation` verify that referenced commits,
 //! views, and parent operations already exist before updating active operation heads.
+//! `put_view` and `publish_operation` store new views with `head_ids` sorted and deduplicated
+//! (see `with_canonical_head_ids`); a view already stored keeps the form it was first written in.
 //!
 //! # Concurrency and Merge Invariants
 //! Operation-head updates remove superseded ancestors while retaining concurrent sibling
@@ -25,6 +27,7 @@
 use std::collections::HashSet;
 
 use jj_server_common::op_store::*;
+use jj_server_common::with_canonical_head_ids;
 
 use super::CompositeStore;
 use crate::store::{IdPrefixResolution, OpId, StoreError, StoreResult, hex_prefix_byte_bounds};
@@ -137,6 +140,8 @@ impl CompositeStore {
             .await
     }
 
+    /// Stores `view` with its `head_ids` in canonical form (see `with_canonical_head_ids`). A
+    /// view already stored under `view_id` is kept as it is (first writer wins).
     pub async fn put_view_for_project(
         &self,
         repo_id: &str,
@@ -144,9 +149,10 @@ impl CompositeStore {
         view_id: &[u8],
         view: &View,
     ) -> StoreResult<()> {
+        let view = with_canonical_head_ids(view);
         if self.config.validate_dependencies
             && let Err(err) = self
-                .validate_view_and_op_commits(expected_project_id, Some(view), None)
+                .validate_view_and_op_commits(expected_project_id, Some(&view), None)
                 .await
         {
             if matches!(err, StoreError::MissingDependency { .. }) {
@@ -157,7 +163,7 @@ impl CompositeStore {
         }
         let res = self
             .metadata
-            .put_view_for_project(repo_id, expected_project_id, view_id, view)
+            .put_view_for_project(repo_id, expected_project_id, view_id, &view)
             .await;
         self.evict_repo_project_on_error(repo_id, Some(expected_project_id), &res);
         res
@@ -477,6 +483,9 @@ impl CompositeStore {
         res
     }
 
+    /// Publishes `op` and stores `view` with its `head_ids` in canonical form (see
+    /// `with_canonical_head_ids`). A view already stored under `view_id` is kept as it is
+    /// (first writer wins).
     pub async fn publish_operation(
         &self,
         repo_id: &str,
@@ -498,6 +507,9 @@ impl CompositeStore {
             .await
     }
 
+    /// Publishes `op` and stores `view` with its `head_ids` in canonical form (see
+    /// `with_canonical_head_ids`). A view already stored under `view_id` is kept as it is
+    /// (first writer wins).
     #[allow(clippy::too_many_arguments)]
     pub async fn publish_operation_for_project(
         &self,
@@ -514,6 +526,7 @@ impl CompositeStore {
                 "op_id must not be ROOT_OPERATION_ID".to_string(),
             ));
         }
+        let view = with_canonical_head_ids(view);
         if self.config.validate_dependencies {
             if op.view_id.as_slice() != view_id
                 && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES
@@ -539,7 +552,7 @@ impl CompositeStore {
                 return Err(err);
             }
             if let Err(err) = self
-                .validate_view_and_op_commits(expected_project_id, Some(view), Some(op))
+                .validate_view_and_op_commits(expected_project_id, Some(&view), Some(op))
                 .await
             {
                 if matches!(err, StoreError::MissingDependency { .. }) {
@@ -555,7 +568,7 @@ impl CompositeStore {
                 repo_id,
                 expected_project_id,
                 view_id,
-                view,
+                &view,
                 op_id,
                 op,
                 old_ids,

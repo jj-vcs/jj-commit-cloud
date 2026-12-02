@@ -862,9 +862,19 @@ impl OpStoreService for MockUpstream {
     }
     async fn write_view(
         &self,
-        _: Request<WriteViewRequest>,
+        request: Request<WriteViewRequest>,
     ) -> Result<Response<WriteViewResponse>, Status> {
-        unused()
+        self.check_auth(request.metadata())?;
+        let meta = request.metadata().clone();
+        let view = request
+            .into_inner()
+            .view
+            .ok_or_else(|| Status::invalid_argument("missing view"))?;
+        let view_id = Sha1::digest(view.encode_to_vec())[..16].to_vec();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.views.insert(view_id.clone(), view);
+        drop(st);
+        Ok(self.with_caller_headers(&meta, WriteViewResponse { view_id }))
     }
     async fn get_op_heads(
         &self,
