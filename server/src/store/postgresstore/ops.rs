@@ -79,16 +79,19 @@ impl PostgresMetadataStore {
         let proto_bytes = op.encode_to_vec();
         let Some(expected_project_id) = expected_project_id else {
             let mut conn = self.checkout_guarded_client().await?;
-            conn.arm_for_query("PostgreSQL write")?;
             // Insert-only so re-writing an already-published operation never resets `published`.
-            let res = run_pg_bounded(
-                "PostgreSQL write",
-                conn.client().execute(
+            let stmt = conn
+                .prepare_cached(
                     "INSERT INTO operations (repo_id, op_id, published, proto_bytes)
                      VALUES ($1, $2, FALSE, $3)
                      ON CONFLICT (repo_id, op_id) DO NOTHING",
-                    &[&repo_id, &op_id, &proto_bytes],
-                ),
+                )
+                .await?;
+            conn.arm_for_query("PostgreSQL write")?;
+            let res = run_pg_bounded(
+                "PostgreSQL write",
+                conn.client()
+                    .execute(&stmt, &[&repo_id, &op_id, &proto_bytes]),
             )
             .await?;
             conn.mark_clean_if_healthy(&res);
@@ -169,7 +172,7 @@ impl PostgresMetadataStore {
                         let rows = tx
                             .query(
                                 "SELECT op_id FROM operations
-                                 WHERE repo_id = $1 AND op_id IN (SELECT UNNEST($2::BYTEA[]))",
+                                 WHERE repo_id = $1 AND op_id = ANY($2)",
                                 &[&repo_id, &chunk],
                             )
                             .await?;
@@ -210,15 +213,18 @@ impl PostgresMetadataStore {
         let proto_bytes = view.encode_to_vec();
         let Some(expected_project_id) = expected_project_id else {
             let mut conn = self.checkout_guarded_client().await?;
-            conn.arm_for_query("PostgreSQL write")?;
-            let res = run_pg_bounded(
-                "PostgreSQL write",
-                conn.client().execute(
+            let stmt = conn
+                .prepare_cached(
                     "INSERT INTO views (repo_id, view_id, proto_bytes)
                      VALUES ($1, $2, $3)
                      ON CONFLICT (repo_id, view_id) DO NOTHING",
-                    &[&repo_id, &view_id, &proto_bytes],
-                ),
+                )
+                .await?;
+            conn.arm_for_query("PostgreSQL write")?;
+            let res = run_pg_bounded(
+                "PostgreSQL write",
+                conn.client()
+                    .execute(&stmt, &[&repo_id, &view_id, &proto_bytes]),
             )
             .await?;
             conn.mark_clean_if_healthy(&res);
@@ -436,7 +442,7 @@ impl PostgresMetadataStore {
                         let rows = tx
                             .query(
                                 "SELECT op_id FROM operations
-                                 WHERE repo_id = $1 AND op_id IN (SELECT UNNEST($2::BYTEA[]))",
+                                 WHERE repo_id = $1 AND op_id = ANY($2)",
                                 &[&repo_id, &chunk],
                             )
                             .await?;
@@ -563,13 +569,13 @@ impl PostgresMetadataStore {
         op_id: &[u8],
     ) -> StoreResult<Option<Operation>> {
         let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached("SELECT proto_bytes FROM operations WHERE repo_id = $1 AND op_id = $2")
+            .await?;
         conn.arm_for_query("PostgreSQL read")?;
         let res = run_pg_bounded(
             "PostgreSQL read",
-            conn.client().query_opt(
-                "SELECT proto_bytes FROM operations WHERE repo_id = $1 AND op_id = $2",
-                &[&repo_id, &op_id],
-            ),
+            conn.client().query_opt(&stmt, &[&repo_id, &op_id]),
         )
         .await?;
         conn.mark_clean_if_healthy(&res);
@@ -631,13 +637,13 @@ impl PostgresMetadataStore {
         view_id: &[u8],
     ) -> StoreResult<Option<View>> {
         let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached("SELECT proto_bytes FROM views WHERE repo_id = $1 AND view_id = $2")
+            .await?;
         conn.arm_for_query("PostgreSQL read")?;
         let res = run_pg_bounded(
             "PostgreSQL read",
-            conn.client().query_opt(
-                "SELECT proto_bytes FROM views WHERE repo_id = $1 AND view_id = $2",
-                &[&repo_id, &view_id],
-            ),
+            conn.client().query_opt(&stmt, &[&repo_id, &view_id]),
         )
         .await?;
         conn.mark_clean_if_healthy(&res);
@@ -656,10 +662,8 @@ impl PostgresMetadataStore {
         repo_id: &str,
     ) -> StoreResult<(String, Vec<OpId>)> {
         let mut conn = self.checkout_guarded_client().await?;
-        conn.arm_for_query("PostgreSQL read")?;
-        let res = run_pg_bounded(
-            "PostgreSQL read",
-            conn.client().query_opt(
+        let stmt = conn
+            .prepare_cached(
                 "SELECT r.project_id,
                         COALESCE(
                           ARRAY_AGG(h.op_id ORDER BY h.added_seq ASC, h.op_id ASC)
@@ -670,8 +674,12 @@ impl PostgresMetadataStore {
                  LEFT JOIN op_heads h ON h.repo_id = r.repo_id
                  WHERE r.repo_id = $1
                  GROUP BY r.project_id",
-                &[&repo_id],
-            ),
+            )
+            .await?;
+        conn.arm_for_query("PostgreSQL read")?;
+        let res = run_pg_bounded(
+            "PostgreSQL read",
+            conn.client().query_opt(&stmt, &[&repo_id]),
         )
         .await?;
         conn.mark_clean_if_healthy(&res);
@@ -689,19 +697,18 @@ impl PostgresMetadataStore {
 
     pub(super) async fn get_op_heads_impl(&self, repo_id: &str) -> StoreResult<Option<Vec<OpId>>> {
         let mut conn = self.checkout_guarded_client().await?;
-        conn.arm_for_query("PostgreSQL read")?;
-        let res = run_pg_bounded(
-            "PostgreSQL read",
-            conn.client().query(
+        let stmt = conn
+            .prepare_cached(
                 "SELECT oh.op_id
                  FROM repositories r
                  LEFT JOIN op_heads oh ON oh.repo_id = r.repo_id
                  WHERE r.repo_id = $1
                  ORDER BY oh.added_seq ASC, oh.op_id ASC",
-                &[&repo_id],
-            ),
-        )
-        .await?;
+            )
+            .await?;
+        conn.arm_for_query("PostgreSQL read")?;
+        let res =
+            run_pg_bounded("PostgreSQL read", conn.client().query(&stmt, &[&repo_id])).await?;
         conn.mark_clean_if_healthy(&res);
         let rows = res.map_err(map_pg_err)?;
         if rows.is_empty() {

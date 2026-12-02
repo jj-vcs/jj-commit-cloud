@@ -267,16 +267,18 @@ impl PostgresMetadataStore {
             return Ok(HashSet::new());
         }
         let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached(
+                "SELECT tree_id FROM trees
+                 WHERE project_id = $1 AND ready = TRUE AND tree_id = ANY($2)",
+            )
+            .await?;
         let mut found = HashSet::with_capacity(tree_ids.len());
         for chunk in tree_ids.chunks(UNNEST_BATCH_SIZE) {
             conn.arm_for_query("PostgreSQL read")?;
             let res = run_pg_bounded(
                 "PostgreSQL read",
-                conn.client().query(
-                    "SELECT tree_id FROM trees
-                     WHERE project_id = $1 AND ready = TRUE AND tree_id = ANY($2)",
-                    &[&project_id, &chunk],
-                ),
+                conn.client().query(&stmt, &[&project_id, &chunk]),
             )
             .await?;
             let rows = match res {
@@ -362,16 +364,18 @@ impl PostgresMetadataStore {
             return Ok(HashSet::new());
         }
         let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached(
+                "SELECT symlink_id FROM symlinks
+                 WHERE project_id = $1 AND symlink_id = ANY($2)",
+            )
+            .await?;
         let mut found = HashSet::with_capacity(symlink_ids.len());
         for chunk in symlink_ids.chunks(UNNEST_BATCH_SIZE) {
             conn.arm_for_query("PostgreSQL read")?;
             let res = run_pg_bounded(
                 "PostgreSQL read",
-                conn.client().query(
-                    "SELECT symlink_id FROM symlinks
-                     WHERE project_id = $1 AND symlink_id = ANY($2)",
-                    &[&project_id, &chunk],
-                ),
+                conn.client().query(&stmt, &[&project_id, &chunk]),
             )
             .await?;
             let rows = match res {
@@ -424,18 +428,20 @@ impl PostgresMetadataStore {
             return Ok(HashMap::new());
         }
         let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached(
+                "SELECT b.blob_id, b.content_size
+                 FROM blobs b
+                 INNER JOIN project_blobs pb ON pb.blob_id = b.blob_id
+                 WHERE pb.project_id = $1 AND pb.blob_id = ANY($2)",
+            )
+            .await?;
         let mut sizes = HashMap::with_capacity(blob_ids.len());
         for chunk in blob_ids.chunks(UNNEST_BATCH_SIZE) {
             conn.arm_for_query("PostgreSQL read")?;
             let res = run_pg_bounded(
                 "PostgreSQL read",
-                conn.client().query(
-                    "SELECT b.blob_id, b.content_size
-                     FROM blobs b
-                     INNER JOIN project_blobs pb ON pb.blob_id = b.blob_id
-                     WHERE pb.project_id = $1 AND pb.blob_id = ANY($2)",
-                    &[&project_id, &chunk],
-                ),
+                conn.client().query(&stmt, &[&project_id, &chunk]),
             )
             .await?;
             let rows = match res {

@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use deadpool_postgres::{Hook, HookError, Object, Timeouts};
 use tokio::sync::Semaphore;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{IsolationLevel, NoTls, Transaction};
 
 use super::codec::{is_retryable_pg_error, map_pg_err, map_pg_err_with_tx_timeout, map_pool_err};
@@ -162,15 +163,38 @@ impl EvictOnIncomplete {
         self.cancel_on_drop = false;
     }
 
+    /// Prepares (or retrieves from `deadpool-postgres`'s per-connection statement cache) a static
+    /// SQL statement while preserving RPC-deadline and cancel-on-drop connection hygiene.
+    ///
+    /// Transaction-mode connection poolers must enable prepared-statement support (for example,
+    /// PgBouncer 1.21+ with `max_prepared_statements > 0`); otherwise use direct connections or
+    /// session-mode pooling.
+    pub(super) async fn prepare_cached(
+        &mut self,
+        sql: &'static str,
+    ) -> StoreResult<tokio_postgres::Statement> {
+        self.arm_for_query("PostgreSQL prepare")?;
+        match run_pg_bounded("PostgreSQL prepare", self.client().prepare_cached(sql)).await? {
+            Ok(stmt) => {
+                self.disarm_cancel_on_drop();
+                Ok(stmt)
+            }
+            Err(err) => {
+                self.mark_clean_if_db_error(&err);
+                Err(map_pg_err(err))
+            }
+        }
+    }
+
     /// Returns the connection to `deadpool` when dropped.
     pub(super) fn mark_clean(&mut self) {
         self.cancel_on_drop = false;
         let _ = self.client.take();
     }
 
-    /// Marks the connection clean only when `res` succeeded or returned a server-side
-    /// PostgreSQL error (`as_db_error().is_some()`), keeping transport/protocol failures
-    /// armed for eviction.
+    /// Marks the connection clean only when `res` succeeded or returned a healthy server-side
+    /// PostgreSQL error. Transport failures and stale-statement errors leave the connection armed
+    /// for eviction without a `CancelRequest`.
     pub(super) fn mark_clean_if_healthy<T>(&mut self, res: &Result<T, tokio_postgres::Error>) {
         self.cancel_on_drop = false;
         if is_healthy_pg_result(res) {
@@ -178,12 +202,11 @@ impl EvictOnIncomplete {
         }
     }
 
-    /// Disarms query cancellation and returns the connection to the pool iff `err` is a
-    /// server-side SQL error (`as_db_error().is_some()`); transport errors stay armed for
-    /// eviction.
+    /// Disarms query cancellation and returns the connection to the pool iff `err` is a healthy
+    /// server-side SQL error. Transport failures and stale-statement errors evict the connection.
     pub(super) fn mark_clean_if_db_error(&mut self, err: &tokio_postgres::Error) {
         self.cancel_on_drop = false;
-        if err.as_db_error().is_some() {
+        if is_healthy_pg_error(err) {
             self.mark_clean();
         }
     }
@@ -213,10 +236,49 @@ pub(super) enum RollbackOutcome {
     CancelAndEvict,
 }
 
+/// Returns `true` when `code` leaves the pooled connection's session and prepared-statement cache
+/// intact. SQLSTATEs indicating a stale statement cache, binary protocol mismatch, or connection
+/// exception (`26000`, `0A000`, `42P05`, `22P03`, and class `08*`) return `false` so the
+/// connection is evicted instead of poisoning the pool.
+pub(super) fn is_healthy_pg_sqlstate(code: &SqlState) -> bool {
+    if code.code().starts_with("08") {
+        return false;
+    }
+    !matches!(
+        *code,
+        SqlState::INVALID_SQL_STATEMENT_NAME
+            | SqlState::FEATURE_NOT_SUPPORTED
+            | SqlState::DUPLICATE_PSTATEMENT
+            | SqlState::INVALID_BINARY_REPRESENTATION
+    )
+}
+
+/// Returns `true` when `err` is a server-side SQL error that leaves the pooled connection usable.
+pub(super) fn is_healthy_pg_error(err: &tokio_postgres::Error) -> bool {
+    let Some(db_err) = err.as_db_error() else {
+        return false;
+    };
+    is_healthy_pg_sqlstate(db_err.code())
+}
+
+/// Rolls back `tx` if `err` left the connection healthy, or drops `tx` and marks the connection
+/// for eviction on transport, protocol, or stale-statement errors.
+pub(super) async fn finish_failed_tx(
+    tx: deadpool_postgres::Transaction<'_>,
+    err: &tokio_postgres::Error,
+) -> RollbackOutcome {
+    if is_healthy_pg_error(err) {
+        rollback_with_deadline(tx).await
+    } else {
+        drop(tx);
+        RollbackOutcome::EvictOnly
+    }
+}
+
 pub(super) fn is_healthy_pg_result<T>(res: &Result<T, tokio_postgres::Error>) -> bool {
     match res {
         Ok(_) => true,
-        Err(err) => err.as_db_error().is_some(),
+        Err(err) => is_healthy_pg_error(err),
     }
 }
 
@@ -515,7 +577,7 @@ impl PostgresMetadataStore {
                                         Err(err)
                                             if is_retryable_pg_error(&err) && retry_allowed =>
                                         {
-                                            let finish = if err.as_db_error().is_some() {
+                                            let finish = if is_healthy_pg_error(&err) {
                                                 RollbackOutcome::Clean
                                             } else {
                                                 RollbackOutcome::EvictOnly
@@ -523,7 +585,7 @@ impl PostgresMetadataStore {
                                             (None, finish)
                                         }
                                         Err(err) => {
-                                            let finish = if err.as_db_error().is_some() {
+                                            let finish = if is_healthy_pg_error(&err) {
                                                 RollbackOutcome::Clean
                                             } else {
                                                 RollbackOutcome::EvictOnly
@@ -543,11 +605,11 @@ impl PostgresMetadataStore {
                                     (Some(Err(store_err)), finish)
                                 }
                                 Err(err) if is_retryable_pg_error(&err) && retry_allowed => {
-                                    let finish = rollback_with_deadline(tx).await;
+                                    let finish = finish_failed_tx(tx, &err).await;
                                     (None, finish)
                                 }
                                 Err(err) => {
-                                    let finish = rollback_with_deadline(tx).await;
+                                    let finish = finish_failed_tx(tx, &err).await;
                                     (
                                         Some(Err(map_pg_err_with_tx_timeout(
                                             err,
@@ -559,7 +621,7 @@ impl PostgresMetadataStore {
                             }
                         }
                         Err(err) if is_retryable_pg_error(&err) && retry_allowed => {
-                            let finish = if err.as_db_error().is_some() {
+                            let finish = if is_healthy_pg_error(&err) {
                                 RollbackOutcome::Clean
                             } else {
                                 RollbackOutcome::EvictOnly
@@ -567,7 +629,7 @@ impl PostgresMetadataStore {
                             (None, finish)
                         }
                         Err(err) => {
-                            let finish = if err.as_db_error().is_some() {
+                            let finish = if is_healthy_pg_error(&err) {
                                 RollbackOutcome::Clean
                             } else {
                                 RollbackOutcome::EvictOnly

@@ -40,8 +40,8 @@ use super::codec::{
     validate_commit_sync_cluster, validate_commit_sync_cursor_snapshot,
 };
 use super::pool::{
-    RollbackOutcome, apply_tx_statement_timeout, is_healthy_pg_result, rollback_with_deadline,
-    run_pg_bounded,
+    RollbackOutcome, apply_tx_statement_timeout, finish_failed_tx, is_healthy_pg_error,
+    is_healthy_pg_result, rollback_with_deadline, run_pg_bounded,
 };
 use super::{PostgresMetadataStore, UNNEST_BATCH_SIZE};
 use crate::store::{CommitId, StoreError, StoreResult};
@@ -159,16 +159,18 @@ impl PostgresMetadataStore {
             return Ok(HashMap::new());
         }
         let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached(
+                "SELECT commit_id, generation FROM commits
+                 WHERE project_id = $1 AND commit_id = ANY($2)",
+            )
+            .await?;
         let mut out = HashMap::with_capacity(commit_ids.len());
         for chunk in commit_ids.chunks(UNNEST_BATCH_SIZE) {
             conn.arm_for_query("PostgreSQL read")?;
             let res = run_pg_bounded(
                 "PostgreSQL read",
-                conn.client().query(
-                    "SELECT commit_id, generation FROM commits
-                     WHERE project_id = $1 AND commit_id IN (SELECT UNNEST($2::BYTEA[]))",
-                    &[&project_id, &chunk],
-                ),
+                conn.client().query(&stmt, &[&project_id, &chunk]),
             )
             .await?;
             let rows = match res {
@@ -209,15 +211,20 @@ impl PostgresMetadataStore {
         })?;
         let proto_bytes = commit.encode_to_vec();
         let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached(
+                "INSERT INTO commits (project_id, commit_id, change_id, generation, proto_bytes)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (project_id, commit_id) DO NOTHING",
+            )
+            .await?;
         conn.arm_for_query("PostgreSQL write")?;
         // Lock-free insert: PostgreSQL assigns `commit_xid = pg_current_xact_id()` via column
         // default without locking the parent `projects` row (FK check takes only `FOR KEY SHARE`).
         let res = run_pg_bounded(
             "PostgreSQL write",
             conn.client().execute(
-                "INSERT INTO commits (project_id, commit_id, change_id, generation, proto_bytes)
-                 VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT (project_id, commit_id) DO NOTHING",
+                &stmt,
                 &[
                     &project_id,
                     &commit_id,
@@ -335,7 +342,7 @@ impl PostgresMetadataStore {
             let tx = match tx_res {
                 Ok(tx) => tx,
                 Err(err) => {
-                    let finish = if err.as_db_error().is_some() {
+                    let finish = if is_healthy_pg_error(&err) {
                         RollbackOutcome::Clean
                     } else {
                         RollbackOutcome::EvictOnly
@@ -368,7 +375,7 @@ impl PostgresMetadataStore {
                     match timeout_res {
                         Ok(applied) => rpc_timeout_applied = applied,
                         Err(err) => {
-                            let finish = rollback_with_deadline(tx).await;
+                            let finish = finish_failed_tx(tx, &err).await;
                             return Ok((Err(map_pg_err(err)), finish));
                         }
                     }
@@ -392,7 +399,7 @@ impl PostgresMetadataStore {
                 let snap_row = match snap_res {
                     Ok(row) => row,
                     Err(err) => {
-                        let finish = rollback_with_deadline(tx).await;
+                        let finish = finish_failed_tx(tx, &err).await;
                         return Ok((
                             Err(map_pg_err_with_tx_timeout(err, rpc_timeout_applied)),
                             finish,
@@ -453,7 +460,7 @@ impl PostgresMetadataStore {
                         let rows = match rows_res {
                             Ok(rows) => rows,
                             Err(err) => {
-                                let finish = rollback_with_deadline(tx).await;
+                                let finish = finish_failed_tx(tx, &err).await;
                                 return Ok((
                                     Err(map_pg_err_with_tx_timeout(err, rpc_timeout_applied)),
                                     finish,
@@ -483,7 +490,7 @@ impl PostgresMetadataStore {
                         let rows = match rows_res {
                             Ok(rows) => rows,
                             Err(err) => {
-                                let finish = rollback_with_deadline(tx).await;
+                                let finish = finish_failed_tx(tx, &err).await;
                                 return Ok((
                                     Err(map_pg_err_with_tx_timeout(err, rpc_timeout_applied)),
                                     finish,

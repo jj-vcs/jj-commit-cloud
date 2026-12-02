@@ -149,13 +149,13 @@ impl PostgresMetadataStore {
 
     pub(super) async fn is_project_registered_impl(&self, project_id: &str) -> StoreResult<bool> {
         let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached("SELECT 1 FROM projects WHERE project_id = $1")
+            .await?;
         conn.arm_for_query("PostgreSQL read")?;
         let res = run_pg_bounded(
             "PostgreSQL read",
-            conn.client().query_opt(
-                "SELECT 1 FROM projects WHERE project_id = $1",
-                &[&project_id],
-            ),
+            conn.client().query_opt(&stmt, &[&project_id]),
         )
         .await?;
         conn.mark_clean_if_healthy(&res);
@@ -168,13 +168,13 @@ impl PostgresMetadataStore {
         repo_id: &str,
     ) -> StoreResult<Option<String>> {
         let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached("SELECT project_id FROM repositories WHERE repo_id = $1")
+            .await?;
         conn.arm_for_query("PostgreSQL read")?;
         let res = run_pg_bounded(
             "PostgreSQL read",
-            conn.client().query_opt(
-                "SELECT project_id FROM repositories WHERE repo_id = $1",
-                &[&repo_id],
-            ),
+            conn.client().query_opt(&stmt, &[&repo_id]),
         )
         .await?;
         conn.mark_clean_if_healthy(&res);
