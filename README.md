@@ -242,6 +242,7 @@ Design and internals:
 
 Project:
 
+* **[Roadmap](docs/roadmap.md):** Feature matrix of what is available on main, what is in progress, and what is planned.
 * **[Contributing](docs/contributing.md):** Contribution workflow and Contributor License Agreement (CLA) details.
 
 ## License
