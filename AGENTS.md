@@ -11,6 +11,7 @@ Use these rules when reading, editing, testing, or reviewing code in [jj-commit-
 * **Local Object-Cache Daemon ([daemon/](daemon/), `jj-commit-cloud-daemon`, binary jj-cc-daemon):** Runs the local gRPC caching proxy (`DaemonProxy`) backed by a two-tier L1 memory + L2 content-addressed disk cache (`TwoTierCache`) and persistent upstream HTTP/2 channel pool (`UpstreamPool`).
 * **Integration Test Utilities ([testutils/](testutils/)):** Compiles jj-cc-server and jj-cc-daemon, exposes the jj-cc-daemon binary path, and spawns ephemeral jj-cc-server, Cloud Spanner emulator, and jjfsd instances for automated tests.
 * **Automation Harness ([xtask/](xtask/), `cargo xtask`):** Orchestrates local, Kubernetes, and Google Cloud environments and end-to-end smoke tests.
+* **Operator Scripts ([scripts/](scripts/)):** Standalone checks run against a deployed server, such as `check-git-import.sh`, which verifies a `jj cc import-git` import against its Git source through `jj cc export-git`.
 
 ## Codebase, Proto, and Comment Conventions
 
