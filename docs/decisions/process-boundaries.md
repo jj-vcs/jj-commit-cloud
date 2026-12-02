@@ -7,7 +7,7 @@ One stateless, native-Rust server (jj-cc-server) built over `jj_lib` serves all 
 * Workstations can opt into a per-user caching daemon (jj-cc-daemon). Ephemeral containers and CI runners connect directly without a daemon. Cloud IDEs and headless services will use a planned Milestone 2+ workspace action API.
 * Milestone 1 ships the unified CLI with direct daemonless mode as the default, the stateless server, and a synchronous write-through daemon over Unix domain socket gRPC with bounded L1 RAM and optional owner-only L2 SSD caches.
 * Milestone 2+ adds high-level server actions, narrow domain read endpoints, an optional unproven fail-open shared server read cache, and a measurement-gated asynchronous daemon work log.
-* Commit Cloud rejects whole-command PTY proxies, typed gRPC command-delegation forks, authoritative daemon databases, VFS magic control files, C++ FFI server hosting, and Milestone 1 async write queues.
+* Commit Cloud rejects whole-command PTY proxies, typed gRPC command-delegation forks, authoritative daemon databases, VFS magic control files, C++ FFI server hosting, Milestone 1 async write queues, and cross-RPC request state such as sequence numbers or in-memory write buffers.
 
 ## Context and Constraints
 
@@ -129,6 +129,14 @@ On head convergence, callers retry only expected-heads races and fail other abor
 
 Async daemon deployments track write-to-flush latency as their SLO. Multiplexed server metrics slice by action with distinct-user cardinality gating. The CLI sends local telemetry over the daemon socket without blocking exit, and refuses telemetry destinations configured in repo-local files.
 
+### Stateless Request Handling
+
+Every jj-cc-server RPC must be self-contained so any replica can serve any request. Cross-RPC request or session state that affects correctness is forbidden, including server-side sequence numbers, in-memory per-workspace write buffers, and handlers that block waiting for an earlier RPC to arrive.
+
+For example, a "write then act" protocol where the client pipelines `WriteChanges(seq=N)` and `RunActions(min_seq=N)` and the server pauses the action in `wait_for_seq` until an in-memory per-workspace buffer applies sequence `N` breaks under per-request load balancing. It requires replica affinity and loses buffered edits on restarts or rollouts.
+
+Bundle dependent data into one request when it is small, such as inlining small file changes in an action RPC. When work must span calls, persist dependencies in durable storage first (content-addressed blobs, or a planned Milestone 2+ durable database-backed queue keyed by request) so any replica can serve the next call. Order dependent writes on the client and let the server verify existence so missing dependencies fail fast instead of waiting. Bounded, non-authoritative process-local state that any replica can drop or rebuild without affecting correctness is allowed: connection pools, prepared-statement caches, metrics, in-flight singleflight deduplication, short-TTL auth and JWKS caches, rate limiters, and opt-in authorized read caches (per-request by default per [Access Control](access-control.md)).
+
 ## Considered Options and Trade-Offs
 
 | Option | Strengths | Drawbacks | Status |
@@ -140,6 +148,7 @@ Async daemon deployments track write-to-flush latency as their SLO. Multiplexed 
 | VFS magic control files for daemon IPC | Reuses existing filesystem mount path | Breaks without direct I/O bypass (userspace NFS), couples VCS commands to mount state | Rejected |
 | C++ server embedding `jj_lib` over FFI | Reuses legacy C++ server frameworks | FFI overhead, fiber-stack limits, panic aborts, async lifetime bugs, dual-language drift | Rejected |
 | Milestone 1 async write-behind daemon | Hides WAN write latency early | Masks transaction, conflict, and VFS bugs behind work-log complexity before measuring WAN latency | Rejected |
+| Cross-RPC request state (sequence numbers, in-memory write buffers) | Lets clients pipeline dependent RPCs without client-side ordering | Needs replica affinity, loses buffered state on restart or rollout, breaks per-request load balancing | Rejected |
 
 ## Current Implementation vs. Planned Evolution
 
@@ -170,6 +179,7 @@ Async daemon deployments track write-to-flush latency as their SLO. Multiplexed 
 * **DO** enforce, in any Milestone 2+ async daemon queue: synchronous pre-enqueue write-permission checks, pre-append deduplication, count and byte batch caps, chunked large-file bypass, per-repository flush barriers off read-cache locks, detached background deadlines with foreground cancellation propagation, and fail-closed containment preventing references to unpersisted objects.
 * **DO** keep server `jj_lib` walks iterative. As Milestone 1 and 2+ resilience and quota layers land, wrap `jj_lib` in panic unwind boundaries, sanitize gRPC errors to valid UTF-8 after truncation, and validate quotas before allocation with isolated service pools and separate short-TTL quota negative caches.
 * **DO NOT** proxy CLI commands over a PTY, fork jj behind typed gRPC delegation, run an authoritative database in jj-cc-daemon, build VCS control planes on VFS magic files, or embed `jj_lib` in a C++ server over FFI.
+* **DO NOT** keep correctness-critical cross-RPC state on jj-cc-server, including server-side sequence numbers, in-memory per-workspace write buffers, or handlers that wait for another RPC (such as `WriteChanges(seq=N)` followed by `RunActions(min_seq=N)` blocking in `wait_for_seq`). Bundle small dependent data into one RPC, or persist it in durable storage first and verify existence so missing dependencies fail fast.
 * **DO NOT** store raw bearer tokens on disk, key long-lived or server caches by rotating tokens, or trust unverified local JWT claims.
 * **DO NOT** place shared caches ahead of authorization or audit checks, cache permission-denied results in object caches, or mix quota negative caches with authorization.
 * **DO NOT** buffer whole large files in daemon RAM, inherit caller deadlines into background flush or cache-refresh loops, silently drop failed acknowledged async writes, or accept telemetry destinations from repo-local config files.
