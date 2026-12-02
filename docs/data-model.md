@@ -18,26 +18,27 @@ A local `.git/objects` directory stores objects for one repository on one machin
 
 <!--
 Diagram styling and update instructions:
-- Uses compact Mermaid flowchart LR (12px font, tight spacing) with per-repository entities (#fff3e0 / #e65100), project-scoped commit-graph entities (#e1f5fe / #01579b), and content-addressed blob storage (#e8f5e9 / #2e7d32).
+- Mermaid flowchart LR with rounded nodes, curvy basis arrows, storage cylinder, and Light/Dark-adaptive translucent fills (no theme override): warm amber (#E07A3824 / #D9732B) for per-repository mutable entities, solid indigo (#4051B5 / #6C7EE1) for the shared Project, medium blue (#4C7BD924 / #4C7BD9) for project-scoped immutable graph entities, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for physical BlobStore, and #4C7BD9 arrows.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"nodeSpacing": 14, "rankSpacing": 24, "padding": 6, "diagramPadding": 8}}}%%
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"curve": "basis", "nodeSpacing": 14, "rankSpacing": 24, "padding": 8}}}%%
 flowchart LR
-    classDef oplog fill:#fff3e0,stroke:#e65100,color:#000;
-    classDef cas fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef storage fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef oplog fill:#E07A3824,stroke:#D9732B,stroke-width:1.5px,rx:10,ry:10;
+    classDef project fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef cas fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef blob fill:#2F9FDF24,stroke:#2F9FDF,stroke-width:1.5px;
 
-    Repo["Repository<br/>repo_id, OpHeads"]:::oplog
-    Op["Operation<br/>OpLog DAG"]:::oplog
-    View["View<br/>heads, bookmarks, @"]:::oplog
-    Ws["Workspace<br/>@, tree_ids"]:::oplog
+    Repo("Repository<br/>repo_id, OpHeads"):::oplog
+    Op("Operation<br/>OpLog DAG"):::oplog
+    View("View<br/>heads, @,<br/>bookmarks"):::oplog
+    Ws("Workspace<br/>@, tree_ids"):::oplog
 
-    Proj["Project<br/>project_id"]:::cas
-    Commit["Commit<br/>parents, change_id"]:::cas
-    Tree["Tree<br/>sorted entries"]:::cas
-    Leaf["File & Symlink<br/>ProjectBlobs"]:::cas
-    Blob["BlobStore<br/>blobs/aa/bb/hex"]:::storage
+    Proj("Project<br/>project_id"):::project
+    Commit("Commit<br/>parents,<br/>change_id"):::cas
+    Tree("Tree<br/>sorted entries"):::cas
+    Leaf("File & Symlink<br/>ProjectBlobs"):::cas
+    Blob[("BlobStore<br/>blobs/aa/bb/hex")]:::blob
 
     Repo --> Op --> View
     Repo --> Ws
@@ -45,6 +46,8 @@ flowchart LR
     View -.-> Commit
     Ws -.-> Commit
     Proj --> Commit --> Tree --> Leaf --> Blob
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 Suppose one Commit Cloud cluster hosts two unrelated codebases, `project_id = "kernel"` (`repo-kernel`) and `project_id = "webapp"` (`repo-alice` and `repo-agent-7`), and both codebases happen to contain an identical `LICENSE` file with Git blob hash $B_L$:
@@ -122,25 +125,27 @@ Protocol Buffer contracts in [backend.proto](../common/proto/backend.proto), [op
 
 <!--
 Diagram styling and update instructions:
-- Uses Mermaid flowchart TD with at most two peer nodes per rank and <br/> line breaks within the page width. Project-scoped tables use light blue (#e1f5fe / #01579b), repository-scoped tables use light orange (#fff3e0 / #e65100), and global blob metadata uses light green (#e8f5e9 / #2e7d32). Solid arrows mark INTERLEAVE IN PARENT relationships; dashed arrows mark scope-key references between top-level tables.
+- Mermaid flowchart TD with rounded table nodes, curvy basis arrows, and Light/Dark-adaptive translucent fills (no theme override): solid indigo (#4051B5 / #6C7EE1) for Projects, medium blue (#4C7BD924 / #4C7BD9) for project-scoped tables, warm amber (#E07A3824 / #D9732B) for repository-scoped tables, sky blue (#2F9FDF24 / #2F9FDF) for global Blobs metadata, and #4C7BD9 arrows. Solid arrows mark INTERLEAVE IN PARENT relationships; dotted arrows mark scope-key references between top-level tables.
 - To update: edit the table nodes or edges below when server/sql/spanner_schema.sql changes and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"curve": "basis", "nodeSpacing": 14, "rankSpacing": 32, "padding": 8}}}%%
 flowchart TD
-    classDef cas fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef oplog fill:#fff3e0,stroke:#e65100,color:#000;
-    classDef storage fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef project fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef cas fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef oplog fill:#E07A3824,stroke:#D9732B,stroke-width:1.5px,rx:10,ry:10;
+    classDef blob fill:#2F9FDF24,stroke:#2F9FDF,stroke-width:1.5px,rx:10,ry:10;
 
-    Repos["Repositories (Top-Level)<br/>PK: (RepoId)<br/>ProjectId & OpHeads"]:::oplog
-    Workspaces["Workspaces (Interleaved)<br/>PK: (RepoId, WorkspaceName)<br/>Non-Key: User"]:::oplog
-    OpsViews["Operations & Views<br/>(Top-Level)<br/>PK: (RepoId, Id)"]:::oplog
+    Repos("Repositories (Top-Level)<br/>PK: (RepoId)<br/>ProjectId & OpHeads"):::oplog
+    Workspaces("Workspaces (Interleaved)<br/>PK: (RepoId, WorkspaceName)<br/>Non-Key: User"):::oplog
+    OpsViews("Operations & Views<br/>(Top-Level)<br/>PK: (RepoId, Id)"):::oplog
 
-    Projects["Projects (Top-Level)<br/>PK: (ProjectId)"]:::cas
-    CommitsSym["Commits, Symlinks &<br/>ProjectBlobs (Top-Level)<br/>PK: (ProjectId, Id)"]:::cas
-    Trees["Trees (Top-Level)<br/>PK: (ProjectId, TreeId)<br/>Ready Flag"]:::cas
-    TreeEntries["TreeEntries (Interleaved)<br/>PK: (ProjectId,<br/>TreeId, Name)"]:::cas
+    Projects("Projects (Top-Level)<br/>PK: (ProjectId)"):::project
+    CommitsSym("Commits, Symlinks &<br/>ProjectBlobs (Top-Level)<br/>PK: (ProjectId, Id)"):::cas
+    Trees("Trees (Top-Level)<br/>PK: (ProjectId, TreeId)<br/>Ready Flag"):::cas
+    TreeEntries("TreeEntries (Interleaved)<br/>PK: (ProjectId,<br/>TreeId, Name)"):::cas
 
-    Blobs["Blobs (Top-Level)<br/>PK: (BlobId)<br/>ContentSize &<br/>PrimaryLocation"]:::storage
+    Blobs("Blobs (Top-Level)<br/>PK: (BlobId)<br/>ContentSize &<br/>PrimaryLocation"):::blob
 
     Repos -->|"INTERLEAVE"| Workspaces
     OpsViews -.->|"RepoId"| Repos
@@ -149,6 +154,8 @@ flowchart TD
     Trees -.->|"ProjectId"| Projects
     Trees -->|"INTERLEAVE"| TreeEntries
     CommitsSym -.->|"BlobId"| Blobs
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 * **Staged Wide-Directory Writes (`Trees.Ready`):** Cloud Spanner caps a single transaction at 80,000 cell mutations. Directories up to 4,000 entries write `Trees` (`Ready = TRUE`) and all `TreeEntries` in one atomic batch; larger directories stage `Ready = FALSE`, stream 4,000-entry batches, and flip `Ready = TRUE` on the final batch so readers never see partial directories.

@@ -29,27 +29,33 @@ jj-commit-cloud splits server persistence in [server/src/store/mod.rs](../server
 
 <!--
 Diagram styling and update instructions:
-- Uses compact Mermaid flowchart LR (12px font, tight spacing) showing jj-cc-server storage layers (#e1f5fe / #01579b for coordinators/wrappers, #e8f5e9 / #2e7d32 for storage backends).
+- Mermaid flowchart LR with rounded nodes, curvy basis arrows, storage cylinders, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for service handlers, solid indigo (#4051B5 / #6C7EE1) for CompositeStore, medium blue (#4C7BD924 / #4C7BD9) for ReplicatedBlobStore and MetadataStore cylinder, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for local BlobStore, dashed sky-blue cylinder for cross-region Origin fallback, and #4C7BD9 arrows.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"nodeSpacing": 16, "rankSpacing": 26, "padding": 6, "diagramPadding": 8}}}%%
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"curve": "basis", "nodeSpacing": 16, "rankSpacing": 28, "padding": 8}}}%%
 flowchart LR
-    classDef component fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef storage fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef client fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef server fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef coord fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef metaStore fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px;
+    classDef blobStore fill:#2F9FDF24,stroke:#2F9FDF,stroke-width:1.5px;
+    classDef fallbackStore fill:#2F9FDF1A,stroke:#2F9FDF,stroke-width:1.5px,stroke-dasharray:5 4;
 
-    Handlers["Service Handlers<br/>Backend & OpStore"]:::component
-    Composite["CompositeStore<br/>Write-Before-Publish"]:::component
-    Repl["ReplicatedBlobStore<br/>Fallback & Optional LRU"]:::component
-    Meta["MetadataStore<br/>Spanner / Postgres /<br/>SQLite / Mem"]:::storage
-    LocalObj["Local BlobStore<br/>Cloud Storage / S3 / Disk"]:::storage
-    OriginObj["Origin BlobStore<br/>Cross-Region Peer Store"]:::storage
+    Handlers("Service Handlers<br/>Backend & OpStore"):::client
+    Composite("CompositeStore<br/>Write-Before-Publish"):::server
+    Repl("ReplicatedBlobStore<br/>Fallback & Optional LRU"):::coord
+    Meta[("MetadataStore<br/>Spanner / Postgres /<br/>SQLite / Mem")]:::metaStore
+    LocalObj[("Local BlobStore<br/>Cloud Storage / S3 / Disk")]:::blobStore
+    OriginObj[("Origin BlobStore<br/>Cross-Region Peer Store")]:::fallbackStore
 
     Handlers --> Composite
     Composite -->|"Metadata"| Meta
     Composite -->|"Blobs"| Repl
     Repl -->|"Primary"| LocalObj
-    Repl -->|"Fallback"| OriginObj
+    Repl -.->|"Fallback"| OriginObj
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 `MetadataStore` owns project and repository registration, active operation heads, commits with topological generation numbers ($\max(\text{parent generation}) + 1$), directory trees, short UTF-8 symlink target paths, repository views, operation log nodes, blob ownership links (`ProjectBlobs`), and the global blob location registry (`Blobs`). Keeping symlink targets in `MetadataStore` avoids object-store roundtrips during tree walks while hashing targets as Git `blob` objects for 1:1 Git compatibility.
@@ -111,11 +117,11 @@ Suppose Agent 1 in `us-central1` modifies `src/lib.rs` (producing file blob $B_2
 
 <!--
 Diagram styling and update instructions:
-- Uses compact Mermaid sequenceDiagram (12px font, reduced actor height and margins) with short message labels to keep both width and height small.
+- Compact Mermaid sequenceDiagram styled with the Light/Dark-safe jj base theme: solid indigo actor cards (#4051B5 / #6C7EE1, white text) and #4C7BD9 lifelines, arrows, and message text that read on light and dark pages. Wrap long messages with <br/> to keep width under 850px.
 - To update: edit the sequence steps below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "12px"}, "sequence": {"actorMargin": 14, "width": 110, "height": 36, "boxMargin": 6, "messageMargin": 22, "diagramMarginX": 6, "diagramMarginY": 6}}}%%
+%%{init: {"theme": "base", "themeVariables": {"fontSize": "12px", "primaryColor": "#223052", "primaryBorderColor": "#4C7BD9", "primaryTextColor": "#EDF2FA", "lineColor": "#4C7BD9", "actorBkg": "#4051B5", "actorBorder": "#6C7EE1", "actorTextColor": "#FFFFFF", "actorLineColor": "#4C7BD9", "signalColor": "#4C7BD9", "signalTextColor": "#4C7BD9", "labelBoxBkgColor": "#223052", "labelBoxBorderColor": "#4C7BD9", "labelTextColor": "#EDF2FA", "loopTextColor": "#4C7BD9", "noteBkgColor": "#223052", "noteBorderColor": "#4C7BD9", "noteTextColor": "#EDF2FA", "activationBkgColor": "#223052", "activationBorderColor": "#4C7BD9", "sequenceNumberColor": "#FFFFFF"}, "sequence": {"actorMargin": 14, "width": 110, "height": 38, "boxMargin": 14, "boxTextMargin": 8, "messageMargin": 34, "diagramMarginX": 6, "diagramMarginY": 6}}}%%
 sequenceDiagram
     autonumber
     participant Writer as Agent 1<br/>(us-central1)
@@ -126,18 +132,18 @@ sequenceDiagram
     Writer->>SrvUS: WriteFileStream(B2)
     SrvUS->>GcsUS: PutObject(B2, write-once)
     GcsUS-->>SrvUS: 200 OK / 412 Exists
-    SrvUS->>Span: Insert-if-absent Blobs(primary=uc1) + ProjectBlobs
-    Writer->>SrvUS: WriteTree(T2) + WriteCommit(C2) + UpdateOpHeads
-    SrvUS->>Span: Validate deps & commit C2 + OpHeads
+    SrvUS->>Span: Insert-if-absent Blobs(primary=uc1)<br/>+ ProjectBlobs
+    Writer->>SrvUS: WriteTree(T2) + WriteCommit(C2)<br/>+ UpdateOpHeads
+    SrvUS->>Span: Validate deps & commit<br/>C2 + OpHeads
 ```
 
 <!--
 Diagram styling and update instructions:
-- Uses compact Mermaid sequenceDiagram (12px font, reduced actor height and margins) with short message labels to keep both width and height small.
+- Compact Mermaid sequenceDiagram styled with the Light/Dark-safe jj base theme: solid indigo actor cards (#4051B5 / #6C7EE1, white text), deep navy par label box (#223052 / #4C7BD9, #EDF2FA text), and #4C7BD9 lifelines, arrows, and message text that read on light and dark pages. Wrap long messages with <br/> to keep width under 850px.
 - To update: edit the sequence steps below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "12px"}, "sequence": {"actorMargin": 14, "width": 110, "height": 36, "boxMargin": 6, "messageMargin": 22, "diagramMarginX": 6, "diagramMarginY": 6}}}%%
+%%{init: {"theme": "base", "themeVariables": {"fontSize": "12px", "primaryColor": "#223052", "primaryBorderColor": "#4C7BD9", "primaryTextColor": "#EDF2FA", "lineColor": "#4C7BD9", "actorBkg": "#4051B5", "actorBorder": "#6C7EE1", "actorTextColor": "#FFFFFF", "actorLineColor": "#4C7BD9", "signalColor": "#4C7BD9", "signalTextColor": "#4C7BD9", "labelBoxBkgColor": "#223052", "labelBoxBorderColor": "#4C7BD9", "labelTextColor": "#EDF2FA", "loopTextColor": "#4C7BD9", "noteBkgColor": "#223052", "noteBorderColor": "#4C7BD9", "noteTextColor": "#EDF2FA", "activationBkgColor": "#223052", "activationBorderColor": "#4C7BD9", "sequenceNumberColor": "#FFFFFF"}, "sequence": {"actorMargin": 12, "width": 106, "height": 38, "boxMargin": 14, "boxTextMargin": 8, "messageMargin": 34, "diagramMarginX": 6, "diagramMarginY": 6}}}%%
 sequenceDiagram
     autonumber
     participant Reader as Agent 2<br/>(europe-west1)
@@ -147,16 +153,16 @@ sequenceDiagram
     participant GcsUS as Cloud Storage<br/>(jj-blobs-uc1)
 
     Reader->>SrvEU: ReadFile(B2)
-    SrvEU->>Span: GetBlobRecord(ProjectId, B2)
+    SrvEU->>Span: GetBlobRecord<br/>(ProjectId, B2)
     Span-->>SrvEU: Exists (primary=uc1)
     SrvEU->>GcsEU: GetObject(B2)
     GcsEU-->>SrvEU: 404 NotFound
     SrvEU->>GcsUS: Fallback GetObject(B2)
     GcsUS-->>SrvEU: 200 OK (stream B2)
-    SrvEU-->>Reader: Stream ReadFile chunks
+    SrvEU-->>Reader: Stream ReadFile<br/>chunks
     par Background Read-Repair
         SrvEU->>GcsEU: PutObject(B2, write-once)
-        SrvEU->>Span: Best-effort append ew1 to ReplicatedLocations
+        SrvEU->>Span: Best-effort append ew1<br/>to ReplicatedLocations
     end
 ```
 

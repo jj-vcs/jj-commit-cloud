@@ -44,11 +44,12 @@ Merging heads inside a read RPC couples read availability to write permissions, 
 
 <!--
 Diagram styling and update instructions:
-- Compact Mermaid sequenceDiagram using default Mermaid theme palette, showing additive writes, pure GetOpHeads reads, and CAS-guarded ReconcileOpHeads across stateless replicas.
-- Keep participant labels and messages concise with <br/> breaks so the diagram fits standard page width.
+- Compact Mermaid sequenceDiagram styled with the Light/Dark-safe jj base theme: solid indigo actor cards (#4051B5 / #6C7EE1, white text), deep navy note cards (#223052 / #4C7BD9, #EDF2FA text) that mask lifelines, and #4C7BD9 lifelines, arrows, and message text that read on light and dark pages.
+- Keep participant labels and messages concise with <br/> breaks so the diagram fits standard page width. Never use semicolons inside Note lines.
 - To update: edit participants or arrows if OpStoreService RPC names or CAS retry behavior change.
 -->
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontSize": "12px", "primaryColor": "#223052", "primaryBorderColor": "#4C7BD9", "primaryTextColor": "#EDF2FA", "lineColor": "#4C7BD9", "actorBkg": "#4051B5", "actorBorder": "#6C7EE1", "actorTextColor": "#FFFFFF", "actorLineColor": "#4C7BD9", "signalColor": "#4C7BD9", "signalTextColor": "#4C7BD9", "labelBoxBkgColor": "#223052", "labelBoxBorderColor": "#4C7BD9", "labelTextColor": "#EDF2FA", "loopTextColor": "#4C7BD9", "noteBkgColor": "#223052", "noteBorderColor": "#4C7BD9", "noteTextColor": "#EDF2FA", "activationBkgColor": "#223052", "activationBorderColor": "#4C7BD9", "sequenceNumberColor": "#FFFFFF"}, "sequence": {"actorMargin": 16, "width": 120, "height": 42, "boxMargin": 14, "boxTextMargin": 8, "messageMargin": 34, "diagramMarginX": 8, "diagramMarginY": 8}}}%%
 sequenceDiagram
     autonumber
     participant A as Client A

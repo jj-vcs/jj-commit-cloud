@@ -44,27 +44,29 @@ Following [Process Boundaries](process-boundaries.md), multi-credential workstat
 
 <!--
 Diagram styling and update instructions:
-- Compact top-down Mermaid flowchart TD showing Request -> Auth/ACL/Audit Gate -> ProjectBlobs / Path-Bound Ownership -> Optional Shared Read Cache (Unproven) -> Deduplicated BlobStore, with planned non-versioned Repository ACLs outside the OpLog.
-- Palette: #fce4ec / #880e4f for auth/ACL gates, #f3e5f5 / #6a1b9a for read caches, #e1f5fe / #01579b for requests and ownership metadata, #fff3e0 / #e65100 for versioned OpLog state, #e8f5e9 / #2e7d32 for deduplicated physical storage.
+- Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinder, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for incoming requests, solid indigo (#4051B5 / #6C7EE1) for the active auth/ACL gate, dashed subtle blue for planned non-versioned Repository ACLs, warm amber (#E07A3824 / #D9732B) for versioned OpLog state, medium blue (#4C7BD924 / #4C7BD9) for ownership metadata, dashed soft violet (#8E6CC424 / #8E6CC4) for optional unproven read cache, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for physical BlobStore, and #4C7BD9 arrows.
 - To update: edit node labels or edges below; keep flowchart TD narrow for page readability.
 -->
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 20, "rankSpacing": 36, "padding": 10}}}%%
 flowchart TD
-    classDef gate fill:#fce4ec,stroke:#880e4f,color:#000;
-    classDef cache fill:#f3e5f5,stroke:#6a1b9a,color:#000;
-    classDef meta fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef hist fill:#fff3e0,stroke:#e65100,color:#000;
-    classDef blob fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef client fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef gate fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef planned fill:#4C7BD90A,stroke:#4C7BD9,stroke-width:1.5px,stroke-dasharray:5 4,rx:10,ry:10;
+    classDef cache fill:#8E6CC424,stroke:#8E6CC4,stroke-width:1.5px,stroke-dasharray:5 4,rx:10,ry:10;
+    classDef meta fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef oplog fill:#E07A3824,stroke:#D9732B,stroke-width:1.5px,rx:10,ry:10;
+    classDef blob fill:#2F9FDF24,stroke:#2F9FDF,stroke-width:1.5px;
 
-    Req["Incoming gRPC Request<br/>(Caller Identity / Planned Scoped Token)"]:::meta
-    Gate["Auth, ACL, and Audit Gate<br/>(Runs Ahead of Every Cache)"]:::gate
+    Req("Incoming gRPC Request<br/>Caller Identity /<br/>Planned Scoped Token"):::client
+    Gate("Auth, ACL, and Audit Gate<br/>Runs Ahead of Every Cache"):::gate
 
-    RepoAcl["Non-Versioned Repository ACLs (Planned)<br/>(Outside OpLog: Immune to jj op restore)"]:::gate
-    OpLog["Versioned OpLog and Views<br/>(Reversible via jj undo / jj op restore)"]:::hist
+    RepoAcl("Non-Versioned Repository ACLs<br/>Planned: Outside OpLog,<br/>Immune to jj op restore"):::planned
+    OpLog("Versioned OpLog and Views<br/>Reversible via<br/>jj undo / jj op restore"):::oplog
 
-    Ownership["ProjectBlobs & Path-Bound Metadata<br/>(Verify ProjectId, Id[, FilePath])"]:::meta
-    Cache["Optional Shared Read Cache (Unproven)<br/>(Authorized Per-Hit; OK-Only; No Cached Denials)"]:::cache
-    BlobStore["Deduplicated Physical BlobStore<br/>(Cloud Storage / S3 / Local Disk)"]:::blob
+    Ownership("ProjectBlobs &<br/>Path-Bound Metadata<br/>Verify ProjectId, Id[, FilePath]"):::meta
+    Cache("Optional Shared Read Cache<br/>Unproven: Authorized Per-Hit;<br/>OK-Only; No Cached Denials"):::cache
+    BlobStore[("Deduplicated Physical BlobStore<br/>Cloud Storage / S3 / Local Disk")]:::blob
 
     Req --> Gate
     Gate -->|"Check Mutable-State ACL"| RepoAcl
@@ -72,6 +74,8 @@ flowchart TD
     Gate -->|"Verify Ownership"| Ownership
     Ownership -->|"Lookup Verified Digest"| Cache
     Cache -->|"Cache Miss"| BlobStore
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 ### Non-Versioned Repository ACLs

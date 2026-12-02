@@ -6,16 +6,16 @@ Daily work does not change. `jj status`, `jj diff`, `jj new`, `jj describe`, `jj
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. Shape and line style carry the meaning: cylinders are storage, the filled box is the server, a dashed outline is a companion project, and dotted arrows are the optional cached path.
+- Mermaid flowchart with rounded nodes, curvy basis arrows, translucent 8-digit hex fills that adapt to GitHub Light and Dark modes (omitting theme override so text follows the page theme), and a simplified blue-only jj palette: solid indigo (#4051B5) for the server, subtle blue tint (#4C7BD90F / #4C7BD9) for clients, dashed subtle blue (#4C7BD90A) for companion jj-vfs, tinted blue panels (#4C7BD912) for subgraphs, medium blue cylinders (#4C7BD924) for storage, and #4C7BD9 arrows. No green, yellow, or red.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontSize": "13px", "lineColor": "#4C7BD9", "primaryColor": "#FFFFFF", "primaryBorderColor": "#4051B5", "primaryTextColor": "#0E254F", "clusterBkg": "#F7F9FC", "clusterBorder": "#C5D2E4", "titleColor": "#0E254F", "edgeLabelBackground": "#FFFFFF"}, "flowchart": {"nodeSpacing": 22, "rankSpacing": 40, "padding": 10}}}%%
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 22, "rankSpacing": 40, "padding": 14, "subGraphTitleMargin": {"top": 6, "bottom": 10}}}}%%
 flowchart LR
-    classDef client fill:#FFFFFF,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
-    classDef companion fill:#FFFFFF,stroke:#4051B5,stroke-width:1.5px,stroke-dasharray:5 4,color:#0E254F,rx:10,ry:10;
-    classDef server fill:#4051B5,stroke:#0E254F,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
-    classDef store fill:#EDF2FA,stroke:#0E254F,stroke-width:1.5px,color:#0E254F;
+    classDef client fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef companion fill:#4C7BD90A,stroke:#4C7BD9,stroke-width:1.5px,stroke-dasharray:5 4,rx:10,ry:10;
+    classDef server fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef store fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px;
 
     subgraph Machine["Each workstation, VM, or agent sandbox"]
         Cli("jj client"):::client
@@ -37,10 +37,10 @@ flowchart LR
     Server --> Db
     Server --> Blob
 
-    style Machine rx:12,ry:12
-    style Service rx:12,ry:12
+    style Machine fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+    style Service fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
 
-    linkStyle default stroke-width:1.5px
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 Solid arrows are direct calls to the server. Dotted arrows are the optional path through the local cache. Cylinders are storage, and the dashed outline marks jj-vfs as a companion project.
@@ -156,15 +156,15 @@ One Commit Cloud deployment serves an entire team or organization, separating sh
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. The filled box is the shared project, tinted boxes are repositories, and white boxes are workspaces.
+- Mermaid flowchart with rounded nodes, curvy basis arrows, and light/dark-adaptive translucent fills (no theme override): solid indigo (#4051B5) for the shared project, medium blue tint (#4C7BD924) for repositories, subtle blue tint (#4C7BD90F) for workspaces, and #4C7BD9 arrows. No green, yellow, or red.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontSize": "13px", "lineColor": "#4C7BD9", "primaryColor": "#FFFFFF", "primaryBorderColor": "#4051B5", "primaryTextColor": "#0E254F", "clusterBkg": "#F7F9FC", "clusterBorder": "#C5D2E4", "titleColor": "#0E254F", "edgeLabelBackground": "#FFFFFF"}, "flowchart": {"nodeSpacing": 22, "rankSpacing": 40, "padding": 10}}}%%
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 22, "rankSpacing": 40, "padding": 10}}}%%
 flowchart TD
-    classDef project fill:#4051B5,stroke:#0E254F,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
-    classDef repo fill:#EDF2FA,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
-    classDef ws fill:#FFFFFF,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
+    classDef project fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef repo fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef ws fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
 
     Project("Project<br/>one codebase: shared commits, trees, and files"):::project
     RepoA("Repository<br/>Alice's operation log and bookmarks"):::repo
@@ -179,7 +179,7 @@ flowchart TD
     RepoA --> Ws2
     RepoB --> Ws3
 
-    linkStyle default stroke-width:1.5px
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 One project holds the history of a codebase once. Each person or agent gets a repository on top of it, and each checkout is a workspace.
@@ -190,14 +190,14 @@ Writers never acquire repository locks. Parallel edits from multiple terminals o
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows that read on light and dark pages. No green, yellow, or red. White boxes are operations written by clients and the filled box is the merge the server records.
+- Mermaid flowchart with rounded nodes, curvy basis arrows, and light/dark-adaptive translucent fills (no theme override): subtle blue tint (#4C7BD90F) for client operations, solid indigo (#4051B5) for the server merge, and #4C7BD9 arrows. No green, yellow, or red.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontSize": "13px", "lineColor": "#4C7BD9", "primaryColor": "#FFFFFF", "primaryBorderColor": "#4051B5", "primaryTextColor": "#0E254F", "clusterBkg": "#F7F9FC", "clusterBorder": "#C5D2E4", "titleColor": "#0E254F", "edgeLabelBackground": "#FFFFFF"}, "flowchart": {"nodeSpacing": 22, "rankSpacing": 40, "padding": 10}}}%%
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 22, "rankSpacing": 40, "padding": 10}}}%%
 flowchart LR
-    classDef op fill:#FFFFFF,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
-    classDef merged fill:#4051B5,stroke:#0E254F,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef op fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef merged fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
 
     Start("Operation 1<br/>shared starting point"):::op
     A("Operation 2a<br/>Alice rebases a stack"):::op
@@ -207,7 +207,7 @@ flowchart LR
     Start --> A --> Merged
     Start --> B --> Merged
 
-    linkStyle default stroke-width:1.5px
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 Neither writer waits for the other. Both operations are recorded, and the server adds a third that combines them.

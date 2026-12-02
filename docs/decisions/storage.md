@@ -69,29 +69,32 @@ To prevent dangling references without mutable verification flags or lock conten
 
 <!--
 Diagram styling and update instructions:
-- Compact Mermaid flowchart TD: Commodity BlobStore (#e8f5e9 / #2e7d32), project graph tables (#e1f5fe / #01579b), repo tables (#fff3e0 / #e65100).
+- Compact Mermaid flowchart TD with rounded nodes, curvy basis arrows, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for the writer, soft violet (#8E6CC424 / #8E6CC4) for Phase 1 verification, solid indigo (#4051B5 / #6C7EE1) for the atomic Phase 2 commit transaction, medium blue (#4C7BD924 / #4C7BD9) for project graph tables, warm amber (#E07A3824 / #D9732B) for repository tables, sky blue (#2F9FDF24 / #2F9FDF) for BlobStore upload and global Blobs metadata, and #4C7BD9 arrows.
 - Update labels/edges when write ordering, Views scoping, or interleaving changes; keep at most two peer nodes per rank.
 -->
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"curve": "basis", "nodeSpacing": 18, "rankSpacing": 32, "padding": 8}}}%%
 flowchart TD
-    classDef flow fill:#f3e5f5,stroke:#6a1b9a,color:#000;
-    classDef graph fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef repo fill:#fff3e0,stroke:#e65100,color:#000;
-    classDef blob fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef client fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef step fill:#8E6CC424,stroke:#8E6CC4,stroke-width:1.5px,rx:10,ry:10;
+    classDef commitTx fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef projGraph fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef oplog fill:#E07A3824,stroke:#D9732B,stroke-width:1.5px,rx:10,ry:10;
+    classDef blobStep fill:#2F9FDF24,stroke:#2F9FDF,stroke-width:1.5px,rx:10,ry:10;
 
-    Writer["Writer (CLI / Agent)<br/>Bottom-Up Publish"]:::flow
-    BlobPut["1. BlobStore Upload<br/>Cloud Storage / S3 / Disk<br/>(Write-Once, Server Digest)"]:::blob
-    Phase1["2. Phase 1: Lock-Free Read-Only<br/>Verify Direct Deps & Blobs"]:::flow
-    Phase2["3. Phase 2: Short Write Txn<br/>Insert Rows & Additive OpHeads"]:::flow
+    Writer("Writer (CLI / Agent)<br/>Bottom-Up Publish"):::client
+    BlobPut("1. BlobStore Upload<br/>Cloud Storage / S3 / Disk<br/>Write-Once, Server Digest"):::blobStep
+    Phase1("2. Phase 1: Lock-Free Read-Only<br/>Verify Direct Deps & Blobs"):::step
+    Phase2("3. Phase 2: Short Write Txn<br/>Insert Rows & Additive OpHeads"):::commitTx
 
-    GraphTop["Top-Level Project Graph<br/>Commits, Trees, Symlinks,<br/>ProjectBlobs"]:::graph
-    RepoTop["Repositories (Top-Level)<br/>Opaque RepoId & OpHeads"]:::repo
+    GraphTop("Top-Level Project Graph<br/>Commits, Trees, Symlinks,<br/>ProjectBlobs"):::projGraph
+    RepoTop("Repositories (Top-Level)<br/>Opaque RepoId & OpHeads"):::oplog
 
-    TreeEnt["TreeEntries (Interleaved)<br/>(ProjectId, TreeId, Name)"]:::graph
-    Ws["Workspaces (Interleaved)<br/>Attached Checkouts"]:::repo
+    TreeEnt("TreeEntries (Interleaved)<br/>(ProjectId, TreeId, Name)"):::projGraph
+    Ws("Workspaces (Interleaved)<br/>Attached Checkouts"):::oplog
 
-    BlobsMeta["Blobs (Top-Level)<br/>Size & Locations"]:::blob
-    OpsViews["Operations & Views (Top-Level)<br/>Reachability GC & Project Views Planned"]:::repo
+    BlobsMeta("Blobs (Top-Level)<br/>Size & Locations"):::blobStep
+    OpsViews("Operations & Views (Top-Level)<br/>Reachability GC &<br/>Project Views Planned"):::oplog
 
     Writer --> BlobPut --> Phase1 --> Phase2
     Phase2 --> GraphTop
@@ -100,6 +103,8 @@ flowchart TD
     RepoTop -->|"INTERLEAVE"| Ws
     GraphTop -.->|"BlobId"| BlobsMeta
     RepoTop -.->|"RepoId"| OpsViews
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 Writers publish blobs and symlinks first, then trees, commits, views, operations, and repository heads. Phase 1 checks direct dependencies, including `ProjectBlobs` ownership, in a lock-free read-only lookup (`single_use()` on Spanner). Phase 2 inserts immutable rows in short write transactions (`write_only_transaction()` on Spanner) and updates mutable state in short atomic per-repository transactions (`Serializable` on Spanner, and `READ COMMITTED` with narrow parent-row locks on PostgreSQL per [Portability and Scale](portability-and-scale.md)). Across backends, propagate RPC cancellation into parallel Phase 1 reads to stop zombie queries, and write ancestry walks iteratively instead of recursively. Once per-commit path indexing lands, the server recomputes or verifies modified-path and modified-subtree lists itself.

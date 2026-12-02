@@ -10,20 +10,23 @@ For the conceptual architecture and domain schemas, read [System Design](design.
 
 <!--
 Diagram styling and update instructions:
-- Uses Mermaid flowchart TD with quoted node labels, <br/> line breaks that keep the diagram within the page width, and standard palette classes (#e1f5fe fill, #01579b border for active components; #e8f5e9 fill, #2e7d32 border for storage backends).
+- Mermaid flowchart TD with rounded nodes, curvy basis arrows, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for client and daemon crates, medium blue (#4C7BD924 / #4C7BD9) for shared cc-common stubs, solid indigo (#4051B5 / #6C7EE1) for jj-cc-server, soft violet (#8E6CC424 / #8E6CC4) for xtask and testutils tooling, and #4C7BD9 arrows.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 20, "rankSpacing": 34, "padding": 10}}}%%
 flowchart TD
-    classDef component fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef storage fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef client fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef core fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef server fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef tooling fill:#8E6CC424,stroke:#8E6CC4,stroke-width:1.5px,rx:10,ry:10;
 
-    Cli["cli<br/>(Custom jj Binary &<br/>jj cc Commands)"]:::component
-    Lib["lib (cc-lib)<br/>(Pluggable jj_lib<br/>Storage Traits)"]:::component
-    Daemon["daemon<br/>(jj-cc-daemon Local<br/>L1/L2 Cache)"]:::component
-    Common["common (cc-common)<br/>(Protobuf Stubs &<br/>Hash Constants)"]:::component
-    Server["server<br/>(jj-cc-server &<br/>Storage Engines)"]:::component
-    Xtask["xtask & testutils<br/>(Orchestration, Smoke<br/>& Test Harnesses)"]:::storage
+    Cli("cli<br/>Custom jj Binary &<br/>jj cc Commands"):::client
+    Lib("lib (cc-lib)<br/>Pluggable jj_lib<br/>Storage Traits"):::client
+    Daemon("daemon<br/>jj-cc-daemon Local<br/>L1/L2 Cache"):::client
+    Common("common (cc-common)<br/>Protobuf Stubs &<br/>Hash Constants"):::core
+    Server("server<br/>jj-cc-server &<br/>Storage Engines"):::server
+    Xtask("xtask & testutils<br/>Orchestration, Smoke<br/>& Test Harnesses"):::tooling
 
     Cli --> Lib
     Lib --> Common
@@ -33,6 +36,8 @@ flowchart TD
     Xtask --> Server
     Xtask --> Daemon
     Xtask --> Cli
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 Workspace members declared in [Cargo.toml](../Cargo.toml):
@@ -64,21 +69,25 @@ Editing [common/proto/backend.proto](../common/proto/backend.proto), [common/pro
 
 <!--
 Diagram styling and update instructions:
-- Uses Mermaid flowchart TD with quoted node labels, <br/> line breaks that keep the diagram within the page width, and standard palette classes (#e1f5fe fill, #01579b border for active components; #e8f5e9 fill, #2e7d32 border for storage backends).
+- Mermaid flowchart TD with rounded nodes, curvy basis arrows, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for bottom-up object writes, warm amber (#E07A3824 / #D9732B) for repository views and operations, solid indigo (#4051B5 / #6C7EE1) for the final OpHeads publication step, and #4C7BD9 arrows.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 20, "rankSpacing": 30, "padding": 10}}}%%
 flowchart TD
-    classDef component fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef storage fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef step fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef oplog fill:#E07A3824,stroke:#D9732B,stroke-width:1.5px,rx:10,ry:10;
+    classDef publish fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
 
-    Leaf["1. Files & Symlinks"]:::component
-    Tree["2. Directory Trees"]:::component
-    Commit["3. Commits"]:::component
-    ViewOp["4. Views & Operations"]:::component
-    Heads["5. Active OpHeads"]:::storage
+    Leaf("1. Files & Symlinks"):::step
+    Tree("2. Directory Trees"):::step
+    Commit("3. Commits"):::step
+    ViewOp("4. Views & Operations"):::oplog
+    Heads("5. Active OpHeads"):::publish
 
     Leaf --> Tree --> Commit --> ViewOp --> Heads
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 ## Extending Storage Backends
@@ -95,24 +104,28 @@ Graph metadata and raw file byte streams have distinct consistency and scaling r
 
 <!--
 Diagram styling and update instructions:
-- Uses Mermaid flowchart TD with quoted node labels, <br/> line breaks that keep the diagram within the page width, and standard palette classes (#e1f5fe fill, #01579b border for active components; #e8f5e9 fill, #2e7d32 border for storage backends).
+- Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinder, and Light/Dark-adaptive translucent fills (no theme override): solid indigo (#4051B5 / #6C7EE1) for cargo xtask, medium-blue cylinder (#4C7BD924 / #4C7BD9) for active stack state, subtle blue (#4C7BD90F / #4C7BD9) for deployment targets, and #4C7BD9 arrows.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 20, "rankSpacing": 34, "padding": 10}}}%%
 flowchart TD
-    classDef component fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef storage fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef runner fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef state fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px;
+    classDef target fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
 
-    Xtask["cargo xtask<br/>(up / status /<br/>smoke / down)"]:::component
-    State["Active Stack State<br/>(.jj-cc/state.json or<br/>.jj-cc/&lt;env&gt;.json)"]:::storage
-    Local["Local Containers<br/>(Docker / Podman / Native)"]:::component
-    K8s["Local Kubernetes<br/>(kind / podman kube play)"]:::component
-    Cloud["Google Cloud<br/>(Run / GCE / GKE)"]:::component
+    Xtask("cargo xtask<br/>up / status /<br/>smoke / down"):::runner
+    State[("Active Stack State<br/>.jj-cc/state.json or<br/>.jj-cc/&lt;env&gt;.json")]:::state
+    Local("Local Containers<br/>Docker / Podman / Native"):::target
+    K8s("Local Kubernetes<br/>kind / podman kube play"):::target
+    Cloud("Google Cloud<br/>Run / GCE / GKE"):::target
 
     Xtask --> State
     State --> Local
     State --> K8s
     State ---> Cloud
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 | Mode | Backing Storage | Runtime | Launch Command |
@@ -166,11 +179,11 @@ When two workspaces mutate the same cloud repository in parallel, jj-cc-server r
 
 <!--
 Diagram styling and update instructions:
-- Uses Mermaid sequenceDiagram with <br/> line breaks in participant labels and messages to keep horizontal width compact; the init directive narrows participant boxes and margins so every participant fits the page width.
+- Mermaid sequenceDiagram styled with the Light/Dark-safe jj base theme: solid indigo actor cards (#4051B5 / #6C7EE1, white text), deep navy note cards (#223052 / #4C7BD9, #EDF2FA text) that mask lifelines, matching par/alt label boxes, and #4C7BD9 lifelines, arrows, and message text that read on light and dark pages. Keep participant labels and messages compact with <br/> breaks so the diagram fits standard page width. Never use semicolons inside Note lines.
 - To update: edit the sequence steps below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"sequence": {"actorMargin": 16, "width": 120, "diagramMarginX": 8}}}%%
+%%{init: {"theme": "base", "themeVariables": {"fontSize": "12px", "primaryColor": "#223052", "primaryBorderColor": "#4C7BD9", "primaryTextColor": "#EDF2FA", "lineColor": "#4C7BD9", "actorBkg": "#4051B5", "actorBorder": "#6C7EE1", "actorTextColor": "#FFFFFF", "actorLineColor": "#4C7BD9", "signalColor": "#4C7BD9", "signalTextColor": "#4C7BD9", "labelBoxBkgColor": "#223052", "labelBoxBorderColor": "#4C7BD9", "labelTextColor": "#EDF2FA", "loopTextColor": "#4C7BD9", "noteBkgColor": "#223052", "noteBorderColor": "#4C7BD9", "noteTextColor": "#EDF2FA", "activationBkgColor": "#223052", "activationBorderColor": "#4C7BD9", "sequenceNumberColor": "#FFFFFF"}, "sequence": {"actorMargin": 16, "width": 120, "height": 42, "boxMargin": 14, "boxTextMargin": 8, "messageMargin": 38, "diagramMarginX": 8, "diagramMarginY": 8}}}%%
 sequenceDiagram
     autonumber
     participant WsA as Workspace A<br/>(default)
@@ -241,32 +254,39 @@ jj-cc-server supports three Google Cloud compute targets sharing a common [Cloud
 
 <!--
 Diagram styling and update instructions:
-- Uses Mermaid flowchart TD with quoted node labels, <br/> line breaks that keep the diagram within the page width, and standard palette classes (#e1f5fe fill, #01579b border for active components; #e8f5e9 fill, #2e7d32 border for storage backends).
+- Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraph, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for clients, solid indigo (#4051B5 / #6C7EE1) for primary and peer servers, sky-blue cylinders (#2F9FDF24 / #2F9FDF) for Cloud Storage buckets, medium-blue cylinder (#4C7BD924 / #4C7BD9) for Cloud Spanner, tinted blue subgraph panel (#4C7BD912), and #4C7BD9 arrows.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 44, "rankSpacing": 62, "padding": 16, "subGraphTitleMargin": {"top": 8, "bottom": 14}}}}%%
 flowchart TD
-    classDef component fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef storage fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef client fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef server fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef blobStore fill:#2F9FDF24,stroke:#2F9FDF,stroke-width:1.5px;
+    classDef metaStore fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px;
 
-    Clients["jj CLI & xtask smoke<br/>(IAM / IAP / Port-Forward)"]:::component
+    Clients("jj CLI & xtask smoke<br/>IAM / IAP / Port-Forward"):::client
 
     subgraph GCP["Google Cloud Project"]
-        ComputeUS["Primary Server<br/>us-central1<br/>(Run / GCE / GKE)"]:::component
-        ComputeEU["Peer Server<br/>europe-west1<br/>(Run / GCE)"]:::component
-        GcsUS["Cloud Storage<br/>us-central1"]:::storage
-        GcsEU["Cloud Storage<br/>europe-west1"]:::storage
-        Spanner["Cloud Spanner<br/>(Metadata & Origin Registry)"]:::storage
+        ComputeUS("Primary Server<br/>us-central1<br/>Run / GCE / GKE"):::server
+        ComputeEU("Peer Server<br/>europe-west1<br/>Run / GCE"):::server
+        GcsUS[("Cloud Storage<br/>us-central1")]:::blobStore
+        Spanner[("Cloud Spanner<br/>Metadata & Origin Registry")]:::metaStore
+        GcsEU[("Cloud Storage<br/>europe-west1")]:::blobStore
     end
 
     Clients -->|"HTTP/2 gRPC"| ComputeUS
     Clients -->|"HTTP/2 gRPC"| ComputeEU
     ComputeUS --> GcsUS
-    ComputeUS -.->|"Origin Fallback"| GcsEU
-    ComputeEU -.->|"Origin Fallback"| GcsUS
-    ComputeEU --> GcsEU
     ComputeUS ---> Spanner
     ComputeEU ---> Spanner
+    ComputeEU --> GcsEU
+    ComputeUS -.->|"Origin Fallback"| GcsEU
+    ComputeEU -.->|"Origin Fallback"| GcsUS
+
+    style GCP fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 Given an authenticated `gcloud` CLI and project ID, `cargo xtask up` provisions the Cloud Spanner database, Cloud Storage bucket(s), service-account and Artifact Registry bindings, container image, and chosen compute target. Cloud Build runs under the project's build service account, which on newer projects is the Compute Engine default service account. That account needs `roles/storage.objectViewer` to read the build source bucket, `roles/artifactregistry.writer` to push images to Artifact Registry, and `roles/logging.logWriter` to write build logs:
