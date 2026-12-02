@@ -107,6 +107,7 @@ impl Harness {
             workspace_id: ws.into(),
             min_seq,
             actions,
+            inline_changes: vec![],
         }))
         .await
     }
@@ -123,6 +124,7 @@ impl Harness {
                 command: command.into(),
                 args: args.iter().map(|s| s.to_string()).collect(),
                 max_bytes: 0,
+                inline_changes: vec![],
             }))
             .await
             .unwrap()
@@ -352,6 +354,7 @@ async fn write_changes_and_nonzero_min_seq_return_unimplemented() {
             workspace_id: ws.clone(),
             min_seq: 1,
             actions: vec![],
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -365,6 +368,7 @@ async fn write_changes_and_nonzero_min_seq_return_unimplemented() {
             command: "status".into(),
             args: vec![],
             max_bytes: 0,
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -447,6 +451,7 @@ async fn commits_carry_verified_actor_attribution() {
             message: "attributed".into(),
             paths: vec![],
         }))],
+        inline_changes: vec![],
     });
     req.extensions_mut().insert(identity.clone());
     let created = h.run_req(req).await.created_commit_id;
@@ -900,6 +905,7 @@ async fn query_indexes_foreign_commit_from_sibling_repo() {
                     paths: vec![],
                 })),
             }],
+            inline_changes: vec![],
         }))
         .await
         .unwrap()
@@ -925,6 +931,7 @@ async fn query_indexes_foreign_commit_from_sibling_repo() {
             command: "show".into(),
             args: vec![foreign_commit_id.clone()],
             max_bytes: 0,
+            inline_changes: vec![],
         }))
         .await
         .unwrap()
@@ -970,6 +977,7 @@ async fn query_is_read_only_and_root_merge_parents_and_negative_min_seq_are_reje
                 message: "bad merge".into(),
                 no_edit: true,
             }))],
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -985,6 +993,7 @@ async fn query_is_read_only_and_root_merge_parents_and_negative_min_seq_are_reje
                 message: "bad merge".into(),
                 bookmark_name: String::new(),
             }))],
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -999,6 +1008,7 @@ async fn query_is_read_only_and_root_merge_parents_and_negative_min_seq_are_reje
             command: "status".into(),
             args: vec![],
             max_bytes: 0,
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -1019,6 +1029,7 @@ async fn query_is_read_only_and_root_merge_parents_and_negative_min_seq_are_reje
         command: "log".into(),
         args: vec!["-n".into(), "5".into()],
         max_bytes: 0,
+        inline_changes: vec![],
     });
     ro_query.extensions_mut().insert(worker_id);
     let q_resp = h.svc.query(ro_query).await.unwrap().into_inner();
@@ -1256,6 +1267,7 @@ async fn rebase_rejects_cycles_and_root_in_multi_parent_insert_before() {
                 insert_before: vec![a.clone()],
                 ..Default::default()
             }))],
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -1272,6 +1284,7 @@ async fn rebase_rejects_cycles_and_root_in_multi_parent_insert_before() {
                 insert_after: vec![a.clone(), b.clone()],
                 ..Default::default()
             }))],
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -1288,6 +1301,7 @@ async fn rebase_rejects_cycles_and_root_in_multi_parent_insert_before() {
                 insert_before: vec![a.clone(), b.clone()],
                 ..Default::default()
             }))],
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -1305,6 +1319,7 @@ async fn rebase_rejects_cycles_and_root_in_multi_parent_insert_before() {
                 insert_before: vec![a, c],
                 ..Default::default()
             }))],
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -1567,6 +1582,7 @@ async fn query_diff_bounds_revisions_and_enforces_byte_cap_incrementally() {
             command: "diff".into(),
             args: vec!["-r".into(), "all()".into()],
             max_bytes: 512,
+            inline_changes: vec![],
         }))
         .await
         .unwrap()
@@ -1589,6 +1605,7 @@ async fn query_diff_bounds_revisions_and_enforces_byte_cap_incrementally() {
             command: "log".into(),
             args: vec!["-p".into(), "-r".into(), "all()".into()],
             max_bytes: 512,
+            inline_changes: vec![],
         }))
         .await
         .unwrap()
@@ -1773,6 +1790,7 @@ async fn quarantine_runs_after_auth_and_rechecks_inside_load_at_single_head() {
         workspace_id: "app_ns_bob/default".into(),
         min_seq: 0,
         actions: vec![],
+        inline_changes: vec![],
     });
     ra_req.extensions_mut().insert(alice.clone());
     assert_eq!(
@@ -1782,9 +1800,27 @@ async fn quarantine_runs_after_auth_and_rechecks_inside_load_at_single_head() {
     let mut close_req = Request::new(CloseWorkspaceRequest {
         workspace_id: "app_ns_bob/default".into(),
     });
-    close_req.extensions_mut().insert(alice);
+    close_req.extensions_mut().insert(alice.clone());
     assert_eq!(
         svc.close_workspace(close_req).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    let mut query_req = Request::new(QueryRequest {
+        workspace_id: "app_ns_bob/default".into(),
+        command: "status".into(),
+        args: vec![],
+        min_seq: 0,
+        max_bytes: 0,
+        inline_changes: vec![ChangeEntry {
+            path: "a.txt".into(),
+            kind: ChangeKind::File as i32,
+            content: b"x".to_vec(),
+            ..Default::default()
+        }],
+    });
+    query_req.extensions_mut().insert(alice);
+    assert_eq!(
+        svc.query(query_req).await.unwrap_err().code(),
         Code::PermissionDenied
     );
     assert_eq!(metrics.snapshot().reconcile_kill_switch_quarantine_total, 0);
@@ -1864,6 +1900,7 @@ async fn validation_rejects_control_chars_bad_merge_bookmark_and_invalid_checkou
                     message: "m".into(),
                     bookmark_name: bad_bm.into(),
                 }))],
+                inline_changes: vec![],
             }))
             .await
             .unwrap_err();
@@ -1928,6 +1965,7 @@ async fn commit_scoped_token_rejected_on_query_and_admin_get_stats() {
         command: "status".into(),
         args: vec![],
         max_bytes: 0,
+        inline_changes: vec![],
     });
     q_scope.extensions_mut().insert(scope.clone());
     assert_eq!(
@@ -1941,6 +1979,7 @@ async fn commit_scoped_token_rejected_on_query_and_admin_get_stats() {
         command: "status".into(),
         args: vec![],
         max_bytes: 0,
+        inline_changes: vec![],
     });
     q_ident.extensions_mut().insert(commit_identity.clone());
     assert_eq!(
@@ -1986,6 +2025,7 @@ async fn run_actions_rejects_unknown_and_closed_workspaces() {
                 workspace_id: unknown_ws.clone(),
                 min_seq: 0,
                 actions,
+                inline_changes: vec![],
             }))
             .await
             .unwrap_err();
@@ -2019,6 +2059,7 @@ async fn run_actions_rejects_unknown_and_closed_workspaces() {
                 revision: "@".into(),
                 message: "resurrect".into(),
             }))],
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -2098,6 +2139,7 @@ async fn merge_action_refuses_backwards_or_sideways_bookmark_move() {
                 message: "sideways".into(),
                 bookmark_name: "main".into(),
             }))],
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -2114,6 +2156,7 @@ async fn merge_action_refuses_backwards_or_sideways_bookmark_move() {
                 message: "backwards".into(),
                 bookmark_name: "main".into(),
             }))],
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -2577,6 +2620,7 @@ async fn query_log_template_caps_length_and_bounds_expansion() {
             command: "log".into(),
             args: vec!["-T".into(), oversized],
             max_bytes: 0,
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -2592,6 +2636,7 @@ async fn query_log_template_caps_length_and_bounds_expansion() {
             command: "log".into(),
             args: vec!["-r".into(), "@-".into(), "-T".into(), repeated],
             max_bytes: 256,
+            inline_changes: vec![],
         }))
         .await
         .unwrap()
@@ -2760,6 +2805,7 @@ async fn small_hardening_fixes_regressions() {
             workspace_id: ws.clone(),
             min_seq: 0,
             actions: too_many,
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -2773,6 +2819,7 @@ async fn small_hardening_fixes_regressions() {
             command: "status".into(),
             args: vec![],
             max_bytes: -1,
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -3692,6 +3739,7 @@ async fn foreign_commit_scan_caps_candidates_and_query_skips_non_revset_args() {
             command: "unsupported-cmd".into(),
             args: (1..=10).map(fake_hex).collect(),
             max_bytes: 0,
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -3734,6 +3782,7 @@ async fn foreign_commit_scan_caps_candidates_and_query_skips_non_revset_args() {
                 command: cmd.into(),
                 args,
                 max_bytes: 0,
+                inline_changes: vec![],
             }))
             .await
             .unwrap_or_else(|e| panic!("query {cmd} failed: {e}"));
@@ -3765,6 +3814,7 @@ async fn foreign_commit_scan_caps_candidates_and_query_skips_non_revset_args() {
             command: "revset".into(),
             args: vec![too_many_expr],
             max_bytes: 0,
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -3803,6 +3853,7 @@ async fn foreign_commit_scan_caps_candidates_and_query_skips_non_revset_args() {
                     no_edit: true,
                 })),
             ],
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -4085,6 +4136,7 @@ async fn run_actions_diff_cap_exceeded_does_not_publish_or_mutate_workspace_tabl
             actions: vec![act(action::Action::Edit(EditAction {
                 revision: big_commit_hex,
             }))],
+            inline_changes: vec![],
         }))
         .await
         .unwrap_err();
@@ -6867,6 +6919,7 @@ async fn repo_cache_defaults_to_disabled_and_invalidates_on_delete_when_enabled(
         command: "status".into(),
         args: vec![],
         max_bytes: 0,
+        inline_changes: vec![],
     }))
     .await
     .unwrap();
@@ -6969,6 +7022,7 @@ async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_del
                     message: msg,
                     paths: vec![],
                 }))],
+                inline_changes: vec![],
             });
             req.extensions_mut().insert(caller);
             svc.run_actions(req).await.unwrap().into_inner()
@@ -7354,6 +7408,7 @@ async fn repo_cache_self_heals_after_reaped_index_dir_and_respects_epoch_in_cach
                     message: msg,
                     paths: vec![],
                 }))],
+                inline_changes: vec![],
             }))
             .await
         }
@@ -7499,6 +7554,7 @@ async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexis
         command: "status".into(),
         args: vec![],
         max_bytes: 0,
+        inline_changes: vec![],
     }))
     .await
     .unwrap();
@@ -8531,5 +8587,2484 @@ async fn repo_cache_shared_store_reads_do_not_inherit_short_waiter_deadline() {
     assert_eq!(
         super::engine::backend_status("uncached read commit", uncached_err).code(),
         tonic::Code::DeadlineExceeded
+    );
+}
+
+#[tokio::test]
+async fn inline_changes_commit_query_and_preuploaded_file_id() {
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("proj");
+    let repo = unique("repo");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+
+    // Pre-upload a > 1 MiB blob directly into project storage (simulating BackendService.WriteFileStream).
+    let large_payload = vec![b'x'; super::MAX_INLINE_FILE_BYTES + 128];
+    let large_blob_id = crate::hash_utils::try_compute_git_blob_hash(&large_payload).unwrap();
+    h.store
+        .put_file(
+            &project,
+            &large_blob_id,
+            bytes::Bytes::from(large_payload.clone()),
+        )
+        .await
+        .unwrap();
+
+    // Commit small inline file, executable, symlink, and pre-uploaded large file in one RPC.
+    let c1 = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "inline commit".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![
+                file("README.md", "hello inline\n", 0),
+                ChangeEntry {
+                    path: "bin/run.sh".into(),
+                    kind: ChangeKind::Executable as i32,
+                    content: b"#!/bin/sh\necho ok\n".to_vec(),
+                    executable: true,
+                    ..Default::default()
+                },
+                ChangeEntry {
+                    path: "latest".into(),
+                    kind: ChangeKind::Symlink as i32,
+                    symlink_target: "README.md".into(),
+                    ..Default::default()
+                },
+                ChangeEntry {
+                    path: "assets/large.bin".into(),
+                    kind: ChangeKind::File as i32,
+                    file_id: large_blob_id.clone(),
+                    ..Default::default()
+                },
+            ],
+        }))
+        .await;
+    assert_eq!(c1.created_commit_id.len(), 40);
+    assert!(c1.working_copy_changes.is_empty());
+
+    // Inline Query snapshots a modification and deletion into `@` and returns the diff.
+    let q = h
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            command: "diff".into(),
+            args: vec!["--name-only".into()],
+            max_bytes: 0,
+            inline_changes: vec![
+                file("README.md", "updated via query\n", 0),
+                ChangeEntry {
+                    path: "latest".into(),
+                    kind: ChangeKind::Delete as i32,
+                    ..Default::default()
+                },
+            ],
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(q.exit_code, 0);
+    assert!(q.output.contains("README.md"), "diff was: {}", q.output);
+    assert!(q.output.contains("latest"), "diff was: {}", q.output);
+
+    // Checkout of c1 returns all four committed entries with exact bytes.
+    let co = h
+        .svc
+        .checkout(Request::new(CheckoutRequest {
+            project_id: project,
+            repo_id: repo,
+            from_tree_id: String::new(),
+            to_commit_id: c1.created_commit_id,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(co.changes.len(), 4);
+    let large_entry = co
+        .changes
+        .iter()
+        .find(|e| e.path == "assets/large.bin")
+        .expect("large.bin should be checked out");
+    assert_eq!(large_entry.content.len(), large_payload.len());
+}
+
+#[tokio::test]
+async fn inline_changes_validation_and_limits() {
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("proj");
+    let repo = unique("repo");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+
+    // Oversized inline file (> 1 MiB) fails with RESOURCE_EXHAUSTED.
+    let err = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![ChangeEntry {
+                path: "big.bin".into(),
+                kind: ChangeKind::File as i32,
+                content: vec![0u8; super::MAX_INLINE_FILE_BYTES + 1],
+                ..Default::default()
+            }],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+
+    // Missing pre-uploaded file_id fails with FAILED_PRECONDITION.
+    let err = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![ChangeEntry {
+                path: "missing.bin".into(),
+                kind: ChangeKind::File as i32,
+                file_id: vec![0xab; jj_server_common::FILE_ID_LENGTH],
+                ..Default::default()
+            }],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+
+    // Duplicate paths fail with INVALID_ARGUMENT.
+    let err = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![file("dup.txt", "a", 0), file("dup.txt", "b", 0)],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // Mixing content and file_id fails with INVALID_ARGUMENT.
+    let err = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![ChangeEntry {
+                path: "both.txt".into(),
+                kind: ChangeKind::File as i32,
+                content: b"abc".to_vec(),
+                file_id: vec![0x11; jj_server_common::FILE_ID_LENGTH],
+                ..Default::default()
+            }],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // Mixing min_seq > 0 with inline_changes fails with INVALID_ARGUMENT.
+    let err = h
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws.clone(),
+            min_seq: 1,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+            inline_changes: vec![file("a.txt", "x", 0)],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // Inline Query on an unopened workspace returns NOT_FOUND rather than creating `@`.
+    let err = h
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: format!("{repo}/never-opened"),
+            min_seq: 0,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+            inline_changes: vec![file("a.txt", "x", 0)],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::NotFound);
+
+    // Empty symlink_target fails with INVALID_ARGUMENT.
+    let err = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![ChangeEntry {
+                path: "empty_link".into(),
+                kind: ChangeKind::Symlink as i32,
+                symlink_target: String::new(),
+                ..Default::default()
+            }],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // Oversized symlink_target (> MAX_REPO_PATH_BYTES) fails with INVALID_ARGUMENT,
+    // while exactly MAX_REPO_PATH_BYTES is accepted.
+    let err = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![ChangeEntry {
+                path: "too_long_link".into(),
+                kind: ChangeKind::Symlink as i32,
+                symlink_target: "t".repeat(jj_server_common::MAX_REPO_PATH_BYTES + 1),
+                ..Default::default()
+            }],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    let max_target = "t".repeat(jj_server_common::MAX_REPO_PATH_BYTES);
+    let snap = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![
+                ChangeEntry {
+                    path: "max_link".into(),
+                    kind: ChangeKind::Symlink as i32,
+                    symlink_target: max_target.clone(),
+                    ..Default::default()
+                },
+                // Executable OR-precedence: File+executable=true and Executable+executable=false
+                // both persist as executable.
+                ChangeEntry {
+                    path: "exec_by_flag.sh".into(),
+                    kind: ChangeKind::File as i32,
+                    content: b"#!/bin/sh\n".to_vec(),
+                    executable: true,
+                    ..Default::default()
+                },
+                ChangeEntry {
+                    path: "exec_by_kind.sh".into(),
+                    kind: ChangeKind::Executable as i32,
+                    content: b"#!/bin/sh\n".to_vec(),
+                    executable: false,
+                    ..Default::default()
+                },
+            ],
+        }))
+        .await;
+    let wc_co = h
+        .svc
+        .checkout(Request::new(CheckoutRequest {
+            project_id: project,
+            repo_id: repo,
+            from_tree_id: String::new(),
+            to_commit_id: snap.wc_commit_id,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let max_link = wc_co
+        .changes
+        .iter()
+        .find(|c| c.path == "max_link")
+        .expect("missing max_link");
+    assert_eq!(max_link.kind, ChangeKind::Symlink as i32);
+    assert_eq!(max_link.symlink_target, max_target);
+    for path in ["exec_by_flag.sh", "exec_by_kind.sh"] {
+        let entry = wc_co
+            .changes
+            .iter()
+            .find(|c| c.path == path)
+            .unwrap_or_else(|| panic!("missing {path}"));
+        assert!(entry.executable, "{path} should be executable");
+        assert_eq!(entry.kind, ChangeKind::Executable as i32);
+    }
+    let _ = ws;
+}
+
+#[tokio::test]
+async fn inline_changes_rejects_oversized_paths_and_cross_project_file_id() {
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project_a = unique("proj-a");
+    let project_b = unique("proj-b");
+    let repo_a = unique("repo-a");
+    let ws_a = h.open(&project_a, &repo_a, "").await.workspace_id;
+    h.store.register_project(&project_b, None).await.unwrap();
+
+    // Path exceeding MAX_REPO_PATH_BYTES (4,096) across valid-length segments fails with
+    // INVALID_ARGUMENT on both RunActions and Query.
+    let deep_oversized = vec!["a".repeat(20); 200].join("/");
+    assert!(deep_oversized.len() > jj_server_common::MAX_REPO_PATH_BYTES);
+    let err = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![file(&deep_oversized, "x", 0)],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    let err = h
+        .svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+            inline_changes: vec![file(&deep_oversized, "x", 0)],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    // Single component exceeding Spanner's 1,024-byte ceiling fails with INVALID_ARGUMENT,
+    // while a multi-component path totaling exactly MAX_REPO_PATH_BYTES is accepted.
+    let long_component = "x".repeat(1_025);
+    assert!(long_component.len() < jj_server_common::MAX_REPO_PATH_BYTES);
+    let err = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![file(&long_component, "x", 0)],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    let max_valid_path = format!(
+        "{}/{}/{}/{}",
+        "a".repeat(1_023),
+        "b".repeat(1_023),
+        "c".repeat(1_023),
+        "d".repeat(1_024)
+    );
+    assert_eq!(max_valid_path.len(), jj_server_common::MAX_REPO_PATH_BYTES);
+    assert!(super::revset_eval::parse_safe_repo_path(&max_valid_path).is_ok());
+
+    // Pre-uploaded file_id belonging to project_b cannot be referenced from project_a.
+    let secret_payload = b"secret blob in project_b";
+    let secret_id = crate::hash_utils::try_compute_git_blob_hash(secret_payload).unwrap();
+    h.store
+        .put_file(
+            &project_b,
+            &secret_id,
+            bytes::Bytes::from_static(secret_payload),
+        )
+        .await
+        .unwrap();
+    let err = h
+        .svc
+        .run_actions(Request::new(RunActionsRequest {
+            workspace_id: ws_a,
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![ChangeEntry {
+                path: "stolen.txt".into(),
+                kind: ChangeKind::File as i32,
+                file_id: secret_id,
+                ..Default::default()
+            }],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_query_rejects_worker_for_actor_quarantine_and_unsupported_command() {
+    let store = Arc::new(CompositeStore::in_memory());
+    let h = harness(store.clone());
+    let project = unique("proj-iq");
+    let repo = unique("repo-iq");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+    let initial_heads = store.get_op_heads(&repo).await.unwrap();
+
+    // worker-for-actor cannot mutate via inline_changes on Query.
+    let worker_id = CallerIdentity {
+        subject: "worker/ns/bot".into(),
+        actor_uid: None,
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: true,
+        kind: CallerKind::OidcActor,
+    };
+    let mut worker_req = Request::new(QueryRequest {
+        workspace_id: ws.clone(),
+        min_seq: 0,
+        command: "status".into(),
+        args: vec![],
+        max_bytes: 0,
+        inline_changes: vec![file("denied.txt", "nope\n", 0)],
+    });
+    worker_req.extensions_mut().insert(worker_id);
+    let err = h.svc.query(worker_req).await.unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_eq!(store.get_op_heads(&repo).await.unwrap(), initial_heads);
+
+    // CommitScoped callers cannot call Query with inline_changes either.
+    let commit_scoped_id = CallerIdentity {
+        subject: "commit-reader".into(),
+        actor_uid: None,
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: CallerKind::CommitScoped,
+    };
+    let mut commit_scoped_req = Request::new(QueryRequest {
+        workspace_id: ws.clone(),
+        min_seq: 0,
+        command: "status".into(),
+        args: vec![],
+        max_bytes: 0,
+        inline_changes: vec![file("commit-scoped.txt", "nope\n", 0)],
+    });
+    commit_scoped_req.extensions_mut().insert(commit_scoped_id);
+    let err = h.svc.query(commit_scoped_req).await.unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_eq!(store.get_op_heads(&repo).await.unwrap(), initial_heads);
+
+    // Mismatched-suffix OidcActor cannot mutate via inline_changes on Query when
+    // actor repo-suffix enforcement is enabled, while read-only Query still succeeds.
+    let suffix_dir = tempfile::tempdir().unwrap();
+    let suffix_svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()).with_actor_repo_suffix_enforcement(true),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            index_dir: Some(suffix_dir.path().to_path_buf()),
+            ..WorkspacesConfig::default()
+        },
+    );
+    let mismatched_actor = CallerIdentity {
+        subject: "oidc-actor/ns/alice".into(),
+        actor_uid: Some("uid-alice".into()),
+        actor_name: Some("alice".into()),
+        atespace: Some("ns".into()),
+        is_worker_for_actor: false,
+        kind: CallerKind::OidcActor,
+    };
+    let mut suffix_ro_req = Request::new(QueryRequest {
+        workspace_id: ws.clone(),
+        min_seq: 0,
+        command: "status".into(),
+        args: vec![],
+        max_bytes: 0,
+        inline_changes: vec![],
+    });
+    suffix_ro_req
+        .extensions_mut()
+        .insert(mismatched_actor.clone());
+    assert_eq!(
+        suffix_svc
+            .query(suffix_ro_req)
+            .await
+            .unwrap()
+            .into_inner()
+            .exit_code,
+        0
+    );
+
+    let mut suffix_mut_req = Request::new(QueryRequest {
+        workspace_id: ws.clone(),
+        min_seq: 0,
+        command: "status".into(),
+        args: vec![],
+        max_bytes: 0,
+        inline_changes: vec![file("wrong-suffix.txt", "nope\n", 0)],
+    });
+    suffix_mut_req.extensions_mut().insert(mismatched_actor);
+    let err = suffix_svc.query(suffix_mut_req).await.unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_eq!(store.get_op_heads(&repo).await.unwrap(), initial_heads);
+
+    // Unsupported Query commands must reject before publishing any inline snapshot.
+    for (cmd, args) in [("push", vec![]), ("op", vec!["restore".to_string()])] {
+        let err = h
+            .svc
+            .query(Request::new(QueryRequest {
+                workspace_id: ws.clone(),
+                min_seq: 0,
+                command: cmd.into(),
+                args,
+                max_bytes: 0,
+                inline_changes: vec![file("uncommitted.txt", "should not snapshot\n", 0)],
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert_eq!(store.get_op_heads(&repo).await.unwrap(), initial_heads);
+    }
+    let status = h.query(&ws, 0, "status", &[]).await;
+    assert!(
+        status.contains("The working copy has no changes."),
+        "unexpected status after rejected Query: {status}"
+    );
+
+    // Quarantined repo allows read-only Query (empty inline_changes) but rejects mutating
+    // inline Query with FAILED_PRECONDITION.
+    let quar_dir = tempfile::tempdir().unwrap();
+    let ks = crate::reconcile_op_heads::ReconcileKillSwitch::try_from_repo_lists(
+        Vec::<&str>::new(),
+        [repo.as_str()],
+    )
+    .unwrap();
+    let quar_svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            index_dir: Some(quar_dir.path().to_path_buf()),
+            kill_switch: ks,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let ro_resp = quar_svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+            inline_changes: vec![],
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ro_resp.exit_code, 0);
+
+    let quar_err = quar_svc
+        .query(Request::new(QueryRequest {
+            workspace_id: ws,
+            min_seq: 0,
+            command: "status".into(),
+            args: vec![],
+            max_bytes: 0,
+            inline_changes: vec![file("blocked.txt", "quarantined\n", 0)],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(quar_err.code(), Code::FailedPrecondition);
+    assert_eq!(store.get_op_heads(&repo).await.unwrap(), initial_heads);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_changes_directory_file_replacement_and_file_dir_conflict_preservation() {
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("proj-df");
+    let repo = unique("repo-df");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+
+    // 1. Directory `a/{b,c}` replaced by file `a`.
+    h.run_req(Request::new(RunActionsRequest {
+        workspace_id: ws.clone(),
+        min_seq: 0,
+        actions: vec![act(action::Action::Commit(CommitAction {
+            message: "dir a".into(),
+            paths: vec![],
+        }))],
+        inline_changes: vec![file("a/b", "b\n", 0), file("a/c", "c\n", 0)],
+    }))
+    .await;
+
+    let dir_to_file = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "file a".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("a", "now a file\n", 0)],
+        }))
+        .await;
+    let co = h
+        .svc
+        .checkout(Request::new(CheckoutRequest {
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+            from_tree_id: String::new(),
+            to_commit_id: dir_to_file.created_commit_id,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(co.changes.len(), 1);
+    assert_eq!(co.changes[0].path, "a");
+    assert_eq!(co.changes[0].content, b"now a file\n");
+
+    // 2. File `a` replaced by directory `a/b`.
+    let file_to_dir = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "dir a/b".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("a/b", "back to dir\n", 0)],
+        }))
+        .await;
+    let co = h
+        .svc
+        .checkout(Request::new(CheckoutRequest {
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+            from_tree_id: String::new(),
+            to_commit_id: file_to_dir.created_commit_id,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(co.changes.len(), 1);
+    assert_eq!(co.changes[0].path, "a/b");
+    assert_eq!(co.changes[0].content, b"back to dir\n");
+
+    // 3. Same-batch transitions: Delete("a") + File("a/new"), File("d") + File("d/x"),
+    //    File("e/x") + File("e").
+    let same_batch = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "same batch".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![
+                ChangeEntry {
+                    path: "a".into(),
+                    kind: ChangeKind::Delete as i32,
+                    ..Default::default()
+                },
+                file("a/new", "fresh\n", 0),
+                file("d", "discarded\n", 0),
+                file("d/x", "wins over d\n", 0),
+                file("e/x", "discarded\n", 0),
+                file("e", "wins over e/x\n", 0),
+            ],
+        }))
+        .await;
+    let co = h
+        .svc
+        .checkout(Request::new(CheckoutRequest {
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+            from_tree_id: String::new(),
+            to_commit_id: same_batch.created_commit_id.clone(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let paths: Vec<&str> = co.changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, vec!["a/new", "d/x", "e"]);
+
+    // 4. Base-tree file/dir conflict preservation: side 1 has file `node`, side 2 has dir
+    //    `node/{keep,edit}`. Writing `node/edit` inline must not wipe sibling `node/keep`.
+    let base = same_batch.created_commit_id;
+    h.run(
+        &ws,
+        0,
+        vec![act(action::Action::New(NewAction {
+            parent_revisions: vec![base.clone()],
+            message: String::new(),
+            no_edit: false,
+        }))],
+    )
+    .await;
+    let side_file = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "side file".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("node", "file side\n", 0)],
+        }))
+        .await
+        .created_commit_id;
+
+    h.run(
+        &ws,
+        0,
+        vec![act(action::Action::New(NewAction {
+            parent_revisions: vec![base],
+            message: String::new(),
+            no_edit: false,
+        }))],
+    )
+    .await;
+    let side_dir = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "side dir".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![
+                file("node/keep", "preserve me\n", 0),
+                file("node/edit", "v1\n", 0),
+            ],
+        }))
+        .await
+        .created_commit_id;
+
+    h.run(
+        &ws,
+        0,
+        vec![act(action::Action::Merge(MergeAction {
+            parent_revisions: vec![side_file, side_dir],
+            message: "file/dir conflict".into(),
+            bookmark_name: String::new(),
+        }))],
+    )
+    .await;
+
+    let snap = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws,
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![file("node/edit", "v2\n", 0)],
+        }))
+        .await;
+    // Algebraic merge of ({edit: v2} - {edit: v2} + {keep, edit: v2}) preserves sibling
+    // `node/keep` under the directory side instead of wiping it.
+    let co = h
+        .svc
+        .checkout(Request::new(CheckoutRequest {
+            project_id: project,
+            repo_id: repo,
+            from_tree_id: String::new(),
+            to_commit_id: snap.wc_commit_id,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let keep =
+        co.changes.iter().find(|c| c.path == "node/keep").expect(
+            "sibling node/keep under directory side of file/dir conflict must be preserved",
+        );
+    assert_eq!(keep.content, b"preserve me\n");
+    let edit = co
+        .changes
+        .iter()
+        .find(|c| c.path == "node/edit")
+        .expect("node/edit must be present");
+    assert_eq!(edit.content, b"v2\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_changes_conflicted_file_preserves_per_side_executable_bits_and_ancestor_delete() {
+    use jj_server_common::backend::tree_value;
+
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("proj-conf");
+    let repo = unique("repo-conf");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+
+    let base_script = "hunk1: base\nc1\nc2\nc3\nc4\nc5\nhunk2: base\n";
+    let side1_script = "hunk1: side1\nc1\nc2\nc3\nc4\nc5\nhunk2: side1\n";
+    let side2_script = "hunk1: side2\nc1\nc2\nc3\nc4\nc5\nhunk2: side2\n";
+
+    let base = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "base".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![
+                file("script.sh", base_script, 0),
+                file("dir/conflict.txt", "base\n", 0),
+            ],
+        }))
+        .await
+        .created_commit_id;
+
+    // Side 1: script.sh is executable; dir/conflict.txt modified.
+    h.run(
+        &ws,
+        0,
+        vec![act(action::Action::New(NewAction {
+            parent_revisions: vec![base.clone()],
+            message: String::new(),
+            no_edit: false,
+        }))],
+    )
+    .await;
+    let side1 = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "side1".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![
+                ChangeEntry {
+                    path: "script.sh".into(),
+                    kind: ChangeKind::Executable as i32,
+                    content: side1_script.as_bytes().to_vec(),
+                    executable: true,
+                    ..Default::default()
+                },
+                file("dir/conflict.txt", "side1\n", 0),
+            ],
+        }))
+        .await
+        .created_commit_id;
+
+    // Side 2: script.sh is non-executable; dir/conflict.txt modified differently.
+    h.run(
+        &ws,
+        0,
+        vec![act(action::Action::New(NewAction {
+            parent_revisions: vec![base],
+            message: String::new(),
+            no_edit: false,
+        }))],
+    )
+    .await;
+    let side2 = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "side2".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![
+                file("script.sh", side2_script, 0),
+                file("dir/conflict.txt", "side2\n", 0),
+            ],
+        }))
+        .await
+        .created_commit_id;
+
+    let merged = h
+        .run(
+            &ws,
+            0,
+            vec![act(action::Action::Merge(MergeAction {
+                parent_revisions: vec![side1, side2],
+                message: "merge".into(),
+                bookmark_name: String::new(),
+            }))],
+        )
+        .await;
+    assert!(merged.conflicted_paths.contains(&"script.sh".to_string()));
+    assert!(
+        merged
+            .conflicted_paths
+            .contains(&"dir/conflict.txt".to_string())
+    );
+
+    // Fetch materialized conflict markers for both conflicted files.
+    let co = h
+        .svc
+        .checkout(Request::new(CheckoutRequest {
+            project_id: project.clone(),
+            repo_id: repo,
+            from_tree_id: String::new(),
+            to_commit_id: merged.wc_commit_id,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let script_mat = String::from_utf8(
+        co.changes
+            .iter()
+            .find(|c| c.path == "script.sh")
+            .unwrap()
+            .content
+            .clone(),
+    )
+    .unwrap();
+    let dir_conflict_mat = co
+        .changes
+        .iter()
+        .find(|c| c.path == "dir/conflict.txt")
+        .unwrap()
+        .content
+        .clone();
+
+    // Replace only the first conflict block (hunk 1), leaving hunk 2 conflicted.
+    let first_start = script_mat.find("<<<<<<<").expect("first conflict start");
+    let first_end_marker = script_mat[first_start..]
+        .find(">>>>>>>")
+        .expect("first conflict end")
+        + first_start;
+    let first_end_nl = script_mat[first_end_marker..]
+        .find('\n')
+        .expect("first conflict end newline")
+        + first_end_marker
+        + 1;
+    let partial_script = format!(
+        "{}hunk1: resolved\n{}",
+        &script_mat[..first_start],
+        &script_mat[first_end_nl..]
+    );
+    assert!(
+        partial_script.contains("<<<<<<<"),
+        "hunk 2 markers must remain"
+    );
+
+    // Snapshot partial resolution of script.sh (as non-executable) and delete+recreate `dir`
+    // with the raw marker bytes of dir/conflict.txt.
+    let partial_snap = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![
+                file("script.sh", &partial_script, 0),
+                ChangeEntry {
+                    path: "dir".into(),
+                    kind: ChangeKind::Delete as i32,
+                    ..Default::default()
+                },
+                ChangeEntry {
+                    path: "dir/conflict.txt".into(),
+                    kind: ChangeKind::File as i32,
+                    content: dir_conflict_mat,
+                    ..Default::default()
+                },
+            ],
+        }))
+        .await;
+    assert!(
+        partial_snap
+            .conflicted_paths
+            .contains(&"script.sh".to_string()),
+        "script.sh must remain conflicted"
+    );
+    assert!(
+        !partial_snap
+            .conflicted_paths
+            .contains(&"dir/conflict.txt".to_string()),
+        "dir/conflict.txt under deleted ancestor dir must skip marker merging and resolve"
+    );
+
+    // Verify per-side executable bits on unresolved script.sh are preserved:
+    // side1 = true, base = false, side2 = false.
+    let wc_commit = h
+        .store
+        .get_commit(&project, &hex::decode(&partial_snap.wc_commit_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(wc_commit.root_tree_id.len(), 3);
+    let mut exec_bits = Vec::new();
+    for root_tid in &wc_commit.root_tree_id {
+        let entries = h.store.get_tree(&project, root_tid).await.unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| e.name == "script.sh")
+            .expect("script.sh in side tree");
+        match entry.value.as_ref().and_then(|v| v.value.as_ref()) {
+            Some(tree_value::Value::File(f)) => {
+                exec_bits.push(f.executable);
+                let bytes = h
+                    .store
+                    .get_file_range(&project, &f.id, 0, None)
+                    .await
+                    .unwrap();
+                let text = String::from_utf8(bytes.to_vec()).unwrap();
+                assert!(
+                    text.starts_with("hunk1: resolved\n"),
+                    "resolved hunk1 should propagate to every side: {text:?}"
+                );
+            }
+            other => panic!("expected File for script.sh, got {other:?}"),
+        }
+    }
+    assert_eq!(exec_bits, vec![true, false, false]);
+
+    // Fully resolving script.sh clears the conflict and applies the caller's executable bit.
+    let resolved_snap = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws,
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![ChangeEntry {
+                path: "script.sh".into(),
+                kind: ChangeKind::Executable as i32,
+                content: b"fully resolved\n".to_vec(),
+                executable: true,
+                ..Default::default()
+            }],
+        }))
+        .await;
+    assert!(
+        resolved_snap.conflicted_paths.is_empty(),
+        "resolved snapshot should have no conflicts: {:?}",
+        resolved_snap.conflicted_paths
+    );
+    let final_commit = h
+        .store
+        .get_commit(&project, &hex::decode(&resolved_snap.wc_commit_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(final_commit.root_tree_id.len(), 1);
+    let entries = h
+        .store
+        .get_tree(&project, &final_commit.root_tree_id[0])
+        .await
+        .unwrap();
+    let entry = entries.iter().find(|e| e.name == "script.sh").unwrap();
+    match entry.value.as_ref().and_then(|v| v.value.as_ref()) {
+        Some(tree_value::Value::File(f)) => assert!(f.executable),
+        other => panic!("expected resolved executable File, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_inline_run_actions_cas_retry_on_sqlite() {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures::future::BoxFuture;
+    use jj_lib::ref_name::WorkspaceNameBuf;
+    use jj_server_common::backend::{Commit, TreeEntry};
+    use jj_server_common::op_store::{Operation, View};
+    use jj_server_common::workspace::WorkspaceState;
+
+    use crate::store::{BlobRecord, CommitId, OpId, StoreResult};
+
+    type PreCasHook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+
+    struct OneShotRaceMetadataStore {
+        inner: Arc<SqliteMetadataStore>,
+        cas_attempts: AtomicUsize,
+        before_first_cas: Mutex<Option<PreCasHook>>,
+    }
+
+    #[tonic::async_trait]
+    impl MetadataStore for OneShotRaceMetadataStore {
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+        async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
+            self.inner.register_project(project_id, name).await
+        }
+        async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool> {
+            self.inner.is_project_registered(project_id).await
+        }
+        async fn get_repo_project_id(&self, repo_id: &str) -> StoreResult<Option<String>> {
+            self.inner.get_repo_project_id(repo_id).await
+        }
+        async fn get_repo_project_and_op_heads(
+            &self,
+            repo_id: &str,
+        ) -> StoreResult<(String, Vec<OpId>)> {
+            self.inner.get_repo_project_and_op_heads(repo_id).await
+        }
+        async fn register_repo_in_project(
+            &self,
+            repo_id: &str,
+            project_id: &str,
+            name: Option<&str>,
+        ) -> StoreResult<String> {
+            self.inner
+                .register_repo_in_project(repo_id, project_id, name)
+                .await
+        }
+        async fn delete_repository(
+            &self,
+            repo_id: &str,
+            expected_project_id: Option<&str>,
+        ) -> StoreResult<bool> {
+            self.inner
+                .delete_repository(repo_id, expected_project_id)
+                .await
+        }
+        async fn get_commit(
+            &self,
+            project_id: &str,
+            commit_id: &[u8],
+        ) -> StoreResult<Option<Commit>> {
+            self.inner.get_commit(project_id, commit_id).await
+        }
+        async fn get_commit_generation(
+            &self,
+            project_id: &str,
+            commit_id: &[u8],
+        ) -> StoreResult<Option<u64>> {
+            self.inner
+                .get_commit_generation(project_id, commit_id)
+                .await
+        }
+        async fn put_commit(
+            &self,
+            project_id: &str,
+            commit_id: &[u8],
+            commit: &Commit,
+            generation: u64,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_commit(project_id, commit_id, commit, generation)
+                .await
+        }
+        async fn list_commit_ids(
+            &self,
+            project_id: &str,
+            after_commit_id: Option<&[u8]>,
+            limit: usize,
+        ) -> StoreResult<Vec<CommitId>> {
+            self.inner
+                .list_commit_ids(project_id, after_commit_id, limit)
+                .await
+        }
+        async fn current_commit_watermark(&self, project_id: &str) -> StoreResult<Vec<u8>> {
+            self.inner.current_commit_watermark(project_id).await
+        }
+        async fn list_commit_ids_since(
+            &self,
+            project_id: &str,
+            since_token: &[u8],
+            limit: usize,
+        ) -> StoreResult<(Vec<CommitId>, Vec<u8>, bool)> {
+            self.inner
+                .list_commit_ids_since(project_id, since_token, limit)
+                .await
+        }
+        async fn resolve_commit_id_prefix(
+            &self,
+            project_id: &str,
+            min_id: &[u8],
+            max_id: &[u8],
+        ) -> StoreResult<Vec<CommitId>> {
+            self.inner
+                .resolve_commit_id_prefix(project_id, min_id, max_id)
+                .await
+        }
+        async fn get_tree(
+            &self,
+            project_id: &str,
+            tree_id: &[u8],
+        ) -> StoreResult<Option<Vec<TreeEntry>>> {
+            self.inner.get_tree(project_id, tree_id).await
+        }
+        async fn put_tree(
+            &self,
+            project_id: &str,
+            tree_id: &[u8],
+            entries: &[TreeEntry],
+        ) -> StoreResult<()> {
+            self.inner.put_tree(project_id, tree_id, entries).await
+        }
+        async fn find_existing_trees(
+            &self,
+            project_id: &str,
+            tree_ids: &[Vec<u8>],
+        ) -> StoreResult<HashSet<Vec<u8>>> {
+            self.inner.find_existing_trees(project_id, tree_ids).await
+        }
+        async fn get_symlink(
+            &self,
+            project_id: &str,
+            symlink_id: &[u8],
+        ) -> StoreResult<Option<String>> {
+            self.inner.get_symlink(project_id, symlink_id).await
+        }
+        async fn put_symlink(
+            &self,
+            project_id: &str,
+            symlink_id: &[u8],
+            target: &str,
+        ) -> StoreResult<()> {
+            self.inner.put_symlink(project_id, symlink_id, target).await
+        }
+        async fn find_existing_symlinks(
+            &self,
+            project_id: &str,
+            symlink_ids: &[Vec<u8>],
+        ) -> StoreResult<HashSet<Vec<u8>>> {
+            self.inner
+                .find_existing_symlinks(project_id, symlink_ids)
+                .await
+        }
+        async fn get_blob_record(
+            &self,
+            project_id: &str,
+            blob_id: &[u8],
+        ) -> StoreResult<Option<BlobRecord>> {
+            self.inner.get_blob_record(project_id, blob_id).await
+        }
+        async fn get_blob_sizes_batch(
+            &self,
+            project_id: &str,
+            blob_ids: &[Vec<u8>],
+        ) -> StoreResult<HashMap<Vec<u8>, u64>> {
+            self.inner.get_blob_sizes_batch(project_id, blob_ids).await
+        }
+        async fn get_global_blob_record(&self, blob_id: &[u8]) -> StoreResult<Option<BlobRecord>> {
+            self.inner.get_global_blob_record(blob_id).await
+        }
+        async fn put_blob_record(&self, project_id: &str, record: &BlobRecord) -> StoreResult<()> {
+            self.inner.put_blob_record(project_id, record).await
+        }
+        async fn add_blob_replica_location(
+            &self,
+            blob_id: &[u8],
+            location: &str,
+        ) -> StoreResult<()> {
+            self.inner
+                .add_blob_replica_location(blob_id, location)
+                .await
+        }
+        async fn get_operation(
+            &self,
+            repo_id: &str,
+            op_id: &[u8],
+        ) -> StoreResult<Option<Operation>> {
+            self.inner.get_operation(repo_id, op_id).await
+        }
+        async fn get_operation_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            op_id: &[u8],
+        ) -> StoreResult<Option<Operation>> {
+            self.inner
+                .get_operation_for_project(repo_id, expected_project_id, op_id)
+                .await
+        }
+        async fn put_operation(
+            &self,
+            repo_id: &str,
+            op_id: &[u8],
+            op: &Operation,
+        ) -> StoreResult<()> {
+            self.inner.put_operation(repo_id, op_id, op).await
+        }
+        async fn put_operation_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            op_id: &[u8],
+            op: &Operation,
+            require_dependencies_exist: bool,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_operation_for_project(
+                    repo_id,
+                    expected_project_id,
+                    op_id,
+                    op,
+                    require_dependencies_exist,
+                )
+                .await
+        }
+        async fn resolve_operation_id_prefix(
+            &self,
+            repo_id: &str,
+            min_id: &[u8],
+            max_id: &[u8],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .resolve_operation_id_prefix(repo_id, min_id, max_id)
+                .await
+        }
+        async fn resolve_operation_id_prefix_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            min_id: &[u8],
+            max_id: &[u8],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .resolve_operation_id_prefix_for_project(
+                    repo_id,
+                    expected_project_id,
+                    min_id,
+                    max_id,
+                )
+                .await
+        }
+        async fn get_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<Option<View>> {
+            self.inner.get_view(repo_id, view_id).await
+        }
+        async fn get_view_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+        ) -> StoreResult<Option<View>> {
+            self.inner
+                .get_view_for_project(repo_id, expected_project_id, view_id)
+                .await
+        }
+        async fn has_view_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+        ) -> StoreResult<bool> {
+            self.inner
+                .has_view_for_project(repo_id, expected_project_id, view_id)
+                .await
+        }
+        async fn put_view(&self, repo_id: &str, view_id: &[u8], view: &View) -> StoreResult<()> {
+            self.inner.put_view(repo_id, view_id, view).await
+        }
+        async fn put_view_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+            view: &View,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_view_for_project(repo_id, expected_project_id, view_id, view)
+                .await
+        }
+        async fn get_op_heads(&self, repo_id: &str) -> StoreResult<Option<Vec<OpId>>> {
+            self.inner.get_op_heads(repo_id).await
+        }
+        async fn update_op_heads(
+            &self,
+            repo_id: &str,
+            old_ids: &[Vec<u8>],
+            new_id: &[u8],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner.update_op_heads(repo_id, old_ids, new_id).await
+        }
+        async fn update_op_heads_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            old_head_ids: &[Vec<u8>],
+            new_head_id: &[u8],
+            require_op_exists: bool,
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .update_op_heads_for_project(
+                    repo_id,
+                    expected_project_id,
+                    old_head_ids,
+                    new_head_id,
+                    require_op_exists,
+                )
+                .await
+        }
+        async fn publish_operation_atomic(
+            &self,
+            repo_id: &str,
+            view_id: &[u8],
+            view: &View,
+            op_id: &[u8],
+            op: &Operation,
+            old_ids: &[Vec<u8>],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
+                .await
+        }
+        async fn publish_operation_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+            view: &View,
+            op_id: &[u8],
+            op: &Operation,
+            old_op_head_ids: &[Vec<u8>],
+            require_dependencies_exist: bool,
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .publish_operation_for_project(
+                    repo_id,
+                    expected_project_id,
+                    view_id,
+                    view,
+                    op_id,
+                    op,
+                    old_op_head_ids,
+                    require_dependencies_exist,
+                )
+                .await
+        }
+        async fn compare_and_swap_op_heads(
+            &self,
+            repo_id: &str,
+            expected_old_ids: &[Vec<u8>],
+            new_id: &[u8],
+        ) -> StoreResult<()> {
+            self.inner
+                .compare_and_swap_op_heads(repo_id, expected_old_ids, new_id)
+                .await
+        }
+        async fn update_op_heads_cas_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            expected_exact_heads: &[Vec<u8>],
+            new_head_id: &[u8],
+            require_op_exists: bool,
+        ) -> StoreResult<()> {
+            self.cas_attempts.fetch_add(1, Ordering::SeqCst);
+            let hook = self.before_first_cas.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+            self.inner
+                .update_op_heads_cas_for_project(
+                    repo_id,
+                    expected_project_id,
+                    expected_exact_heads,
+                    new_head_id,
+                    require_op_exists,
+                )
+                .await
+        }
+        async fn get_workspace(
+            &self,
+            repo_id: &str,
+            workspace_name: &str,
+        ) -> StoreResult<Option<WorkspaceState>> {
+            self.inner.get_workspace(repo_id, workspace_name).await
+        }
+        async fn get_repo_project_and_workspace(
+            &self,
+            repo_id: &str,
+            workspace_name: &str,
+        ) -> StoreResult<Option<(String, Option<WorkspaceState>)>> {
+            self.inner
+                .get_repo_project_and_workspace(repo_id, workspace_name)
+                .await
+        }
+        async fn put_workspace_cas(
+            &self,
+            workspace: &WorkspaceState,
+            expected_operation_id: Option<&[u8]>,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_workspace_cas(workspace, expected_operation_id)
+                .await
+        }
+        async fn put_workspace_cas_for_project(
+            &self,
+            expected_project_id: &str,
+            workspace: &WorkspaceState,
+            expected_operation_id: Option<&[u8]>,
+            require_operation_exists: bool,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_workspace_cas_for_project(
+                    expected_project_id,
+                    workspace,
+                    expected_operation_id,
+                    require_operation_exists,
+                )
+                .await
+        }
+        async fn list_workspaces(&self, repo_id: &str) -> StoreResult<Vec<WorkspaceState>> {
+            self.inner.list_workspaces(repo_id).await
+        }
+        async fn list_workspaces_page_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            after_workspace_name: Option<&str>,
+            limit: usize,
+            max_bytes: Option<usize>,
+        ) -> StoreResult<(Vec<WorkspaceState>, bool)> {
+            self.inner
+                .list_workspaces_page_for_project(
+                    repo_id,
+                    expected_project_id,
+                    after_workspace_name,
+                    limit,
+                    max_bytes,
+                )
+                .await
+        }
+        async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool> {
+            self.inner.delete_workspace(repo_id, workspace_name).await
+        }
+        async fn delete_workspace_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            workspace_name: &str,
+        ) -> StoreResult<bool> {
+            self.inner
+                .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+                .await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cas-retry.db");
+    let blobs: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+    let spy_meta = Arc::new(OneShotRaceMetadataStore {
+        inner: Arc::new(SqliteMetadataStore::open(&db).unwrap()),
+        cas_attempts: AtomicUsize::new(0),
+        before_first_cas: Mutex::new(None),
+    });
+    let replica_a = harness(Arc::new(CompositeStore::new(
+        spy_meta.clone(),
+        blobs.clone(),
+    )));
+
+    let project = unique("proj-cas");
+    let repo = unique("repo-cas");
+    let ws_a = replica_a
+        .svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+            name: "ws-a".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    let ws_b = replica_a
+        .svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+            name: "ws-b".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+
+    // Reset CAS counter after workspace opens, then arm a one-shot hook simulating a second
+    // stateless replica advancing SQLite OpHeads right before replica A's first CAS publish.
+    spy_meta.cas_attempts.store(0, Ordering::SeqCst);
+    let replica_b_commit: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let replica_b_commit_slot = Arc::clone(&replica_b_commit);
+    let db_b = db.clone();
+    let blobs_b = blobs.clone();
+    let project_b = project.clone();
+    let repo_b = repo.clone();
+    let ws_b_id = ws_b.clone();
+    *spy_meta.before_first_cas.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            let idx_dir = tempfile::tempdir().unwrap();
+            let store_b = Arc::new(CompositeStore::new(
+                Arc::new(SqliteMetadataStore::open(&db_b).unwrap()),
+                blobs_b,
+            ));
+            let ctx_b = super::engine::RepoContext {
+                store: store_b.clone(),
+                project_id: project_b,
+                repo_id: repo_b,
+                identity: None,
+                index_root: idx_dir.path().to_path_buf(),
+                repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+                kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+                metrics: ServerMetrics::new(),
+            };
+            let prepared_b = super::validate_and_persist_inline_changes(
+                &ctx_b.store,
+                &ctx_b.project_id,
+                vec![file("b.txt", "from replica b\n", 0)],
+            )
+            .await
+            .unwrap();
+            let req_b = RunActionsRequest {
+                workspace_id: ws_b_id,
+                min_seq: 0,
+                actions: vec![act(action::Action::Commit(CommitAction {
+                    message: "commit from replica b".into(),
+                    paths: vec![],
+                }))],
+                inline_changes: vec![],
+            };
+            let metrics_b = ServerMetrics::new();
+            let res_b = super::engine::run_jj_blocking(move || async move {
+                let ws_name = WorkspaceNameBuf::from("ws-b".to_string());
+                super::run_actions_once(
+                    &ctx_b,
+                    &metrics_b,
+                    &ws_name,
+                    &req_b,
+                    jj_server_common::MAX_GRPC_MESSAGE_BYTES,
+                    &prepared_b,
+                )
+                .await
+            })
+            .await
+            .unwrap()
+            .expect("replica b intervening inline commit must win first CAS");
+            *replica_b_commit_slot.lock().unwrap() = Some(res_b.response.created_commit_id);
+        })
+    }));
+
+    let res_a = replica_a
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws_a.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "commit from replica a".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("a.txt", "from replica a\n", 0)],
+        }))
+        .await;
+    let commit_b = replica_b_commit
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("replica b hook must have run");
+
+    assert_eq!(
+        spy_meta.cas_attempts.load(Ordering::SeqCst),
+        2,
+        "replica A must fail first SQLite CAS with CasConflict and succeed on retry"
+    );
+    assert_eq!(replica_a.store.get_op_heads(&repo).await.unwrap().len(), 1);
+
+    let log = replica_a
+        .query(&ws_a, 0, "log", &["--no-graph", "-r", "all()"])
+        .await;
+    assert!(log.contains("commit from replica a"), "{log}");
+    assert!(log.contains("commit from replica b"), "{log}");
+
+    let co_a = replica_a
+        .svc
+        .checkout(Request::new(CheckoutRequest {
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+            from_tree_id: String::new(),
+            to_commit_id: res_a.created_commit_id,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        co_a.changes
+            .iter()
+            .any(|c| c.path == "a.txt" && c.content == b"from replica a\n")
+    );
+
+    let co_b = replica_a
+        .svc
+        .checkout(Request::new(CheckoutRequest {
+            project_id: project,
+            repo_id: repo,
+            from_tree_id: String::new(),
+            to_commit_id: commit_b,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        co_b.changes
+            .iter()
+            .any(|c| c.path == "b.txt" && c.content == b"from replica b\n")
+    );
+    let _ = ws_b;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_changes_conflicted_file_with_marker_like_content_preserves_long_markers() {
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("proj-long-markers");
+    let repo = unique("repo-long-markers");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+
+    // Content lines containing 7-char `-------` and `=======` force jj_lib to materialize
+    // conflicts with longer (11-char) markers.
+    let base_doc =
+        "-------\nhunk1: base\n=======\nc1\nc2\nc3\nc4\nc5\n-------\nhunk2: base\n=======\n";
+    let side1_doc =
+        "-------\nhunk1: side1\n=======\nc1\nc2\nc3\nc4\nc5\n-------\nhunk2: side1\n=======\n";
+    let side2_doc =
+        "-------\nhunk1: side2\n=======\nc1\nc2\nc3\nc4\nc5\n-------\nhunk2: side2\n=======\n";
+
+    let base = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "base".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("notes.md", base_doc, 0)],
+        }))
+        .await
+        .created_commit_id;
+
+    h.run(
+        &ws,
+        0,
+        vec![act(action::Action::New(NewAction {
+            parent_revisions: vec![base.clone()],
+            message: String::new(),
+            no_edit: false,
+        }))],
+    )
+    .await;
+    let side1 = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "side1".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("notes.md", side1_doc, 0)],
+        }))
+        .await
+        .created_commit_id;
+
+    h.run(
+        &ws,
+        0,
+        vec![act(action::Action::New(NewAction {
+            parent_revisions: vec![base],
+            message: String::new(),
+            no_edit: false,
+        }))],
+    )
+    .await;
+    let side2 = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "side2".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("notes.md", side2_doc, 0)],
+        }))
+        .await
+        .created_commit_id;
+
+    let merged = h
+        .run(
+            &ws,
+            0,
+            vec![act(action::Action::Merge(MergeAction {
+                parent_revisions: vec![side1, side2],
+                message: "merge".into(),
+                bookmark_name: String::new(),
+            }))],
+        )
+        .await;
+    assert!(merged.conflicted_paths.contains(&"notes.md".to_string()));
+
+    let co = h
+        .svc
+        .checkout(Request::new(CheckoutRequest {
+            project_id: project.clone(),
+            repo_id: repo,
+            from_tree_id: String::new(),
+            to_commit_id: merged.wc_commit_id,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mat = String::from_utf8(
+        co.changes
+            .iter()
+            .find(|c| c.path == "notes.md")
+            .unwrap()
+            .content
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        mat.contains("<<<<<<<<<<<"),
+        "expected 11-char conflict markers, got:\n{mat}"
+    );
+
+    // Snapshotting the unchanged materialized conflict must keep notes.md conflicted
+    // rather than silently resolving it into a plain file with raw markers.
+    let unchanged_snap = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![file("notes.md", &mat, 0)],
+        }))
+        .await;
+    assert!(
+        unchanged_snap
+            .conflicted_paths
+            .contains(&"notes.md".to_string()),
+        "unchanged long-marker conflict must remain conflicted"
+    );
+
+    // Partially resolving hunk 1 while leaving hunk 2's 11-char markers intact must
+    // preserve the conflict and propagate hunk 1's resolution to every side.
+    let first_start = mat.find("<<<<<<<<<<<").expect("hunk 1 start");
+    let first_end = mat[first_start..].find(">>>>>>>>>>>").expect("hunk 1 end") + first_start;
+    let first_end_nl = mat[first_end..].find('\n').expect("hunk 1 newline") + first_end + 1;
+    let partial = format!(
+        "{}hunk1: resolved\n{}",
+        &mat[..first_start],
+        &mat[first_end_nl..]
+    );
+    assert!(
+        partial.contains("<<<<<<<<<<<"),
+        "hunk 2 markers must remain"
+    );
+
+    let partial_snap = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws,
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![file("notes.md", &partial, 0)],
+        }))
+        .await;
+    assert!(
+        partial_snap
+            .conflicted_paths
+            .contains(&"notes.md".to_string()),
+        "partially resolved long-marker conflict must remain conflicted"
+    );
+
+    let wc_commit = h
+        .store
+        .get_commit(&project, &hex::decode(&partial_snap.wc_commit_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(wc_commit.root_tree_id.len(), 3);
+    for root_tid in &wc_commit.root_tree_id {
+        let entries = h.store.get_tree(&project, root_tid).await.unwrap();
+        let entry = entries.iter().find(|e| e.name == "notes.md").unwrap();
+        match entry.value.as_ref().and_then(|v| v.value.as_ref()) {
+            Some(jj_server_common::backend::tree_value::Value::File(f)) => {
+                let bytes = h
+                    .store
+                    .get_file_range(&project, &f.id, 0, None)
+                    .await
+                    .unwrap();
+                let text = String::from_utf8(bytes.to_vec()).unwrap();
+                assert!(
+                    text.contains("hunk1: resolved\n"),
+                    "hunk 1 resolution should propagate to every conflict side: {text:?}"
+                );
+            }
+            other => panic!("expected File for notes.md, got {other:?}"),
+        }
+    }
+}
+
+struct InlineConflictCountingBlobStore {
+    inner: Arc<MemoryBlobStore>,
+    read_ids: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl InlineConflictCountingBlobStore {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(MemoryBlobStore::new()),
+            read_ids: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+    fn take_read_ids(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut *self.read_ids.lock().unwrap())
+    }
+}
+
+#[tonic::async_trait]
+impl BlobStore for InlineConflictCountingBlobStore {
+    fn location_id(&self) -> &str {
+        self.inner.location_id()
+    }
+    async fn put_blob(&self, blob_id: &[u8], data: bytes::Bytes) -> crate::store::StoreResult<()> {
+        self.inner.put_blob(blob_id, data).await
+    }
+    async fn get_blob(&self, blob_id: &[u8]) -> crate::store::StoreResult<Option<bytes::Bytes>> {
+        self.read_ids.lock().unwrap().push(blob_id.to_vec());
+        self.inner.get_blob(blob_id).await
+    }
+    async fn get_blob_range(
+        &self,
+        blob_id: &[u8],
+        offset: u64,
+        length: Option<u64>,
+    ) -> crate::store::StoreResult<Option<bytes::Bytes>> {
+        self.read_ids.lock().unwrap().push(blob_id.to_vec());
+        self.inner.get_blob_range(blob_id, offset, length).await
+    }
+    async fn get_blob_range_with_record(
+        &self,
+        record: &crate::store::BlobRecord,
+        offset: u64,
+        length: Option<u64>,
+    ) -> crate::store::StoreResult<Option<bytes::Bytes>> {
+        self.read_ids.lock().unwrap().push(record.blob_id.clone());
+        self.inner
+            .get_blob_range_with_record(record, offset, length)
+            .await
+    }
+    async fn get_blob_range_stream(
+        self: Arc<Self>,
+        record: crate::store::BlobRecord,
+        offset: u64,
+        length: Option<u64>,
+    ) -> crate::store::StoreResult<
+        Option<tokio::sync::mpsc::Receiver<crate::store::StoreResult<bytes::Bytes>>>,
+    > {
+        self.read_ids.lock().unwrap().push(record.blob_id.clone());
+        self.inner
+            .clone()
+            .get_blob_range_stream(record, offset, length)
+            .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_changes_conflict_scan_guards_oversized_sides_and_total_budget() {
+    use bytes::Bytes;
+
+    use crate::store::MemoryMetadataStore;
+
+    let blobs = Arc::new(InlineConflictCountingBlobStore::new());
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(MemoryMetadataStore::new()),
+        blobs.clone(),
+    ));
+    let h = harness(store.clone());
+    let project = unique("proj-cguard");
+    let repo = unique("repo-cguard");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+
+    // Part 1: Existing conflict side exceeding MAX_INLINE_FILE_BYTES falls back to plain()
+    // without reading the oversized conflict-side blobs from BlobStore.
+    let big_pad = "x".repeat(super::MAX_INLINE_FILE_BYTES + 128);
+    let big_base = format!("{big_pad}\nbase\n").into_bytes();
+    let big_s1 = format!("{big_pad}\nside1\n").into_bytes();
+    let big_s2 = format!("{big_pad}\nside2\n").into_bytes();
+    let big_base_id = crate::hash_utils::try_compute_git_blob_hash(&big_base).unwrap();
+    let big_s1_id = crate::hash_utils::try_compute_git_blob_hash(&big_s1).unwrap();
+    let big_s2_id = crate::hash_utils::try_compute_git_blob_hash(&big_s2).unwrap();
+    for (id, data) in [
+        (&big_base_id, big_base),
+        (&big_s1_id, big_s1),
+        (&big_s2_id, big_s2),
+    ] {
+        store
+            .put_file(&project, id, Bytes::from(data))
+            .await
+            .unwrap();
+    }
+
+    let base_c = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "big base".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![ChangeEntry {
+                path: "big.txt".into(),
+                kind: ChangeKind::File as i32,
+                file_id: big_base_id.clone(),
+                ..Default::default()
+            }],
+        }))
+        .await
+        .created_commit_id;
+
+    h.run(
+        &ws,
+        0,
+        vec![act(action::Action::New(NewAction {
+            parent_revisions: vec![base_c.clone()],
+            message: String::new(),
+            no_edit: false,
+        }))],
+    )
+    .await;
+    let s1_c = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "big s1".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![ChangeEntry {
+                path: "big.txt".into(),
+                kind: ChangeKind::File as i32,
+                file_id: big_s1_id.clone(),
+                ..Default::default()
+            }],
+        }))
+        .await
+        .created_commit_id;
+
+    h.run(
+        &ws,
+        0,
+        vec![act(action::Action::New(NewAction {
+            parent_revisions: vec![base_c],
+            message: String::new(),
+            no_edit: false,
+        }))],
+    )
+    .await;
+    let s2_c = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "big s2".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![ChangeEntry {
+                path: "big.txt".into(),
+                kind: ChangeKind::File as i32,
+                file_id: big_s2_id.clone(),
+                ..Default::default()
+            }],
+        }))
+        .await
+        .created_commit_id;
+
+    let big_merge = h
+        .run(
+            &ws,
+            0,
+            vec![act(action::Action::Merge(MergeAction {
+                parent_revisions: vec![s1_c, s2_c],
+                message: "big merge".into(),
+                bookmark_name: String::new(),
+            }))],
+        )
+        .await;
+    assert!(big_merge.conflicted_paths.contains(&"big.txt".to_string()));
+
+    let _ = blobs.take_read_ids();
+    let marker_payload = "<<<<<<< conflict 1 of 1\n+++++++\nside1\n-------\nbase\n+++++++\nside2\n>>>>>>> conflict 1 of 1 ends\n";
+    let big_snap = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![file("big.txt", marker_payload, 0)],
+        }))
+        .await;
+    let reads = blobs.take_read_ids();
+    assert!(
+        !big_snap.conflicted_paths.contains(&"big.txt".to_string()),
+        "oversized conflict sides must fall back to plain file replacement"
+    );
+    assert!(
+        !reads.contains(&big_base_id) && !reads.contains(&big_s1_id) && !reads.contains(&big_s2_id),
+        "oversized conflict-side blobs must never be read from BlobStore"
+    );
+
+    // Part 2: Cumulative 16 MiB conflict-scan budget across multiple conflicted paths.
+    // Each 2-way conflict (3 terms) charges 3 x ~600 KiB replicated incoming + 3 x ~600 KiB
+    // sides (~3.52 MiB per path): 4 files (~14.1 MiB <= 16 MiB) stay conflicted; the 5th
+    // (~17.6 MiB > 16 MiB) falls back to plain() without reading its conflict-side blobs.
+    let pad_a = "a".repeat(600 * 1024);
+    let pad_b = "b".repeat(600 * 1024);
+    let a_base = format!("{pad_a}\nbase\n");
+    let a_s1 = format!("{pad_a}\nside1\n");
+    let a_s2 = format!("{pad_a}\nside2\n");
+    let b_base = format!("{pad_b}\nbase\n");
+    let b_s1 = format!("{pad_b}\nside1\n");
+    let b_s2 = format!("{pad_b}\nside2\n");
+    let b_base_id = crate::hash_utils::try_compute_git_blob_hash(b_base.as_bytes()).unwrap();
+    let b_s1_id = crate::hash_utils::try_compute_git_blob_hash(b_s1.as_bytes()).unwrap();
+    let b_s2_id = crate::hash_utils::try_compute_git_blob_hash(b_s2.as_bytes()).unwrap();
+
+    let bud_base = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "budget base".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![
+                file("b0.txt", &a_base, 0),
+                file("b1.txt", &a_base, 0),
+                file("b2.txt", &a_base, 0),
+                file("b3.txt", &a_base, 0),
+                file("b4.txt", &b_base, 0),
+            ],
+        }))
+        .await
+        .created_commit_id;
+
+    h.run(
+        &ws,
+        0,
+        vec![act(action::Action::New(NewAction {
+            parent_revisions: vec![bud_base.clone()],
+            message: String::new(),
+            no_edit: false,
+        }))],
+    )
+    .await;
+    let bud_s1 = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "budget s1".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![
+                file("b0.txt", &a_s1, 0),
+                file("b1.txt", &a_s1, 0),
+                file("b2.txt", &a_s1, 0),
+                file("b3.txt", &a_s1, 0),
+                file("b4.txt", &b_s1, 0),
+            ],
+        }))
+        .await
+        .created_commit_id;
+
+    h.run(
+        &ws,
+        0,
+        vec![act(action::Action::New(NewAction {
+            parent_revisions: vec![bud_base],
+            message: String::new(),
+            no_edit: false,
+        }))],
+    )
+    .await;
+    let bud_s2 = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "budget s2".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![
+                file("b0.txt", &a_s2, 0),
+                file("b1.txt", &a_s2, 0),
+                file("b2.txt", &a_s2, 0),
+                file("b3.txt", &a_s2, 0),
+                file("b4.txt", &b_s2, 0),
+            ],
+        }))
+        .await
+        .created_commit_id;
+
+    let bud_merge = h
+        .run(
+            &ws,
+            0,
+            vec![act(action::Action::Merge(MergeAction {
+                parent_revisions: vec![bud_s1, bud_s2],
+                message: "budget merge".into(),
+                bookmark_name: String::new(),
+            }))],
+        )
+        .await;
+    assert_eq!(bud_merge.conflicted_paths.len(), 5);
+
+    let co = h
+        .svc
+        .checkout(Request::new(CheckoutRequest {
+            project_id: project,
+            repo_id: repo,
+            from_tree_id: String::new(),
+            to_commit_id: bud_merge.wc_commit_id,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut inline_entries = Vec::new();
+    for path in ["b0.txt", "b1.txt", "b2.txt", "b3.txt", "b4.txt"] {
+        let content = co
+            .changes
+            .iter()
+            .find(|c| c.path == path)
+            .unwrap()
+            .content
+            .clone();
+        assert!(content.len() <= super::MAX_INLINE_FILE_BYTES);
+        inline_entries.push(ChangeEntry {
+            path: path.into(),
+            kind: ChangeKind::File as i32,
+            content,
+            ..Default::default()
+        });
+    }
+
+    let _ = blobs.take_read_ids();
+    let bud_snap = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws,
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: inline_entries,
+        }))
+        .await;
+    let reads = blobs.take_read_ids();
+    for path in ["b0.txt", "b1.txt", "b2.txt", "b3.txt"] {
+        assert!(
+            bud_snap.conflicted_paths.contains(&path.to_string()),
+            "{path} should remain conflicted within 16 MiB budget"
+        );
+    }
+    assert!(
+        !bud_snap.conflicted_paths.contains(&"b4.txt".to_string()),
+        "b4.txt exceeding 16 MiB cumulative budget must fall back to plain()"
+    );
+    assert!(
+        !reads.contains(&b_base_id) && !reads.contains(&b_s1_id) && !reads.contains(&b_s2_id),
+        "over-budget conflict-side blobs for b4.txt must not be read from BlobStore"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_changes_conflict_scan_caps_arity_and_replicated_input_bytes() {
+    use crate::store::MemoryMetadataStore;
+
+    let blobs = Arc::new(InlineConflictCountingBlobStore::new());
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(MemoryMetadataStore::new()),
+        blobs.clone(),
+    ));
+    let h = harness(store.clone());
+    let project = unique("proj-carity");
+    let repo = unique("repo-carity");
+    let ws = h.open(&project, &repo, "").await.workspace_id;
+
+    let base_text = "base\n";
+    let mut side_blob_ids =
+        vec![crate::hash_utils::try_compute_git_blob_hash(base_text.as_bytes()).unwrap()];
+    let base_c = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![act(action::Action::Commit(CommitAction {
+                message: "base".into(),
+                paths: vec![],
+            }))],
+            inline_changes: vec![file("conflict.txt", base_text, 0)],
+        }))
+        .await
+        .created_commit_id;
+
+    // Build 18 tiny divergent branches off `base_c` so merging 17 yields 33 simplified terms
+    // (exactly MAX_CONFLICT_SCAN_TERMS) and merging 18 yields 35 simplified terms (> 33).
+    let mut side_commits = Vec::with_capacity(18);
+    for i in 0..18 {
+        let content = format!("side-{i}\n");
+        side_blob_ids
+            .push(crate::hash_utils::try_compute_git_blob_hash(content.as_bytes()).unwrap());
+        h.run(
+            &ws,
+            0,
+            vec![act(action::Action::New(NewAction {
+                parent_revisions: vec![base_c.clone()],
+                message: String::new(),
+                no_edit: false,
+            }))],
+        )
+        .await;
+        let cid = h
+            .run_req(Request::new(RunActionsRequest {
+                workspace_id: ws.clone(),
+                min_seq: 0,
+                actions: vec![act(action::Action::Commit(CommitAction {
+                    message: format!("side {i}"),
+                    paths: vec![],
+                }))],
+                inline_changes: vec![file("conflict.txt", &content, 0)],
+            }))
+            .await
+            .created_commit_id;
+        side_commits.push(cid);
+    }
+
+    // 1. 17-side (33-term) conflict is at MAX_CONFLICT_SCAN_TERMS:
+    //    - small materialized markers keep the conflict algebraic;
+    //    - an incoming file whose `size_bytes * 33` exceeds MAX_CONFLICT_SCAN_TOTAL_BYTES (16 MiB)
+    //      falls back to plain() with zero conflict-side blob reads even though every conflict-side
+    //      blob is only a few bytes.
+    let merge17 = h
+        .run(
+            &ws,
+            0,
+            vec![act(action::Action::Merge(MergeAction {
+                parent_revisions: side_commits[..17].to_vec(),
+                message: "merge 17 sides".into(),
+                bookmark_name: String::new(),
+            }))],
+        )
+        .await;
+    assert!(
+        merge17
+            .conflicted_paths
+            .contains(&"conflict.txt".to_string())
+    );
+    let wc17 = store
+        .get_commit(&project, &hex::decode(&merge17.wc_commit_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        wc17.root_tree_id.len(),
+        super::snapshot::MAX_CONFLICT_SCAN_TERMS
+    );
+
+    let co17 = h
+        .svc
+        .checkout(Request::new(CheckoutRequest {
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+            from_tree_id: String::new(),
+            to_commit_id: merge17.wc_commit_id,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mat17 = String::from_utf8(
+        co17.changes
+            .iter()
+            .find(|c| c.path == "conflict.txt")
+            .unwrap()
+            .content
+            .clone(),
+    )
+    .unwrap();
+
+    let small_snap17 = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![file("conflict.txt", &mat17, 0)],
+        }))
+        .await;
+    assert!(
+        small_snap17
+            .conflicted_paths
+            .contains(&"conflict.txt".to_string()),
+        "33-term conflict with small incoming content should stay conflicted"
+    );
+
+    let replicated_over_budget = format!("{}\n{mat17}", "p".repeat(600 * 1024));
+    assert!(replicated_over_budget.len() <= super::MAX_INLINE_FILE_BYTES);
+    assert!(
+        (replicated_over_budget.len() as u64) * (super::snapshot::MAX_CONFLICT_SCAN_TERMS as u64)
+            > super::snapshot::MAX_CONFLICT_SCAN_TOTAL_BYTES
+    );
+
+    let _ = blobs.take_read_ids();
+    let big_in_snap17 = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws.clone(),
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![file("conflict.txt", &replicated_over_budget, 0)],
+        }))
+        .await;
+    let reads17 = blobs.take_read_ids();
+    assert!(
+        !big_in_snap17
+            .conflicted_paths
+            .contains(&"conflict.txt".to_string()),
+        "incoming size_bytes * term_count > 16 MiB must fall back to plain()"
+    );
+    assert!(
+        side_blob_ids.iter().all(|id| !reads17.contains(id)),
+        "over-budget replicated incoming content must not read any conflict-side blobs"
+    );
+
+    // 2. 18-side (35-term > MAX_CONFLICT_SCAN_TERMS) conflict falls back to plain() with zero
+    //    conflict-side blob reads even when incoming content and all sides are tiny.
+    let merge18 = h
+        .run(
+            &ws,
+            0,
+            vec![act(action::Action::Merge(MergeAction {
+                parent_revisions: side_commits,
+                message: "merge 18 sides".into(),
+                bookmark_name: String::new(),
+            }))],
+        )
+        .await;
+    assert!(
+        merge18
+            .conflicted_paths
+            .contains(&"conflict.txt".to_string())
+    );
+    let wc18 = store
+        .get_commit(&project, &hex::decode(&merge18.wc_commit_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        wc18.root_tree_id.len(),
+        super::snapshot::MAX_CONFLICT_SCAN_TERMS + 2
+    );
+
+    let co18 = h
+        .svc
+        .checkout(Request::new(CheckoutRequest {
+            project_id: project,
+            repo_id: repo,
+            from_tree_id: String::new(),
+            to_commit_id: merge18.wc_commit_id,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mat18 = String::from_utf8(
+        co18.changes
+            .iter()
+            .find(|c| c.path == "conflict.txt")
+            .unwrap()
+            .content
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        (mat18.len() as u64) * (wc18.root_tree_id.len() as u64)
+            < super::snapshot::MAX_CONFLICT_SCAN_TOTAL_BYTES
+    );
+
+    let _ = blobs.take_read_ids();
+    let snap18 = h
+        .run_req(Request::new(RunActionsRequest {
+            workspace_id: ws,
+            min_seq: 0,
+            actions: vec![],
+            inline_changes: vec![file("conflict.txt", &mat18, 0)],
+        }))
+        .await;
+    let reads18 = blobs.take_read_ids();
+    assert!(
+        !snap18
+            .conflicted_paths
+            .contains(&"conflict.txt".to_string()),
+        "high-arity conflict (> 33 terms) must fall back to plain()"
+    );
+    assert!(
+        side_blob_ids.iter().all(|id| !reads18.contains(id)),
+        "high-arity conflict (> 33 terms) must read zero conflict-side blobs"
     );
 }

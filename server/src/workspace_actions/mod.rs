@@ -17,7 +17,8 @@
 //!
 //! # Authority and Crash-Safety Ordering
 //! A workspace's `@` is the View's `wc_commit_ids[name]`, and `MetadataStore`'s `Workspaces`
-//! table is kept in sync on `OpenWorkspace`, `RunActions`, and `CloseWorkspace`.
+//! table is kept in sync on `OpenWorkspace`, `RunActions`, snapshotting `Query`, and
+//! `CloseWorkspace`.
 //!
 //! # Concurrency and Merge Invariants
 //! Each mutation loads the single operation head (merging divergent heads first while honoring
@@ -27,9 +28,10 @@
 //!
 //! # Cross-Process and RPC Boundaries
 //! All implemented RPCs (`OpenWorkspace`, `RunActions`, `Query`, `Checkout`, `CloseWorkspace`,
-//! `ReadTree`, `ReadBlob`, and `Admin`) are stateless across replicas. `WriteChanges` returns
-//! `UNIMPLEMENTED` until durable database-backed staging lands. `ReadonlyRepo` is `!Send`, so
-//! `jj_lib` work runs on Tokio's blocking pool behind a bounded semaphore.
+//! `ReadTree`, `ReadBlob`, and `Admin`) are stateless across replicas; one-round-trip snapshots
+//! use `inline_changes`. `WriteChanges` and `min_seq > 0` exist only for legacy demo compatibility
+//! and return `UNIMPLEMENTED`. `ReadonlyRepo` is `!Send`, so `jj_lib` work runs on Tokio's
+//! blocking pool behind a bounded semaphore.
 
 mod actions;
 mod admin;
@@ -49,6 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use bytes::Bytes;
 use futures::TryStreamExt as _;
 use jj_lib::backend::{CommitId, TreeId};
 use jj_lib::commit::Commit;
@@ -63,10 +66,11 @@ use jj_lib::transaction::Transaction;
 use jj_server_common::backend::tree_value;
 use jj_server_common::v1::workspaces_server::Workspaces;
 use jj_server_common::v1::{
-    CheckoutRequest, CheckoutResponse, CloseWorkspaceRequest, CloseWorkspaceResponse,
-    OpenWorkspaceRequest, OpenWorkspaceResponse, QueryRequest, QueryResponse, ReadBlobRequest,
-    ReadBlobResponse, ReadTreeRequest, ReadTreeResponse, RunActionsRequest, RunActionsResponse,
-    TreeEntry as WsTreeEntry, TreeEntryKind, WriteChangesRequest, WriteChangesResponse, action,
+    ChangeEntry, ChangeKind, CheckoutRequest, CheckoutResponse, CloseWorkspaceRequest,
+    CloseWorkspaceResponse, OpenWorkspaceRequest, OpenWorkspaceResponse, QueryRequest,
+    QueryResponse, ReadBlobRequest, ReadBlobResponse, ReadTreeRequest, ReadTreeResponse,
+    RunActionsRequest, RunActionsResponse, TreeEntry as WsTreeEntry, TreeEntryKind,
+    WriteChangesRequest, WriteChangesResponse, action,
 };
 
 use self::actions::{
@@ -78,13 +82,30 @@ use self::engine::{
 };
 use self::query::ParsedQuery;
 use self::revset_eval::{
-    ensure_foreign_commits_indexed, evaluate_single_commit, write_commit_dedup,
+    ensure_foreign_commits_indexed, evaluate_single_commit, parse_safe_repo_path,
+    write_commit_dedup,
 };
-use self::snapshot::{MAX_DIFF_CHANGE_ENTRIES, collect_conflicted_paths, diff_trees_to_changes};
+use self::snapshot::{
+    InlineChangeKind, MAX_DIFF_CHANGE_ENTRIES, PreparedInlineChange, apply_inline_changes_to_tree,
+    collect_conflicted_paths, diff_trees_to_changes,
+};
 use crate::auth::{AuthorizedStoreFactory, CallerIdentity, CallerKind, CommitTokenScope};
 use crate::backend::validate_identifier;
+use crate::hash_utils::try_compute_git_blob_hash;
 use crate::metrics::ServerMetrics;
 use crate::reconcile_op_heads::{ReconcileKillSwitch, ReconcileRepoMode, quarantine_status};
+
+/// Maximum byte size of a single inline file in `inline_changes` (1 MiB).
+/// Larger files must be pre-uploaded via `BackendService.WriteFile`/`WriteFileStream` and
+/// referenced by `ChangeEntry.file_id`. Symlink targets are capped separately at
+/// `jj_server_common::MAX_REPO_PATH_BYTES` (4,096 bytes).
+pub const MAX_INLINE_FILE_BYTES: usize = 1024 * 1024;
+/// Maximum total inline content bytes across all entries in one request (100 MiB).
+pub const MAX_INLINE_TOTAL_BYTES: usize = 100 * 1024 * 1024;
+/// Maximum number of entries in `inline_changes` per request.
+pub const MAX_INLINE_CHANGES: usize = 10_000;
+/// Maximum number of concurrent inline blob/symlink store writes per request.
+const INLINE_PERSIST_CONCURRENCY: usize = 32;
 
 /// Tunables for the thin-client workspace service.
 #[derive(Clone, Debug)]
@@ -1092,7 +1113,7 @@ impl JjServerWorkspacesService {
         }
         if min_seq > 0 {
             return Err(tonic::Status::unimplemented(
-                "min_seq > 0 requires durable WriteChanges staging, not yet implemented",
+                "min_seq > 0 is not supported on stateless replicas; pass inline_changes instead",
             ));
         }
         Ok(())
@@ -1372,12 +1393,265 @@ async fn sync_workspace_table_best_effort(
     }
 }
 
+/// Validates `entries` against count/byte caps, verifies pre-uploaded `file_id` blobs exist in
+/// `project_id`, and persists inline file/symlink content bottom-up before tree/commit writes.
+async fn validate_and_persist_inline_changes(
+    store: &crate::store::CompositeStore,
+    project_id: &str,
+    entries: Vec<ChangeEntry>,
+) -> Result<Vec<PreparedInlineChange>, tonic::Status> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    if entries.len() > MAX_INLINE_CHANGES {
+        return Err(tonic::Status::resource_exhausted(format!(
+            "inline_changes has {} entries, exceeding the {MAX_INLINE_CHANGES} entry cap",
+            entries.len()
+        )));
+    }
+
+    let mut parsed_paths = Vec::with_capacity(entries.len());
+    let mut seen_paths = HashSet::with_capacity(entries.len());
+    let mut total_inline_bytes = 0usize;
+    let mut referenced_file_ids: Vec<Vec<u8>> = Vec::new();
+    let mut referenced_seen: HashSet<Vec<u8>> = HashSet::new();
+
+    for entry in &entries {
+        let repo_path = parse_safe_repo_path(&entry.path)?;
+        if !seen_paths.insert(entry.path.as_str()) {
+            return Err(tonic::Status::invalid_argument(format!(
+                "duplicate path {:?} in inline_changes",
+                entry.path
+            )));
+        }
+        parsed_paths.push(repo_path);
+        let kind = entry.kind();
+        match kind {
+            ChangeKind::Unspecified => {
+                return Err(tonic::Status::invalid_argument(format!(
+                    "ChangeEntry.kind must be specified for path {:?}",
+                    entry.path
+                )));
+            }
+            ChangeKind::File | ChangeKind::Executable => {
+                if !entry.symlink_target.is_empty() {
+                    return Err(tonic::Status::invalid_argument(format!(
+                        "symlink_target must be empty for file path {:?}",
+                        entry.path
+                    )));
+                }
+                if !entry.file_id.is_empty() {
+                    if !entry.content.is_empty() {
+                        return Err(tonic::Status::invalid_argument(format!(
+                            "inline change for {:?} cannot set both content and file_id",
+                            entry.path
+                        )));
+                    }
+                    if entry.file_id.len() != jj_server_common::FILE_ID_LENGTH {
+                        return Err(tonic::Status::invalid_argument(format!(
+                            "invalid file_id length {} for {:?} (expected {} bytes)",
+                            entry.file_id.len(),
+                            entry.path,
+                            jj_server_common::FILE_ID_LENGTH
+                        )));
+                    }
+                    if referenced_seen.insert(entry.file_id.clone()) {
+                        referenced_file_ids.push(entry.file_id.clone());
+                    }
+                } else {
+                    if entry.content.len() > MAX_INLINE_FILE_BYTES {
+                        return Err(tonic::Status::resource_exhausted(format!(
+                            "inline file {:?} ({} bytes) exceeds the {MAX_INLINE_FILE_BYTES} byte \
+                             limit; upload via BackendService.WriteFileStream and reference by \
+                             file_id",
+                            entry.path,
+                            entry.content.len()
+                        )));
+                    }
+                    total_inline_bytes = total_inline_bytes
+                        .checked_add(entry.content.len())
+                        .ok_or_else(|| {
+                            tonic::Status::resource_exhausted(
+                                "inline_changes total byte size overflowed",
+                            )
+                        })?;
+                    if total_inline_bytes > MAX_INLINE_TOTAL_BYTES {
+                        return Err(tonic::Status::resource_exhausted(format!(
+                            "inline_changes total size exceeds the {MAX_INLINE_TOTAL_BYTES} byte \
+                             limit"
+                        )));
+                    }
+                }
+            }
+            ChangeKind::Symlink => {
+                if !entry.content.is_empty() || !entry.file_id.is_empty() {
+                    return Err(tonic::Status::invalid_argument(format!(
+                        "symlink change for {:?} must not set content or file_id",
+                        entry.path
+                    )));
+                }
+                if entry.symlink_target.is_empty() {
+                    return Err(tonic::Status::invalid_argument(format!(
+                        "symlink_target must not be empty for symlink path {:?}",
+                        entry.path
+                    )));
+                }
+                if entry.symlink_target.contains('\0') {
+                    return Err(tonic::Status::invalid_argument(format!(
+                        "symlink target for {:?} must not contain NUL byte",
+                        entry.path
+                    )));
+                }
+                if entry.symlink_target.len() > jj_server_common::MAX_REPO_PATH_BYTES {
+                    return Err(tonic::Status::invalid_argument(format!(
+                        "symlink target for {:?} ({} bytes) exceeds the {} byte limit",
+                        entry.path,
+                        entry.symlink_target.len(),
+                        jj_server_common::MAX_REPO_PATH_BYTES
+                    )));
+                }
+                total_inline_bytes = total_inline_bytes
+                    .checked_add(entry.symlink_target.len())
+                    .ok_or_else(|| {
+                        tonic::Status::resource_exhausted(
+                            "inline_changes total byte size overflowed",
+                        )
+                    })?;
+                if total_inline_bytes > MAX_INLINE_TOTAL_BYTES {
+                    return Err(tonic::Status::resource_exhausted(format!(
+                        "inline_changes total size exceeds the {MAX_INLINE_TOTAL_BYTES} byte limit"
+                    )));
+                }
+            }
+            ChangeKind::Delete => {
+                if !entry.content.is_empty()
+                    || !entry.file_id.is_empty()
+                    || !entry.symlink_target.is_empty()
+                {
+                    return Err(tonic::Status::invalid_argument(format!(
+                        "delete change for {:?} must not set content, file_id, or symlink_target",
+                        entry.path
+                    )));
+                }
+            }
+        }
+    }
+    drop(seen_paths);
+
+    let found_sizes = if !referenced_file_ids.is_empty() {
+        let found = store
+            .get_blob_sizes_batch(project_id, &referenced_file_ids)
+            .await
+            .map_err(tonic::Status::from)?;
+        for fid in &referenced_file_ids {
+            if !found.contains_key(fid.as_slice()) {
+                return Err(tonic::Status::failed_precondition(format!(
+                    "referenced file_id {} not found in project {project_id:?}; upload via \
+                     BackendService.WriteFile or WriteFileStream first",
+                    hex::encode(fid)
+                )));
+            }
+        }
+        found
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    enum PendingWrite {
+        File(Vec<u8>, Bytes),
+        Symlink(Vec<u8>, String),
+    }
+
+    let mut prepared = Vec::with_capacity(entries.len());
+    let mut writes: Vec<PendingWrite> = Vec::new();
+    let mut seen_file_writes: HashSet<Vec<u8>> = HashSet::new();
+    let mut seen_symlink_writes: HashSet<Vec<u8>> = HashSet::new();
+
+    for (entry, repo_path) in entries.into_iter().zip(parsed_paths) {
+        let kind = entry.kind();
+        let (inline_kind, object_id, size_bytes) = match kind {
+            ChangeKind::File | ChangeKind::Executable => {
+                let ik = if kind == ChangeKind::Executable || entry.executable {
+                    InlineChangeKind::Executable
+                } else {
+                    InlineChangeKind::File
+                };
+                if !entry.file_id.is_empty() {
+                    let size = found_sizes
+                        .get(entry.file_id.as_slice())
+                        .copied()
+                        .ok_or_else(|| {
+                            tonic::Status::internal(format!(
+                                "verified file_id {} missing from blob-size lookup",
+                                hex::encode(&entry.file_id)
+                            ))
+                        })?;
+                    (ik, Some(entry.file_id), size)
+                } else {
+                    let size = entry.content.len() as u64;
+                    let file_id = try_compute_git_blob_hash(&entry.content)
+                        .map_err(tonic::Status::invalid_argument)?;
+                    if seen_file_writes.insert(file_id.clone()) {
+                        writes.push(PendingWrite::File(
+                            file_id.clone(),
+                            Bytes::from(entry.content),
+                        ));
+                    }
+                    (ik, Some(file_id), size)
+                }
+            }
+            ChangeKind::Symlink => {
+                let size = entry.symlink_target.len() as u64;
+                let symlink_id = try_compute_git_blob_hash(entry.symlink_target.as_bytes())
+                    .map_err(tonic::Status::invalid_argument)?;
+                if seen_symlink_writes.insert(symlink_id.clone()) {
+                    writes.push(PendingWrite::Symlink(
+                        symlink_id.clone(),
+                        entry.symlink_target,
+                    ));
+                }
+                (InlineChangeKind::Symlink, Some(symlink_id), size)
+            }
+            ChangeKind::Delete => (InlineChangeKind::Delete, None, 0),
+            ChangeKind::Unspecified => unreachable!("validated above"),
+        };
+        prepared.push(PreparedInlineChange {
+            path: repo_path,
+            kind: inline_kind,
+            object_id,
+            size_bytes,
+        });
+    }
+
+    if !writes.is_empty() {
+        use futures::StreamExt as _;
+        futures::stream::iter(writes.into_iter().map(|w| async move {
+            match w {
+                PendingWrite::File(id, bytes) => store
+                    .put_file(project_id, &id, bytes)
+                    .await
+                    .map_err(tonic::Status::from),
+                PendingWrite::Symlink(id, target) => store
+                    .put_symlink(project_id, &id, &target)
+                    .await
+                    .map_err(tonic::Status::from),
+            }
+        }))
+        .buffer_unordered(INLINE_PERSIST_CONCURRENCY)
+        .try_collect::<Vec<()>>()
+        .await?;
+    }
+
+    Ok(prepared)
+}
+
 async fn run_actions_once(
     ctx: &RepoContext,
     metrics: &ServerMetrics,
     ws_name: &WorkspaceNameBuf,
     req: &RunActionsRequest,
     max_diff_bytes: usize,
+    inline_changes: &[PreparedInlineChange],
 ) -> Result<Option<RunActionsResult>, tonic::Status> {
     let cache_epoch = ctx.cache_epoch();
     let t_load = Instant::now();
@@ -1405,7 +1679,20 @@ async fn run_actions_once(
     tx.set_workspace_name(ws_name);
     let mut outcome = ActionBatchOutcome::default();
 
-    let pre_action_actor_tree = view_wc.tree();
+    let store = tx.repo().store().clone();
+    let snapshotted_tree = if inline_changes.is_empty() {
+        view_wc.tree()
+    } else {
+        apply_inline_changes_to_tree(
+            &ctx.store,
+            &ctx.project_id,
+            &store,
+            &view_wc.tree(),
+            inline_changes,
+        )
+        .await?
+    };
+    let pre_action_actor_tree = snapshotted_tree.clone();
     let direct_commit = match req.actions.as_slice() {
         [single] => match single.action.as_ref() {
             Some(action::Action::Commit(c)) if c.paths.is_empty() => Some(c),
@@ -1413,6 +1700,27 @@ async fn run_actions_once(
         },
         _ => None,
     };
+    if direct_commit.is_none()
+        && snapshotted_tree.tree_ids_and_labels() != view_wc.tree().tree_ids_and_labels()
+    {
+        if req.actions.is_empty() {
+            tx.set_is_snapshot(true);
+            outcome.push_tx_desc("snapshot working copy");
+        }
+        let builder = tx
+            .repo_mut()
+            .rewrite_commit(&view_wc)
+            .set_tree(snapshotted_tree.clone())
+            .detach();
+        let new_wc = write_commit_dedup(tx.repo_mut(), builder).await?;
+        tx.repo_mut()
+            .set_wc_commit(ws_name.clone(), new_wc.id().clone())
+            .map_err(|e| backend_status("inline snapshot set_wc_commit", e))?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .map_err(|e| backend_status("inline snapshot rebase", e))?;
+    }
     metrics.record_phase("ra_snapshot", t_snap.elapsed());
 
     let t_action = Instant::now();
@@ -1421,7 +1729,7 @@ async fn run_actions_once(
             &mut tx,
             ws_name,
             &view_wc,
-            view_wc.tree(),
+            snapshotted_tree,
             &c.message,
             &mut outcome,
         )
@@ -1537,6 +1845,87 @@ async fn run_actions_once(
                 .collect(),
         },
     }))
+}
+
+/// Loads the repository and `@` commit for `Query`, optionally snapshotting `inline_changes`
+/// into `@` in one CAS-published transaction when the tree changes.
+async fn snapshot_for_query(
+    ctx: &RepoContext,
+    ws_name: &WorkspaceNameBuf,
+    inline_changes: &[PreparedInlineChange],
+) -> Result<Option<(Arc<ReadonlyRepo>, Commit)>, tonic::Status> {
+    if inline_changes.is_empty() {
+        return load_for_query(ctx, ws_name).await.map(Some);
+    }
+    let cache_epoch = ctx.cache_epoch();
+    let repo = ctx.load_at_single_head().await?;
+    let wc_id = repo
+        .view()
+        .get_wc_commit_id(ws_name)
+        .cloned()
+        .ok_or_else(|| {
+            tonic::Status::not_found(format!(
+                "workspace {:?} is not open in repository {:?}; call OpenWorkspace first",
+                ws_name.as_str(),
+                ctx.repo_id
+            ))
+        })?;
+    let view_wc = repo
+        .store()
+        .get_commit_async(&wc_id)
+        .await
+        .map_err(|e| backend_status("load @ for query snapshot", e))?;
+    let mut tx = repo.start_transaction();
+    tx.set_workspace_name(ws_name);
+    let store = tx.repo().store().clone();
+    let new_tree = apply_inline_changes_to_tree(
+        &ctx.store,
+        &ctx.project_id,
+        &store,
+        &view_wc.tree(),
+        inline_changes,
+    )
+    .await?;
+    let mut wc = view_wc.clone();
+    if new_tree.tree_ids_and_labels() != view_wc.tree().tree_ids_and_labels() {
+        tx.set_is_snapshot(true);
+        let builder = tx
+            .repo_mut()
+            .rewrite_commit(&view_wc)
+            .set_tree(new_tree)
+            .detach();
+        wc = write_commit_dedup(tx.repo_mut(), builder).await?;
+        tx.repo_mut()
+            .set_wc_commit(ws_name.clone(), wc.id().clone())
+            .map_err(|e| backend_status("query snapshot set_wc_commit", e))?;
+        tx.repo_mut()
+            .rebase_descendants()
+            .await
+            .map_err(|e| backend_status("query snapshot rebase", e))?;
+    }
+    if !tx.repo().has_changes() {
+        return Ok(Some((repo, wc)));
+    }
+    let pre_publish_ws_op =
+        read_pre_publish_workspace_op_id(&ctx.store, &ctx.repo_id, ws_name.as_str()).await;
+    let Some(published) = publish(ctx, tx, "snapshot working copy".to_string()).await? else {
+        return Ok(None);
+    };
+    ctx.cache_repo(&published, cache_epoch);
+    if let Ok(expected_op) = pre_publish_ws_op {
+        sync_workspace_table_best_effort(
+            &ctx.store,
+            &ctx.project_id,
+            &ctx.repo_id,
+            ws_name.as_str(),
+            ctx.identity.as_ref(),
+            published.operation(),
+            &wc,
+            expected_op.as_deref(),
+        )
+        .await;
+    }
+    Ok(Some((published, wc)))
 }
 
 /// Loads the repository and `@` commit read-only for `Query`.
@@ -1700,7 +2089,8 @@ impl Workspaces for JjServerWorkspacesService {
         _request: tonic::Request<WriteChangesRequest>,
     ) -> Result<tonic::Response<WriteChangesResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented(
-            "WriteChanges requires durable server-side staging, not yet implemented",
+            "WriteChanges is not supported on stateless replicas; pass inline_changes on \
+             RunActions or Query instead",
         ))
     }
 
@@ -1710,8 +2100,13 @@ impl Workspaces for JjServerWorkspacesService {
     ) -> Result<tonic::Response<RunActionsResponse>, tonic::Status> {
         let t_ra = Instant::now();
         let identity = caller_identity(&request);
-        let req = request.into_inner();
+        let mut req = request.into_inner();
         let (repo_id, name) = parse_workspace_id(&req.workspace_id)?;
+        if req.min_seq > 0 && !req.inline_changes.is_empty() {
+            return Err(tonic::Status::invalid_argument(
+                "RunActions cannot set both min_seq > 0 and inline_changes",
+            ));
+        }
         Self::reject_if_min_seq_unsupported(req.min_seq)?;
         if req.actions.len() > MAX_ACTIONS_PER_REQUEST {
             return Err(tonic::Status::invalid_argument(format!(
@@ -1724,6 +2119,10 @@ impl Workspaces for JjServerWorkspacesService {
             .await?;
         self.reject_if_quarantined(&repo_id)?;
 
+        let raw_inline = std::mem::take(&mut req.inline_changes);
+        let prepared_inline =
+            validate_and_persist_inline_changes(&ctx.store, &ctx.project_id, raw_inline).await?;
+
         let guard = self
             .inner
             .repo_write_locks
@@ -1735,8 +2134,15 @@ impl Workspaces for JjServerWorkspacesService {
             let _guard = guard;
             let ws_name = WorkspaceNameBuf::from(name);
             for attempt in 0..MAX_PUBLISH_ATTEMPTS {
-                if let Some(res) =
-                    run_actions_once(&ctx, &metrics, &ws_name, &req, max_diff_bytes).await?
+                if let Some(res) = run_actions_once(
+                    &ctx,
+                    &metrics,
+                    &ws_name,
+                    &req,
+                    max_diff_bytes,
+                    &prepared_inline,
+                )
+                .await?
                 {
                     return Ok(res);
                 }
@@ -1768,17 +2174,68 @@ impl Workspaces for JjServerWorkspacesService {
         let t_q = Instant::now();
         reject_commit_scoped(&request)?;
         let identity = caller_identity(&request);
-        let req = request.into_inner();
+        let mut req = request.into_inner();
         let (repo_id, name) = parse_workspace_id(&req.workspace_id)?;
+        if req.min_seq > 0 && !req.inline_changes.is_empty() {
+            return Err(tonic::Status::invalid_argument(
+                "Query cannot set both min_seq > 0 and inline_changes",
+            ));
+        }
         Self::reject_if_min_seq_unsupported(req.min_seq)?;
+        if req.max_bytes < 0 {
+            return Err(tonic::Status::invalid_argument(
+                "max_bytes must be non-negative",
+            ));
+        }
+        let raw_inline = std::mem::take(&mut req.inline_changes);
+        let ctx = if raw_inline.is_empty() {
+            self.read_context(identity.as_ref(), &repo_id, "querying a workspace")
+                .await?
+        } else {
+            let ctx = self
+                .write_context(
+                    identity.as_ref(),
+                    &repo_id,
+                    "snapshotting inline changes for query",
+                )
+                .await?;
+            self.reject_if_quarantined(&repo_id)?;
+            ctx
+        };
         let parsed = ParsedQuery::parse(&req.command, &req.args, req.max_bytes)?;
-        let ctx = self
-            .read_context(identity.as_ref(), &repo_id, "querying a workspace")
-            .await?;
+
+        let prepared_inline =
+            validate_and_persist_inline_changes(&ctx.store, &ctx.project_id, raw_inline).await?;
+        let guard = if prepared_inline.is_empty() {
+            None
+        } else {
+            Some(
+                self.inner
+                    .repo_write_locks
+                    .lock_repo_write(&ctx.repo_id)
+                    .await?,
+            )
+        };
 
         let resp = run_jj_blocking(move || async move {
             let ws_name = WorkspaceNameBuf::from(name);
-            let (repo, wc) = load_for_query(&ctx, &ws_name).await?;
+            let (repo, wc) = if let Some(guard) = guard {
+                let mut loaded = None;
+                for attempt in 0..MAX_PUBLISH_ATTEMPTS {
+                    if let Some(pair) = snapshot_for_query(&ctx, &ws_name, &prepared_inline).await?
+                    {
+                        loaded = Some(pair);
+                        break;
+                    }
+                    if attempt + 1 < MAX_PUBLISH_ATTEMPTS {
+                        cas_backoff(attempt).await?;
+                    }
+                }
+                drop(guard);
+                loaded.ok_or_else(|| exhausted_retries(&ctx.repo_id))?
+            } else {
+                load_for_query(&ctx, &ws_name).await?
+            };
 
             // Index full commit IDs from sibling repositories in memory only, scanning only
             // revset-bearing arguments (never `status`, `op log`, paths, or `--template` values)

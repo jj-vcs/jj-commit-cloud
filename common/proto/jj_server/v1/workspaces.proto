@@ -24,20 +24,34 @@ package jj_server.v1;
 // - The working-copy commit (`@`) of workspace `<repo_id>/<name>` is the
 //   repository View's `wc_commit_ids[name]` entry, kept in sync with the
 //   `Workspaces` metadata table so any stateless replica can serve requests.
-// - Every mutation (OpenWorkspace, RunActions, and CloseWorkspace) publishes
-//   one operation by compare-and-swap on the repository's operation heads. A
-//   losing writer reloads the new head and retries, so concurrent callers on
-//   different replicas converge to a single operation head. Divergent heads
-//   are merged with `jj_lib` before mutations run (honoring ReconcileKillSwitch).
-// - `WriteChanges` and `min_seq > 0` currently return `UNIMPLEMENTED` until
-//   durable database-backed staging lands.
+// - Every mutation (OpenWorkspace, RunActions, snapshotting Query, and
+//   CloseWorkspace) publishes one operation by compare-and-swap on the
+//   repository's operation heads. A losing writer reloads the new head and
+//   retries, so concurrent callers on different replicas converge to a single
+//   operation head. Divergent heads are merged with `jj_lib` before mutations
+//   run (honoring ReconcileKillSwitch).
+// - Stateless one-round-trip updates pass `inline_changes` directly on
+//   `RunActions` and `Query` (small files <= 1 MiB inline, up to 100 MiB and
+//   10,000 entries per request; larger files pre-uploaded via
+//   `jj_server.backend.BackendService.WriteFile`/`WriteFileStream` and
+//   referenced by `file_id`). No cross-RPC server buffer or replica affinity
+//   is needed.
+// - `WriteChanges` and `min_seq` exist only for wire compatibility with the
+//   demo thin client; we intend to remove the sequence-number mechanism once
+//   callers move to the stateless inline path. Both currently return
+//   `UNIMPLEMENTED` on stateless replicas.
 //
 // Status Codes:
-// - INVALID_ARGUMENT: malformed identifiers, paths, revsets, or action fields.
+// - INVALID_ARGUMENT: malformed identifiers, paths, revsets, action fields,
+//   duplicate `inline_changes` paths, empty or >4,096-byte `symlink_target`,
+//   or invalid `file_id` length.
 // - NOT_FOUND: unknown repository, commit, or tree.
 // - FAILED_PRECONDITION: quarantined/bypassed repository, divergent heads on
-//   read-only Query/Checkout, or a refused bookmark move.
-// - UNIMPLEMENTED: `WriteChanges` or `min_seq > 0` (durable staging pending).
+//   read-only Query/Checkout, missing pre-uploaded `file_id`, or a refused
+//   bookmark move.
+// - RESOURCE_EXHAUSTED: `inline_changes` exceeds per-file (1 MiB), per-request
+//   (100 MiB), or entry count (10,000) limits.
+// - UNIMPLEMENTED: `WriteChanges` or `min_seq > 0`.
 // - ABORTED: the operation-head compare-and-swap kept losing; safe to retry.
 // - PERMISSION_DENIED: the verified caller may not access this repository.
 service Workspaces {
@@ -49,18 +63,30 @@ service Workspaces {
   // has no description (otherwise it creates a new empty `@` on `base_commit_id`).
   rpc OpenWorkspace(OpenWorkspaceRequest) returns (OpenWorkspaceResponse);
 
-  // WriteChanges stages workspace file mutations. Currently returns
-  // `UNIMPLEMENTED` until durable database-backed staging is implemented.
+  // WriteChanges exists only for wire compatibility with the demo thin client
+  // and returns `UNIMPLEMENTED` on stateless replicas. Use `inline_changes` on
+  // `RunActions` and `Query` instead; we plan to remove this RPC and `min_seq`
+  // once callers migrate.
   rpc WriteChanges(WriteChangesRequest) returns (WriteChangesResponse);
 
-  // RunActions executes the requested actions in one transaction and publishes
-  // one operation. Actions are applied in order and either all land or none do.
-  // Passing `min_seq > 0` currently returns `UNIMPLEMENTED`.
+  // RunActions applies optional `inline_changes` onto `@`, executes `actions`
+  // in one transaction, and publishes one operation. Actions are applied in
+  // order and either all land or none do. Requires repository write permission
+  // (rejects read-only, worker-for-actor, and commit-scoped callers with
+  // `PERMISSION_DENIED`) and rejects quarantined repositories with
+  // `FAILED_PRECONDITION`. Passing `min_seq > 0` returns `UNIMPLEMENTED`.
   rpc RunActions(RunActionsRequest) returns (RunActionsResponse);
 
-  // Query runs a bounded read command (`status`, `diff`, `log`, `show`,
-  // `op log`, `evolog`, `resolve`, or `revset`). Passing `min_seq > 0`
-  // currently returns `UNIMPLEMENTED`.
+  // Query applies optional `inline_changes` onto `@` (publishing a snapshot
+  // operation only when `@`'s tree changes) and runs a bounded read command
+  // (`status`, `diff`, `log`, `show`, `op log`, `evolog`, `resolve`, or
+  // `revset`). Always rejects commit-scoped tokens (`PERMISSION_DENIED`).
+  // When `inline_changes` is empty, Query runs read-only and is allowed on
+  // quarantined repositories; when `inline_changes` is non-empty, Query
+  // requires repository write permission (rejecting read-only and
+  // worker-for-actor callers with `PERMISSION_DENIED`) and rejects quarantined
+  // repositories (`FAILED_PRECONDITION`). Passing `min_seq > 0` returns
+  // `UNIMPLEMENTED`.
   rpc Query(QueryRequest) returns (QueryResponse);
 
   // Checkout computes the file changes that transform `from_tree_id` (or the
@@ -105,15 +131,28 @@ message ChangeEntry {
   string path = 1;
   // Kind of entry or deletion.
   ChangeKind kind = 2;
-  // Raw file bytes for CHANGE_KIND_FILE and CHANGE_KIND_EXECUTABLE.
+  // Raw file bytes for CHANGE_KIND_FILE and CHANGE_KIND_EXECUTABLE (<= 1 MiB
+  // when sent in `inline_changes`; larger files must be pre-uploaded via
+  // `jj_server.backend.BackendService.WriteFile` or `WriteFileStream` and
+  // referenced by `file_id`). Mutually exclusive with `file_id`.
   bytes content = 3;
-  // UTF-8 target path for CHANGE_KIND_SYMLINK.
+  // UTF-8 target path for CHANGE_KIND_SYMLINK (non-empty, <= 4,096 bytes, no
+  // NUL bytes).
   string symlink_target = 4;
-  // Executable bit for file entries (true when kind == CHANGE_KIND_EXECUTABLE).
+  // Executable bit for file entries. In `inline_changes` for file entries
+  // (`CHANGE_KIND_FILE` or `CHANGE_KIND_EXECUTABLE`), executable status uses
+  // logical OR: a file is stored as executable when either
+  // `kind == CHANGE_KIND_EXECUTABLE` or `executable == true`. In server diffs,
+  // `executable` is always true iff `kind == CHANGE_KIND_EXECUTABLE`.
   bool executable = 5;
-  // Monotonic per-workspace sequence number assigned by jj-server-sync (0 in
-  // server-computed diffs).
+  // Monotonic per-workspace sequence number (0 in server-computed diffs and
+  // stateless `inline_changes`).
   int64 seq = 6;
+  // Optional pre-uploaded 20-byte Git blob ID for CHANGE_KIND_FILE and
+  // CHANGE_KIND_EXECUTABLE in `inline_changes`. Must already exist in the
+  // project's content-addressed store (fails with FAILED_PRECONDITION
+  // otherwise). Mutually exclusive with `content`.
+  bytes file_id = 7;
 }
 
 message OpenWorkspaceRequest {
@@ -257,11 +296,19 @@ message RunActionsRequest {
   // Workspace identifier (`<repo_id>/<name>`).
   string workspace_id = 1;
   // Minimum WriteChanges sequence number that must be stored before
-  // snapshotting (0 skips the wait).
+  // snapshotting (0 skips the wait). Mutually exclusive with `inline_changes`.
   int64 min_seq = 2;
   // Ordered actions executed atomically after snapshotting `@`. An empty list
   // only snapshots.
   repeated Action actions = 3;
+  // Stateless working-copy mutations applied in request order and snapshotted
+  // into `@` within this RPC (no cross-RPC server buffer or replica affinity).
+  // Capped at 10,000 entries, 1 MiB per inline file, 4,096 bytes per
+  // non-empty symlink target, and 100 MiB total inline bytes (also bounded by
+  // the server's gRPC max message size, 64 MiB default); larger files must be
+  // pre-uploaded via BackendService and referenced by `ChangeEntry.file_id`.
+  // Paths must be unique.
+  repeated ChangeEntry inline_changes = 4;
 }
 
 // The response also carries `x-wc-tree-id` metadata with `@`'s resolved root
@@ -293,6 +340,7 @@ message QueryRequest {
   string workspace_id = 1;
   // Minimum WriteChanges sequence number that must be visible before running
   // the query (0 skips the wait; non-zero currently returns `UNIMPLEMENTED`).
+  // Mutually exclusive with `inline_changes`.
   int64 min_seq = 2;
   // Read command (`status`, `diff`, `log`, `show`, `op log`, `evolog`,
   // `resolve`, or `revset`).
@@ -301,6 +349,13 @@ message QueryRequest {
   repeated string args = 4;
   // Maximum UTF-8 byte length of `output` (0 uses the 64 KiB server default).
   int64 max_bytes = 5;
+  // Stateless working-copy mutations applied and snapshotted into `@` within
+  // this RPC before running the query (same caps and validation as
+  // `RunActionsRequest.inline_changes`). Non-empty `inline_changes` requires
+  // repository write permission (rejected for read-only, worker-for-actor, and
+  // commit-scoped callers with `PERMISSION_DENIED`) and is rejected on
+  // quarantined repositories (`FAILED_PRECONDITION`).
+  repeated ChangeEntry inline_changes = 6;
 }
 
 message QueryResponse {
