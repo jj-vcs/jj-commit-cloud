@@ -219,7 +219,7 @@ impl CallerKind {
 }
 
 /// Verified identity attached to gRPC request extensions by [`ServerAuthLayer`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CallerIdentity {
     pub subject: String,
     pub actor_uid: Option<String>,

@@ -2152,3 +2152,127 @@ async fn test_server_backend_read_file_streams_without_buffering_full_blob_and_p
         "expected StoreError::Unavailable, got {inner:?}"
     );
 }
+
+#[tokio::test]
+async fn test_with_op_walk_budget_resets_per_request_and_bounds_view_cache() {
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("budget-reset-repo", Some("budget-reset-proj"), None)
+        .await
+        .unwrap();
+
+    // 1) with_op_walk_budget overrides the embedded budget per scope so a cached ServerOpStore
+    // gets a fresh read cap on every request without accumulating across requests.
+    let op_store = ServerOpStore::with_project_id_budget_and_cache_capacities(
+        store.clone(),
+        "budget-reset-repo".to_string(),
+        "budget-reset-proj".to_string(),
+        OpWalkBudget::new(1),
+        512,
+        64,
+    );
+    assert_eq!(op_store.cache_capacities(), (512, 64));
+
+    let root_op_id = OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    for _request_round in 0..2 {
+        let budget = OpWalkBudget::new(2);
+        with_op_walk_budget(budget.clone(), async {
+            assert!(op_store.read_operation(&root_op_id).await.is_ok());
+            assert!(op_store.read_operation(&root_op_id).await.is_ok());
+            let err = op_store.read_operation(&root_op_id).await.unwrap_err();
+            match err {
+                OpStoreError::Other(inner) => {
+                    assert_eq!(
+                        inner.downcast_ref::<OpWalkCapExceeded>(),
+                        Some(&OpWalkCapExceeded { limit: 2 })
+                    );
+                }
+                other => panic!("expected OpWalkCapExceeded, got {other:?}"),
+            }
+        })
+        .await;
+    }
+    // Embedded budget was untouched while task-local overrides were active, and still enforces 1 read.
+    assert_eq!(op_store.walk_budget().reads(), 0);
+    assert!(op_store.read_operation(&root_op_id).await.is_ok());
+    let embedded_err = op_store.read_operation(&root_op_id).await.unwrap_err();
+    match embedded_err {
+        OpStoreError::Other(inner) => {
+            assert_eq!(
+                inner.downcast_ref::<OpWalkCapExceeded>(),
+                Some(&OpWalkCapExceeded { limit: 1 })
+            );
+        }
+        other => panic!("expected embedded OpWalkCapExceeded, got {other:?}"),
+    }
+
+    // 2) Full-capacity constructor keeps default operation and view cache capacities;
+    // explicit capacities apply directly without any threshold jump.
+    let default_store = ServerOpStore::with_project_id_and_budget(
+        store.clone(),
+        "budget-reset-repo".to_string(),
+        "budget-reset-proj".to_string(),
+        OpWalkBudget::default(),
+    );
+    assert_eq!(default_store.cache_capacities(), (16_384, 1_024));
+
+    let explicit_store = ServerOpStore::with_project_id_budget_and_cache_capacities(
+        store.clone(),
+        "budget-reset-repo".to_string(),
+        "budget-reset-proj".to_string(),
+        OpWalkBudget::default(),
+        1_024,
+        64,
+    );
+    assert_eq!(explicit_store.cache_capacities(), (1_024, 64));
+
+    let zero_store = ServerOpStore::with_project_id_budget_and_cache_capacities(
+        store.clone(),
+        "budget-reset-repo".to_string(),
+        "budget-reset-proj".to_string(),
+        OpWalkBudget::default(),
+        0,
+        0,
+    );
+    assert_eq!(zero_store.cache_capacities(), (0, 0));
+
+    let small_store = ServerOpStore::with_project_id_budget_and_cache_capacities(
+        store.clone(),
+        "budget-reset-repo".to_string(),
+        "budget-reset-proj".to_string(),
+        OpWalkBudget::default(),
+        2,
+        2,
+    );
+    assert_eq!(small_store.cache_capacities(), (2, 2));
+
+    let root_view_id = ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
+    let base_view = small_store.read_view(&root_view_id).await.unwrap();
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
+    let mut written_views = Vec::new();
+    for i in 0..3u8 {
+        let mut v = base_view.clone();
+        v.local_bookmarks.insert(
+            jj_lib::ref_name::RefNameBuf::from(format!("bm-{i}")),
+            jj_lib::op_store::RefTarget::normal(root_commit_id.clone()),
+        );
+        written_views.push(small_store.write_view(&v).await.unwrap());
+    }
+    // Also populate zero_store before deleting the repo.
+    let _ = zero_store.read_view(&written_views[2]).await.unwrap();
+
+    assert!(
+        store
+            .delete_repository("budget-reset-repo", Some("budget-reset-proj"))
+            .await
+            .unwrap()
+    );
+
+    // zero_store cached nothing, so reading after repo deletion fails.
+    assert!(zero_store.read_view(&written_views[2]).await.is_err());
+
+    // small_store had view_cache capacity 2, so the oldest view was evicted while the 2 newest hit.
+    assert!(small_store.read_view(&written_views[0]).await.is_err());
+    assert!(small_store.read_view(&written_views[1]).await.is_ok());
+    assert!(small_store.read_view(&written_views[2]).await.is_ok());
+}

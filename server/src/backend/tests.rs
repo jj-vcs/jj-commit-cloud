@@ -3502,3 +3502,155 @@ async fn test_spill_and_hash_blocking_tasks_propagate_tracing_span() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_delete_repository_with_workspace_cleanup_emits_rejected_audit_log() {
+    use std::sync::Mutex;
+
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use crate::auth::{AuthorizedStoreFactory, CallerIdentity, CallerKind, ProjectAccessPolicy};
+    use crate::workspace_actions::{JjServerWorkspacesService, WorkspacesConfig};
+
+    #[derive(Clone, Default)]
+    struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+    struct GuardWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for GuardWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufferWriter {
+        type Writer = GuardWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            GuardWriter(Arc::clone(&self.0))
+        }
+    }
+
+    let store = Arc::new(CompositeStore::in_memory());
+    store.register_project("proj-a", None).await.unwrap();
+    store
+        .register_repo_in_project("repo-a", Some("proj-a"), None)
+        .await
+        .unwrap();
+    store.register_project("proj-b", None).await.unwrap();
+    store
+        .register_repo_in_project("repo-b", Some("proj-b"), None)
+        .await
+        .unwrap();
+
+    let policy = Arc::new(ProjectAccessPolicy::parse("proj-a=ns1/sa-a").unwrap());
+    let authorizer =
+        AuthorizedStoreFactory::new(store.clone()).with_project_access_policy(Some(policy));
+    let index_dir = tempfile::tempdir().unwrap();
+    let ws_svc = JjServerWorkspacesService::new(
+        authorizer.clone(),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            index_dir: Some(index_dir.path().to_path_buf()),
+            repo_cache_entries: 16,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let cleanup = ws_svc.repo_cleanup();
+    let backend = JjServerBackendService::with_authorized_store(authorizer, ServerMetrics::new())
+        .with_workspace_repo_cleanup(cleanup.clone());
+
+    let sa_caller = CallerIdentity {
+        subject: "system:serviceaccount:ns1:sa-a".into(),
+        actor_uid: None,
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: false,
+        kind: CallerKind::K8sServiceAccount,
+    };
+
+    let captured = BufferWriter::default();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(captured.clone()),
+    );
+    let _multi_dispatch_guard =
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let dispatch = tracing::Dispatch::new(subscriber);
+
+    async {
+        // 1) Explicit project_id denied by pre-lock check_project_access.
+        let mut req_explicit = Request::new(DeleteRepositoryRequest {
+            repo_id: "repo-b".into(),
+            project_id: Some("proj-b".into()),
+        });
+        req_explicit.extensions_mut().insert(sa_caller.clone());
+        let err_explicit = backend
+            .delete_repository(req_explicit)
+            .await
+            .expect_err("SA without proj-b access must be denied");
+        assert_eq!(err_explicit.code(), tonic::Code::PermissionDenied);
+
+        // 2) Omitted project_id denied by pre-lock resolve_repo_project.
+        let mut req_implicit = Request::new(DeleteRepositoryRequest {
+            repo_id: "repo-b".into(),
+            project_id: None,
+        });
+        req_implicit.extensions_mut().insert(sa_caller.clone());
+        let err_implicit = backend
+            .delete_repository(req_implicit)
+            .await
+            .expect_err("SA without bound project access must be denied");
+        assert_eq!(err_implicit.code(), tonic::Code::PermissionDenied);
+
+        // 3) Expired deadline on lock_repo_for_delete also emits delete_repository_rejected.
+        let _held = cleanup.lock_repo_for_delete("repo-a").await.unwrap();
+        let mut req_deadline = Request::new(DeleteRepositoryRequest {
+            repo_id: "repo-a".into(),
+            project_id: Some("proj-a".into()),
+        });
+        req_deadline.extensions_mut().insert(sa_caller);
+        let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        let err_deadline = crate::resilience::with_rpc_deadline(
+            Some(expired),
+            backend.delete_repository(req_deadline),
+        )
+        .await
+        .expect_err("expired deadline waiting for repo delete lock must fail");
+        assert_eq!(err_deadline.code(), tonic::Code::DeadlineExceeded);
+    }
+    .with_subscriber(dispatch)
+    .await;
+
+    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let rejected_lines: Vec<&str> = logs
+        .lines()
+        .filter(|l| l.contains("event=\"delete_repository_rejected\""))
+        .collect();
+    assert_eq!(
+        rejected_lines.len(),
+        3,
+        "all 3 pre-delete failures must emit delete_repository_rejected audit logs:\n{logs}"
+    );
+    assert!(
+        rejected_lines[0].contains("repo_id=repo-b")
+            && rejected_lines[0].contains("code=PermissionDenied")
+            && rejected_lines[0].contains("caller_kind=\"k8s_service_account\""),
+        "unexpected explicit-project audit log: {}",
+        rejected_lines[0]
+    );
+    assert!(
+        rejected_lines[1].contains("repo_id=repo-b")
+            && rejected_lines[1].contains("code=PermissionDenied"),
+        "unexpected implicit-project audit log: {}",
+        rejected_lines[1]
+    );
+    assert!(
+        rejected_lines[2].contains("repo_id=repo-a")
+            && rejected_lines[2].contains("code=DeadlineExceeded"),
+        "unexpected lock-deadline audit log: {}",
+        rejected_lines[2]
+    );
+}

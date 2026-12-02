@@ -28,8 +28,9 @@
 //! generation numbers, enforces per-walk and aggregate visit budgets, caches commit graph
 //! nodes per request, and surfaces missing or malformed rows as [`StoreError::Corruption`].
 //! [`ServerOpStore`] validates persisted digests, pins writes to `project_id`, enforces
-//! [`OpWalkBudget`] on every operation read (including cache hits), and caches operations and views
-//! per request.
+//! [`OpWalkBudget`] on every operation read (including cache hits via [`with_op_walk_budget`]),
+//! and keeps bounded decoded operation and view caches (16,384 operations and 1,024 views per
+//! request by default, or tighter caller-supplied caps when cached across requests).
 //!
 //! # Cross-Process and RPC Boundaries
 //! Executes in-process inside jj-server with zero loopback gRPC serialization.
@@ -50,7 +51,9 @@ pub use index::{
     ServerIndexStore,
 };
 pub use op_heads::{ServerOpHeadsStore, ServerOpHeadsStoreNoLock};
-pub use op_store::{MAX_OP_WALK_VISITED, OpWalkBudget, OpWalkCapExceeded, ServerOpStore};
+pub use op_store::{
+    MAX_OP_WALK_VISITED, OpWalkBudget, OpWalkCapExceeded, ServerOpStore, with_op_walk_budget,
+};
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -78,7 +81,15 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         self.map.get(key)
     }
 
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     fn insert(&mut self, key: K, value: V) {
+        if self.capacity == 0 {
+            return;
+        }
         if let std::collections::hash_map::Entry::Occupied(mut occupied) =
             self.map.entry(key.clone())
         {

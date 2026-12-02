@@ -59,6 +59,7 @@ use crate::store::{
     CompositeStore, IdPrefixResolution, StoreError, hex_prefix_byte_bounds,
     normalize_change_id_prefix_to_hex,
 };
+use crate::workspace_actions::WorkspaceRepoCleanup;
 
 mod batch;
 
@@ -156,6 +157,7 @@ pub struct JjServerBackendService {
     spill_dir: Option<PathBuf>,
     metrics: ServerMetrics,
     reconcile_kill_switch: ReconcileKillSwitch,
+    workspace_repo_cleanup: Option<WorkspaceRepoCleanup>,
 }
 
 impl JjServerBackendService {
@@ -180,6 +182,7 @@ impl JjServerBackendService {
             spill_dir: None,
             metrics,
             reconcile_kill_switch: ReconcileKillSwitch::new(),
+            workspace_repo_cleanup: None,
         }
     }
 
@@ -203,6 +206,13 @@ impl JjServerBackendService {
             return Err(quarantine_status(repo_id));
         }
         Ok(())
+    }
+
+    /// Attaches a cleanup handle so `DeleteRepository` synchronizes with the thin-client
+    /// `Workspaces` service and evicts `RepoCache` entries and replica-local indexes.
+    pub fn with_workspace_repo_cleanup(mut self, cleanup: WorkspaceRepoCleanup) -> Self {
+        self.workspace_repo_cleanup = Some(cleanup);
+        self
     }
 
     pub fn with_write_stream_spill_threshold(mut self, bytes: usize) -> Self {
@@ -872,12 +882,62 @@ impl BackendService for JjServerBackendService {
             }
             None => None,
         };
-        let existed = match store
-            .delete_repository(&req.repo_id, expected_project_id)
-            .await
-        {
-            Ok(existed) => existed,
+        let delete_result: Result<
+            (bool, Option<tokio::sync::OwnedMutexGuard<()>>, Vec<String>),
+            tonic::Status,
+        > = async {
+            store.ensure_repo_write_authorized(&req.repo_id)?;
+            if let Some(pid) = expected_project_id {
+                store.check_project_access(pid)?;
+            }
+            let (delete_guard, candidate_projects) =
+                if let Some(cleanup) = &self.workspace_repo_cleanup {
+                    let pre_lock_project = match store
+                        .resolve_repo_project(&req.repo_id, "deleting a repository")
+                        .await
+                    {
+                        Ok(pid) => Some(pid),
+                        Err(StoreError::RepoNotFound { .. }) => None,
+                        Err(err) => return Err(err.into()),
+                    };
+                    let guard = cleanup.lock_repo_for_delete(&req.repo_id).await?;
+                    let post_lock_project = match store
+                        .resolve_repo_project(&req.repo_id, "deleting a repository")
+                        .await
+                    {
+                        Ok(pid) => Some(pid),
+                        Err(StoreError::RepoNotFound { .. }) => None,
+                        Err(err) => return Err(err.into()),
+                    };
+                    let mut candidates = Vec::new();
+                    for pid in post_lock_project
+                        .into_iter()
+                        .chain(pre_lock_project)
+                        .chain(expected_project_id.map(str::to_string))
+                    {
+                        if !candidates.iter().any(|p| p == &pid) {
+                            candidates.push(pid);
+                        }
+                    }
+                    (Some(guard), candidates)
+                } else {
+                    (None, Vec::new())
+                };
+            let existed = store
+                .delete_repository(&req.repo_id, expected_project_id)
+                .await?;
+            Ok((existed, delete_guard, candidate_projects))
+        }
+        .await;
+        let (existed, delete_guard, candidate_projects) = match delete_result {
+            Ok(res) => res,
             Err(status) => {
+                if status.code() == tonic::Code::FailedPrecondition
+                    && let (Some(cleanup), Some(expected)) =
+                        (&self.workspace_repo_cleanup, expected_project_id)
+                {
+                    cleanup.invalidate_repo_project_cache(&req.repo_id, expected);
+                }
                 tracing::warn!(
                     target: "audit",
                     event = "delete_repository_rejected",
@@ -894,6 +954,22 @@ impl BackendService for JjServerBackendService {
                 return Err(status);
             }
         };
+        if let (Some(cleanup), Some(guard)) = (&self.workspace_repo_cleanup, delete_guard.as_ref())
+        {
+            cleanup
+                .cleanup_deleted_repo_locked(
+                    guard,
+                    &req.repo_id,
+                    existed,
+                    expected_project_id,
+                    &candidate_projects,
+                )
+                .await;
+        }
+        if existed {
+            self.metrics.record_repository_deleted(&req.repo_id);
+        }
+        drop(delete_guard);
         tracing::warn!(
             target: "audit",
             event = "delete_repository",
@@ -906,7 +982,6 @@ impl BackendService for JjServerBackendService {
             existed = existed,
             "Repository deleted"
         );
-        self.metrics.record_repository_deleted(&req.repo_id);
         Ok(tonic::Response::new(DeleteRepositoryResponse { existed }))
     }
 

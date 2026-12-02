@@ -121,6 +121,7 @@ pub const SERVER_SANITIZED_ENV_VARS: &[&str] = &[
     "DEFAULT_STREAM_RPC_TIMEOUT_SECS",
     "MIGRATE_ONLY",
     "JJ_SERVER_WORKSPACES_INDEX_DIR",
+    "JJ_SERVER_WORKSPACES_REPO_CACHE_ENTRIES",
 ];
 
 fn sanitize_server_env(cmd: &mut Command) {

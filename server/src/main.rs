@@ -596,6 +596,15 @@ struct Args {
     /// to a per-process directory under the system temp directory)
     #[arg(long, env = "JJ_SERVER_WORKSPACES_INDEX_DIR")]
     workspaces_index_dir: Option<PathBuf>,
+
+    /// Opt-in capacity of the per-caller single-head `ReadonlyRepo` LRU cache in
+    /// `jj_server.v1.Workspaces` (default `0`, keeping server caches per-request by default)
+    #[arg(
+        long = "workspaces-repo-cache-entries",
+        env = "JJ_SERVER_WORKSPACES_REPO_CACHE_ENTRIES",
+        default_value_t = 0
+    )]
+    workspaces_repo_cache_entries: usize,
 }
 
 fn build_reconcile_kill_switch(args: &Args) -> Result<ReconcileKillSwitch, String> {
@@ -2058,9 +2067,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         index_dir: args.workspaces_index_dir.clone(),
         kill_switch: reconcile_kill_switch,
         max_message_bytes: grpc_max_message_bytes,
+        repo_cache_entries: args.workspaces_repo_cache_entries,
     };
     let workspaces_service =
         JjServerWorkspacesService::new(authorizer, metrics.clone(), workspaces_config);
+    backend_service =
+        backend_service.with_workspace_repo_cleanup(workspaces_service.repo_cleanup());
     let admin_service = workspaces_service.admin_service();
 
     let default_rpc_timeout = (args.default_rpc_timeout_secs > 0)
@@ -3848,6 +3860,31 @@ mod tests {
             assert!(err.contains("jj_server.v1.Admin"));
             assert!(enforce_metrics_listen_auth_policy(Some(addr), true, false).is_ok());
             assert!(enforce_metrics_listen_auth_policy(Some(addr), false, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_cli_workspaces_repo_cache_entries_defaults_to_zero() {
+        let default_args = Args::try_parse_from(["jj-server"]).unwrap();
+        assert_eq!(default_args.workspaces_repo_cache_entries, 0);
+
+        let enabled_args =
+            Args::try_parse_from(["jj-server", "--workspaces-repo-cache-entries=64"]).unwrap();
+        assert_eq!(enabled_args.workspaces_repo_cache_entries, 64);
+
+        let disabled_args =
+            Args::try_parse_from(["jj-server", "--workspaces-repo-cache-entries=0"]).unwrap();
+        assert_eq!(disabled_args.workspaces_repo_cache_entries, 0);
+
+        for bad in ["-1", "abc"] {
+            assert!(
+                Args::try_parse_from([
+                    "jj-server",
+                    &format!("--workspaces-repo-cache-entries={bad}"),
+                ])
+                .is_err(),
+                "expected --workspaces-repo-cache-entries={bad} to fail"
+            );
         }
     }
 }
