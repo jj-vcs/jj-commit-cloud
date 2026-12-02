@@ -74,6 +74,15 @@ pub const FILE_STREAM_CHUNK_SIZE: usize = 64 * 1024;
 pub const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_REPO_PATH_BYTES: usize = 4096;
 
+/// Maximum number of files accepted in a single `WriteFiles` request.
+pub const MAX_WRITE_FILES_COUNT: usize = 1_000;
+/// Maximum combined inline file and symlink payload bytes accepted in a single `WriteFiles` or
+/// `BatchWrite` request (16 MiB). Larger files should stream via `WriteFileStream`.
+pub const MAX_BATCH_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total staged objects (`files + symlinks + trees + commits`) accepted in a single
+/// `BatchWrite` request.
+pub const MAX_BATCH_OBJECTS: usize = 2_000;
+
 /// Optional gRPC response metadata header emitted by `jj-server` carrying a 64-char
 /// lowercase hex SHA-256 digest of the cryptographically verified stable caller identity
 /// (for rotating OIDC / Kubernetes credentials). Daemons must only read this header from

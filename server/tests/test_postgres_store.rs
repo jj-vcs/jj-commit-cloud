@@ -2870,3 +2870,208 @@ async fn test_postgres_concurrent_single_head_cas_and_cte_atomicity() {
         vec![newer_op_id]
     );
 }
+
+#[tokio::test]
+async fn test_postgres_write_files_and_batch_write_multi_wave_above_concurrency() {
+    use jj_server::backend::JjServerBackendService;
+    use jj_server::hash_utils::{
+        compute_git_commit_hash, compute_git_tree_hash, try_compute_git_blob_hash,
+    };
+    use jj_server_common::backend::backend_service_server::BackendService as _;
+    use jj_server_common::backend::{
+        BatchCommitItem, BatchPublishOperation, BatchSymlinkItem, BatchTreeItem, BatchWriteRequest,
+        File, HashAlgorithm, RegisterRepositoryRequest, Signature, Timestamp, TreeEntry, TreeValue,
+        WriteFileItem, WriteFilesRequest, tree_value,
+    };
+    use jj_server_common::op_store::{Operation, OperationMetadata, View};
+
+    let _shared = PG_CLUSTER_TX_GATE.read().await;
+    let Some(meta) =
+        connect_or_skip("test_postgres_write_files_and_batch_write_multi_wave_above_concurrency")
+            .await
+    else {
+        return;
+    };
+
+    let store = Arc::new(CompositeStore::new(meta, Arc::new(MemoryBlobStore::new())));
+    let svc = JjServerBackendService::new(store.clone());
+    let proj_id = unique_id("pg-bw-proj");
+    let repo_id = unique_id("pg-bw-repo");
+
+    svc.register_repository(tonic::Request::new(RegisterRepositoryRequest {
+        project_id: proj_id.clone(),
+        repo_id: Some(repo_id.clone()),
+        name: None,
+        hash_algorithm: HashAlgorithm::Sha1 as i32,
+    }))
+    .await
+    .unwrap();
+
+    // 1. WriteFiles with 24 files (> BATCH_WRITE_CONCURRENCY = 16).
+    let wf_items: Vec<WriteFileItem> = (0..24usize)
+        .map(|i| WriteFileItem {
+            content: format!("pg write_files payload {i}\n").into_bytes(),
+            path: format!("wf/file_{i:02}.txt"),
+            expected_file_id: None,
+        })
+        .collect();
+    let wf_resp = svc
+        .write_files(tonic::Request::new(WriteFilesRequest {
+            project_id: proj_id.clone(),
+            files: wf_items,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(wf_resp.file_ids.len(), 24);
+
+    // 2. BatchWrite with 24 files, 20 symlinks, 2-level nested trees (parent listed before child),
+    //    2 stacked commits (child listed before parent), and atomic PublishOperation.
+    let mut bw_files = Vec::with_capacity(24);
+    let mut sub_entries = Vec::with_capacity(44);
+    for i in 0..24usize {
+        let content = format!("pg batch_write payload {i}\n").into_bytes();
+        let fid = try_compute_git_blob_hash(&content).unwrap();
+        bw_files.push(WriteFileItem {
+            content,
+            path: format!("sub/f_{i:02}.txt"),
+            expected_file_id: Some(fid.clone()),
+        });
+        sub_entries.push(TreeEntry {
+            name: format!("f_{i:02}.txt"),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: fid,
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+        });
+    }
+
+    let mut bw_symlinks = Vec::with_capacity(20);
+    for i in 0..20usize {
+        let target = format!("f_{i:02}.txt");
+        let sid = try_compute_git_blob_hash(target.as_bytes()).unwrap();
+        bw_symlinks.push(BatchSymlinkItem {
+            target,
+            path: format!("sub/l_{i:02}"),
+            expected_symlink_id: Some(sid.clone()),
+        });
+        sub_entries.push(TreeEntry {
+            name: format!("l_{i:02}"),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::SymlinkId(sid)),
+            }),
+        });
+    }
+
+    let sub_tree_id = compute_git_tree_hash(&sub_entries).unwrap();
+    let root_entries = vec![TreeEntry {
+        name: "sub".to_string(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::TreeId(sub_tree_id.clone())),
+        }),
+    }];
+    let root_tree_id = compute_git_tree_hash(&root_entries).unwrap();
+
+    let sig = Signature {
+        name: "PG Bench".to_string(),
+        email: "pg@example.com".to_string(),
+        timestamp: Some(Timestamp {
+            millis_since_epoch: 1_700_000_000_000,
+            tz_offset: 0,
+        }),
+    };
+    let c1 = Commit {
+        commit_id: Vec::new(),
+        change_id: vec![0x41; jj_server_common::CHANGE_ID_LENGTH],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![root_tree_id.clone()],
+        description: "pg batch parent\n".to_string(),
+        author: Some(sig.clone()),
+        committer: Some(sig.clone()),
+        ..Default::default()
+    };
+    let c1_id = compute_git_commit_hash(&c1).unwrap();
+    let c2 = Commit {
+        commit_id: Vec::new(),
+        change_id: vec![0x42; jj_server_common::CHANGE_ID_LENGTH],
+        parent_commit_ids: vec![c1_id.clone()],
+        root_tree_id: vec![root_tree_id.clone()],
+        description: "pg batch child\n".to_string(),
+        author: Some(sig.clone()),
+        committer: Some(sig),
+        ..Default::default()
+    };
+    let c2_id = compute_git_commit_hash(&c2).unwrap();
+
+    let mut wc_commit_ids = HashMap::new();
+    wc_commit_ids.insert("default".to_string(), c2_id.clone());
+    let view = View {
+        head_ids: vec![c2_id.clone()],
+        wc_commit_ids,
+        local_bookmarks: HashMap::new(),
+        remote_bookmarks: HashMap::new(),
+    };
+    let op = Operation {
+        view_id: Vec::new(),
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        metadata: Some(OperationMetadata {
+            description: "pg batch publish".to_string(),
+            ..Default::default()
+        }),
+        commit_predecessors: Vec::new(),
+        commit_predecessors_set: true,
+    };
+
+    let bw_resp = svc
+        .batch_write(tonic::Request::new(BatchWriteRequest {
+            project_id: proj_id.clone(),
+            files: bw_files,
+            symlinks: bw_symlinks,
+            trees: vec![
+                BatchTreeItem {
+                    path: String::new(),
+                    entries: root_entries,
+                    expected_tree_id: Some(root_tree_id),
+                },
+                BatchTreeItem {
+                    path: "sub".to_string(),
+                    entries: sub_entries,
+                    expected_tree_id: Some(sub_tree_id),
+                },
+            ],
+            commits: vec![
+                BatchCommitItem { commit: Some(c2) },
+                BatchCommitItem { commit: Some(c1) },
+            ],
+            publish: Some(BatchPublishOperation {
+                repo_id: repo_id.clone(),
+                view: Some(view),
+                operation: Some(op),
+                old_op_head_ids: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(bw_resp.file_ids.len(), 24);
+    assert_eq!(bw_resp.symlink_ids.len(), 20);
+    assert_eq!(bw_resp.tree_ids.len(), 2);
+    assert_eq!(bw_resp.commit_ids, vec![c2_id.clone(), c1_id]);
+    let pub_resp = bw_resp.publish.expect("publish response expected");
+    assert_eq!(
+        store.get_op_heads(&repo_id).await.unwrap(),
+        vec![pub_resp.operation_id]
+    );
+    assert_eq!(
+        store
+            .get_commit(&proj_id, &c2_id)
+            .await
+            .unwrap()
+            .description,
+        "pg batch child\n"
+    );
+}

@@ -226,6 +226,20 @@ impl jj_server_common::backend::backend_service_server::BackendService for MockL
     {
         Err(tonic::Status::unimplemented("unused"))
     }
+
+    async fn write_files(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn batch_write(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
 }
 
 async fn spawn_mock_list_commits_server(svc: MockListCommitsBackend) -> String {
@@ -451,6 +465,22 @@ async fn test_list_project_commits_enforces_max_page_cap() {
             &self,
             _: tonic::Request<jj_server_common::backend::WriteSymlinkRequest>,
         ) -> Result<tonic::Response<jj_server_common::backend::WriteSymlinkResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
         {
             Err(tonic::Status::unimplemented("unused"))
         }
@@ -703,6 +733,18 @@ impl jj_server_common::backend::backend_service_server::BackendService
         _: tonic::Request<jj_server_common::backend::WriteSymlinkRequest>,
     ) -> Result<tonic::Response<jj_server_common::backend::WriteSymlinkResponse>, tonic::Status>
     {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+    async fn write_files(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+    async fn batch_write(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
 }

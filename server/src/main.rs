@@ -1868,7 +1868,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_actor_repo_suffix_enforcement(enforce_actor_repo_suffix);
     let mut backend_service =
         JjServerBackendService::with_authorized_store(authorizer.clone(), metrics.clone())
-            .with_stream_spill_budget_bytes(stream_spill_budget_bytes);
+            .with_stream_spill_budget_bytes(stream_spill_budget_bytes)
+            .with_reconcile_kill_switch(reconcile_kill_switch.clone());
     if let Some(spill_dir) = args.spill_dir {
         info!(
             "Using upload spill directory {} (budget: {} MiB)",

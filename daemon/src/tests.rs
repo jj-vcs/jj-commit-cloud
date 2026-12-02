@@ -136,6 +136,22 @@ async fn spawn_empty_tree_upstream() -> String {
         ) -> Result<tonic::Response<WriteSymlinkResponse>, tonic::Status> {
             unimpl()
         }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
     }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -731,6 +747,22 @@ async fn idle_timeout_waits_for_active_rpc_and_then_shuts_down() {
             _: Request<WriteSymlinkRequest>,
         ) -> Result<tonic::Response<WriteSymlinkResponse>, tonic::Status> {
             unimpl()
+        }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
         }
     }
 
@@ -1737,6 +1769,22 @@ async fn ram_only_daemon_never_creates_cache_dir_and_preserves_l1_isolation_and_
             _: Request<WriteSymlinkRequest>,
         ) -> Result<tonic::Response<WriteSymlinkResponse>, tonic::Status> {
             unimpl()
+        }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
         }
     }
 

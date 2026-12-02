@@ -3647,6 +3647,22 @@ async fn export_git_propagates_not_found_without_reconciling_registering_or_crea
         ) -> Result<Response<jj_server_common::backend::WriteSymlinkResponse>, Status> {
             Err(Status::unimplemented("write_symlink"))
         }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
     }
 
     let get_calls = Arc::new(AtomicUsize::new(0));
@@ -4568,6 +4584,22 @@ async fn export_rechecks_checked_out_branch_conflict_before_writing_refs() {
             _request: Request<WriteSymlinkRequest>,
         ) -> Result<Response<WriteSymlinkResponse>, Status> {
             Err(Status::unimplemented("write_symlink"))
+        }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
         }
     }
 

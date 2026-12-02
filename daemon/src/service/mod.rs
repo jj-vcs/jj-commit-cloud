@@ -54,6 +54,7 @@ use crate::cache::{
 use crate::upstream::{UpstreamPool, extract_auth_header};
 
 mod backend;
+mod backend_batch;
 mod backend_file;
 mod backend_tree;
 mod op_store;

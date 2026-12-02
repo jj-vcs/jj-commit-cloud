@@ -499,6 +499,16 @@ impl AuthorizedStore<'_, WriteAccess> {
         Ok(existed)
     }
 
+    /// Strips client-supplied actor keys, stamps verified caller attribution, and validates or
+    /// computes the canonical commit digest without persisting the commit yet.
+    pub fn prepare_commit(&self, commit: &mut Commit) -> Result<Vec<u8>, Status> {
+        apply_commit_actor_attribution(self.identity.as_ref(), commit);
+        let commit_id =
+            verify_or_compute_git_commit_hash(commit).map_err(Status::invalid_argument)?;
+        commit.commit_id = commit_id.clone();
+        Ok(commit_id)
+    }
+
     /// Stamps server-verified `actor-sub` and optional `actor-uid` attribution onto `commit`,
     /// verifies or computes its canonical Git SHA-1 `commit_id`, and persists it to
     /// `CompositeStore`.
@@ -512,10 +522,7 @@ impl AuthorizedStore<'_, WriteAccess> {
         namespace_id: &str,
         commit: &mut Commit,
     ) -> Result<Vec<u8>, Status> {
-        apply_commit_actor_attribution(self.identity.as_ref(), commit);
-        let commit_id =
-            verify_or_compute_git_commit_hash(commit).map_err(Status::invalid_argument)?;
-        commit.commit_id = commit_id.clone();
+        let commit_id = self.prepare_commit(commit)?;
         info!(
             "Writing commit {} for project {}",
             hex::encode(&commit_id),
@@ -613,6 +620,33 @@ impl AuthorizedStore<'_, WriteAccess> {
         let heads = self
             .store
             .publish_operation(repo_id, view_id, view, op_id, op, old_ids)
+            .await?;
+        Ok(heads)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &View,
+        op_id: &[u8],
+        op: &Operation,
+        old_ids: &[Vec<u8>],
+    ) -> Result<Vec<OpId>, Status> {
+        self.ensure_repo_write_authorized(repo_id)?;
+        let heads = self
+            .store
+            .publish_operation_for_project(
+                repo_id,
+                expected_project_id,
+                view_id,
+                view,
+                op_id,
+                op,
+                old_ids,
+            )
             .await?;
         Ok(heads)
     }

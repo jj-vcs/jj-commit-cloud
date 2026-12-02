@@ -2242,6 +2242,22 @@ async fn commit_parent_cache_and_publish_prefetch_frontier_concurrently_with_bou
         ) -> Result<Response<jj_server_common::backend::WriteSymlinkResponse>, Status> {
             Err(Status::unimplemented("write_symlink"))
         }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
     }
 
     let make_id = |tag: u8, idx: u8| {
@@ -2847,6 +2863,22 @@ async fn git_importer_skips_non_utf8_refs_and_imports_valid_utf8_refs() {
             _request: Request<WriteSymlinkRequest>,
         ) -> Result<Response<WriteSymlinkResponse>, Status> {
             Err(Status::unimplemented("write_symlink"))
+        }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
         }
     }
 

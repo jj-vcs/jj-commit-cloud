@@ -164,6 +164,20 @@ impl BackendService for UnaryOnlyBackendServer {
     ) -> Result<Response<WriteSymlinkResponse>, Status> {
         unimpl()
     }
+
+    async fn write_files(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn batch_write(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
 }
 
 struct ExistingRepoOpStore {
@@ -1210,6 +1224,20 @@ impl BackendService for MockTreeAndStreamBackend {
     ) -> Result<Response<WriteSymlinkResponse>, Status> {
         unimpl()
     }
+
+    async fn write_files(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn batch_write(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
 }
 
 fn spawn_mock_tree_server(svc: Arc<MockTreeAndStreamBackend>) -> String {
@@ -1715,6 +1743,22 @@ fn test_read_file_mid_stream_not_found_maps_to_object_not_found() {
         ) -> Result<Response<WriteSymlinkResponse>, Status> {
             unimpl()
         }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
     }
 
     let url = run_async(|| async {
@@ -1871,6 +1915,20 @@ impl BackendService for IntegrityMockBackend {
         _: Request<WriteSymlinkRequest>,
     ) -> Result<Response<WriteSymlinkResponse>, Status> {
         unimpl()
+    }
+
+    async fn write_files(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn batch_write(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
     }
 }
 
@@ -2369,6 +2427,22 @@ fn test_file_and_symlink_rpcs_populate_canonical_path() {
             self.symlinks.lock().unwrap().insert(id.clone(), r.target);
             Ok(Response::new(WriteSymlinkResponse { symlink_id: id }))
         }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
     }
 
     let recorded = Arc::new(std::sync::Mutex::new(RecordedPaths::default()));
@@ -2727,6 +2801,22 @@ fn test_backend_rpcs_omit_oversized_advisory_path_hint() {
             let id = git_blob_sha1(r.target.as_bytes());
             self.symlinks.lock().unwrap().insert(id.clone(), r.target);
             Ok(Response::new(WriteSymlinkResponse { symlink_id: id }))
+        }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
         }
     }
 

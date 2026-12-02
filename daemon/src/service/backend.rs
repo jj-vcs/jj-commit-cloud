@@ -633,4 +633,18 @@ impl BackendService for DaemonProxy {
         self.maybe_flush_stats();
         Ok(Response::new(res))
     }
+
+    async fn write_files(
+        &self,
+        request: Request<WriteFilesRequest>,
+    ) -> Result<Response<WriteFilesResponse>, Status> {
+        self.handle_write_files(request).await
+    }
+
+    async fn batch_write(
+        &self,
+        request: Request<BatchWriteRequest>,
+    ) -> Result<Response<BatchWriteResponse>, Status> {
+        self.handle_batch_write(request).await
+    }
 }
