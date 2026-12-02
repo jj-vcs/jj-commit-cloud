@@ -4395,6 +4395,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "jj-server-thin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assert_cmd",
+ "clap",
+ "futures 0.3.32",
+ "hex",
+ "jj-server-common",
+ "predicates",
+ "prost 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "testutils",
+ "tokio",
+ "tonic 0.12.3",
+ "walkdir",
+]
+
+[[package]]
 name = "jni"
 version = "0.22.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
