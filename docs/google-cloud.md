@@ -32,6 +32,8 @@ cargo xtask up gke --project "$PROJECT_ID" --region us-central1
 
 Adding `--peer-region europe-west1` to the Cloud Run or Compute Engine command deploys a second server and bucket in that region against the same Cloud Spanner database.
 
+To try jj-commit-cloud in your own project, use the OpenTofu setup in [deploy/gcp/tofu](../deploy/gcp/tofu/README.md): `deploy/gcp/tofu/up.sh --project "$PROJECT_ID"` creates a Compute Engine server with its own network and image build account, and `deploy/gcp/tofu/down.sh` removes it. Its README walks through the smoke test and hands-on scenarios, lists what works today, and compares it with `cargo xtask up gce`.
+
 ## Check That It Works
 
 ```bash
