@@ -73,8 +73,8 @@ use self::actions::{
     ActionBatchOutcome, execute_action, get_or_create_wc_commit, run_commit_with_snapshotted_tree,
 };
 use self::engine::{
-    MAX_PUBLISH_ATTEMPTS, RepoContext, RepoWriteLocks, backend_status, cas_backoff,
-    is_cas_conflict, run_jj_blocking,
+    MAX_PUBLISH_ATTEMPTS, RepoCache, RepoContext, RepoWriteLocks, backend_status, cas_backoff,
+    is_cas_conflict, repo_index_dir, run_jj_blocking,
 };
 use self::query::ParsedQuery;
 use self::revset_eval::{
@@ -96,6 +96,9 @@ pub struct WorkspacesConfig {
     pub kill_switch: ReconcileKillSwitch,
     /// Maximum gRPC message size in bytes used to bound tree-diff and ReadTree materialization.
     pub max_message_bytes: usize,
+    /// Opt-in capacity of the per-caller single-head `ReadonlyRepo` LRU cache (`0` disables it
+    /// so server caches stay per-request by default).
+    pub repo_cache_entries: usize,
 }
 
 impl Default for WorkspacesConfig {
@@ -104,6 +107,7 @@ impl Default for WorkspacesConfig {
             index_dir: None,
             kill_switch: ReconcileKillSwitch::new(),
             max_message_bytes: jj_server_common::MAX_GRPC_MESSAGE_BYTES,
+            repo_cache_entries: 0,
         }
     }
 }
@@ -514,6 +518,7 @@ async fn resolve_commit_scope_seed_trees(
 struct Inner {
     authorizer: AuthorizedStoreFactory,
     metrics: ServerMetrics,
+    repo_cache: Arc<RepoCache>,
     commit_scope_cache: Mutex<CommitScopeCache>,
     commit_scope_in_flight: Mutex<HashMap<CommitTokenScope, InFlightCommitScopeWalk>>,
     next_commit_scope_flight_id: AtomicU64,
@@ -706,6 +711,140 @@ impl Inner {
             }
         }
     }
+
+    pub(super) async fn cleanup_deleted_repo_locked(
+        &self,
+        _guard: &tokio::sync::OwnedMutexGuard<()>,
+        repo_id: &str,
+        deleted: bool,
+        expected_project: Option<&str>,
+        candidate_projects: &[String],
+    ) {
+        let mut cache_projects: Vec<&str> = Vec::with_capacity(candidate_projects.len() + 1);
+        for p in candidate_projects {
+            if !cache_projects.contains(&p.as_str()) {
+                cache_projects.push(p.as_str());
+            }
+        }
+        if let Some(exp) = expected_project
+            && !cache_projects.contains(&exp)
+        {
+            cache_projects.push(exp);
+        }
+
+        let cached_projects = if expected_project.is_some() {
+            self.repo_cache
+                .invalidate_repo_projects(repo_id, &cache_projects);
+            Vec::new()
+        } else {
+            self.repo_cache.invalidate_repo(repo_id)
+        };
+
+        // Check the authoritative repository binding (uncached) so a concurrent re-registration
+        // under another project never loses its live index directory.
+        let live_project = self
+            .authorizer
+            .authorize_read_identity(None)
+            .composite_store()
+            .get_repo_project_id_uncached(repo_id)
+            .await;
+
+        let mut index_projects: Vec<String> = Vec::new();
+        if let Some(exp) = expected_project {
+            let is_live_in_expected = matches!(&live_project, Ok(Some(live)) if live == exp);
+            let can_remove = !is_live_in_expected && (deleted || live_project.is_ok());
+            if can_remove {
+                index_projects.push(exp.to_string());
+            }
+        } else {
+            match &live_project {
+                Ok(live) => {
+                    for p in candidate_projects.iter().chain(cached_projects.iter()) {
+                        if live.as_deref() != Some(p.as_str())
+                            && !index_projects.iter().any(|existing| existing == p)
+                        {
+                            index_projects.push(p.clone());
+                        }
+                    }
+                }
+                Err(_) if deleted => {
+                    for p in candidate_projects {
+                        if !index_projects.iter().any(|existing| existing == p) {
+                            index_projects.push(p.clone());
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        for project in &index_projects {
+            let dir = repo_index_dir(&self.index_dir, project, repo_id);
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+
+        if expected_project.is_some() {
+            self.repo_cache
+                .invalidate_repo_projects(repo_id, &cache_projects);
+        } else if matches!(&live_project, Ok(Some(_))) {
+            let removed_refs: Vec<&str> = index_projects.iter().map(String::as_str).collect();
+            if !removed_refs.is_empty() {
+                self.repo_cache
+                    .invalidate_repo_projects(repo_id, &removed_refs);
+            }
+        } else {
+            let _ = self.repo_cache.invalidate_repo(repo_id);
+        }
+    }
+}
+
+/// Lightweight handle for synchronizing repository deletion with the thin-client `Workspaces`
+/// service's per-repo lock, `RepoCache`, and replica-local index cache.
+#[derive(Clone)]
+pub struct WorkspaceRepoCleanup {
+    inner: Arc<Inner>,
+}
+
+impl WorkspaceRepoCleanup {
+    /// Acquires the per-repository write lock used by thin-client workspace operations so
+    /// database deletion and local cache/index eviction cannot race in-flight workspace writes,
+    /// respecting the active gRPC deadline.
+    pub(crate) async fn lock_repo_for_delete(
+        &self,
+        repo_id: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, tonic::Status> {
+        self.inner.repo_write_locks.lock_repo_write(repo_id).await
+    }
+
+    /// Evicts cached `ReadonlyRepo` entries and replica-local index directories for a deleted
+    /// repository while the caller holds [`Self::lock_repo_for_delete`].
+    pub(crate) async fn cleanup_deleted_repo_locked(
+        &self,
+        guard: &tokio::sync::OwnedMutexGuard<()>,
+        repo_id: &str,
+        deleted: bool,
+        expected_project: Option<&str>,
+        candidate_projects: &[String],
+    ) {
+        self.inner
+            .cleanup_deleted_repo_locked(
+                guard,
+                repo_id,
+                deleted,
+                expected_project,
+                candidate_projects,
+            )
+            .await;
+    }
+
+    /// Evicts cached `ReadonlyRepo` entries for `(project_id, repo_id)` without touching
+    /// replica-local index directories (for example, after a `FailedPrecondition` project
+    /// mismatch on delete).
+    pub(crate) fn invalidate_repo_project_cache(&self, repo_id: &str, project_id: &str) {
+        self.inner
+            .repo_cache
+            .invalidate_repo_projects(repo_id, &[project_id]);
+    }
 }
 
 /// `jj_server.v1.Workspaces` implementation.
@@ -815,13 +954,17 @@ fn change_id_hex(commit: &Commit) -> String {
 
 /// Commits `tx`, mapping an operation-head CAS loss to `Ok(None)` so the caller retries.
 async fn publish(
+    ctx: &RepoContext,
     tx: Transaction,
     description: String,
 ) -> Result<Option<Arc<ReadonlyRepo>>, tonic::Status> {
     match tx.commit(description).await {
         Ok(repo) => Ok(Some(repo)),
         Err(err) if is_cas_conflict(&err) => Ok(None),
-        Err(err) => Err(backend_status("publish operation", err)),
+        Err(err) => {
+            ctx.evict_if_index_not_found(&err);
+            Err(backend_status("publish operation", err))
+        }
     }
 }
 
@@ -854,10 +997,12 @@ impl JjServerWorkspacesService {
                 (path, Some(Arc::new(tmp)))
             }
         };
+        let repo_cache = Arc::new(RepoCache::new(config.repo_cache_entries));
         Self {
             inner: Arc::new(Inner {
                 authorizer,
                 metrics,
+                repo_cache,
                 commit_scope_cache: Mutex::new(CommitScopeCache::new(
                     COMMIT_SCOPE_CACHE_CAPACITY,
                     MAX_COMMIT_SCOPE_CACHE_BYTES,
@@ -876,6 +1021,14 @@ impl JjServerWorkspacesService {
     /// Returns the `jj_server.v1.Admin` service sharing this service's caches.
     pub fn admin_service(&self) -> JjServerAdminService {
         JjServerAdminService::new(self.inner.clone())
+    }
+
+    /// Returns a cleanup handle so `BackendService::delete_repository` can synchronize with
+    /// workspace writes and evict this service's `RepoCache` and index files.
+    pub fn repo_cleanup(&self) -> WorkspaceRepoCleanup {
+        WorkspaceRepoCleanup {
+            inner: self.inner.clone(),
+        }
     }
 
     fn reject_if_quarantined(&self, repo_id: &str) -> Result<(), tonic::Status> {
@@ -901,6 +1054,7 @@ impl JjServerWorkspacesService {
             repo_id: repo_id.to_string(),
             identity: identity.cloned(),
             index_root: self.inner.index_dir.clone(),
+            repo_cache: Arc::clone(&self.inner.repo_cache),
             kill_switch: self.inner.kill_switch.clone(),
             metrics: self.inner.metrics.clone(),
         })
@@ -924,6 +1078,7 @@ impl JjServerWorkspacesService {
             repo_id: repo_id.to_string(),
             identity: identity.cloned(),
             index_root: self.inner.index_dir.clone(),
+            repo_cache: Arc::clone(&self.inner.repo_cache),
             kill_switch: self.inner.kill_switch.clone(),
             metrics: self.inner.metrics.clone(),
         })
@@ -1035,7 +1190,7 @@ async fn open_workspace_once(
     let pre_publish_ws_op =
         read_pre_publish_workspace_op_id(&ctx.store, &ctx.repo_id, ws_name.as_str()).await;
     let desc = format!("add workspace {}", ws_name.as_str());
-    let Some(published) = publish(tx, desc).await? else {
+    let Some(published) = publish(ctx, tx, desc).await? else {
         return Ok(None);
     };
     if let Ok(expected_op) = pre_publish_ws_op {
@@ -1224,6 +1379,7 @@ async fn run_actions_once(
     req: &RunActionsRequest,
     max_diff_bytes: usize,
 ) -> Result<Option<RunActionsResult>, tonic::Status> {
+    let cache_epoch = ctx.cache_epoch();
     let t_load = Instant::now();
     let mut repo = ctx.load_at_single_head().await?;
     metrics.record_phase("ra_load_repo", t_load.elapsed());
@@ -1312,10 +1468,11 @@ async fn run_actions_once(
             outcome.tx_descriptions.join("; ")
         };
         let t_commit = Instant::now();
-        let Some(published) = publish(tx, tx_desc).await? else {
+        let Some(published) = publish(ctx, tx, tx_desc).await? else {
             return Ok(None);
         };
         metrics.record_phase("ra_tx_commit", t_commit.elapsed());
+        ctx.cache_repo(&published, cache_epoch);
         repo = published;
         if let Some(preds) = &repo.operation().store_operation().commit_predecessors {
             for cid in preds.keys() {
@@ -1426,7 +1583,27 @@ async fn close_workspace_once(
         .await
         .map_err(|e| backend_status("rebase descendants", e))?;
     let desc = format!("forget workspace {}", ws_name.as_str());
-    Ok(publish(tx, desc).await?.map(|_| true))
+    Ok(publish(ctx, tx, desc).await?.map(|_| true))
+}
+
+/// Fast pre-filter before `ensure_foreign_commits_indexed` so queries without any full-length
+/// hex commit ID in `args` skip starting a transaction.
+fn args_may_contain_commit_hex(args: &[String]) -> bool {
+    let hex_len = jj_server_common::COMMIT_ID_LENGTH * 2;
+    args.iter().any(|arg| {
+        let mut run = 0usize;
+        for b in arg.bytes() {
+            if b.is_ascii_hexdigit() {
+                run += 1;
+                if run >= hex_len {
+                    return true;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        false
+    })
 }
 
 #[tonic::async_trait]
@@ -1480,6 +1657,7 @@ impl Workspaces for JjServerWorkspacesService {
             repo_id: repo_id.clone(),
             identity,
             index_root: self.inner.index_dir.clone(),
+            repo_cache: Arc::clone(&self.inner.repo_cache),
             kill_switch: self.inner.kill_switch.clone(),
             metrics: self.inner.metrics.clone(),
         };
@@ -1603,15 +1781,14 @@ impl Workspaces for JjServerWorkspacesService {
             let (repo, wc) = load_for_query(&ctx, &ws_name).await?;
 
             // Index full commit IDs from sibling repositories in memory only, scanning only
-            // revset-bearing arguments (never `status`, `op log`, paths, or `--template` values).
+            // revset-bearing arguments (never `status`, `op log`, paths, or `--template` values)
+            // and skipping a temporary transaction when none can contain a full commit hex ID.
             let revset_args: Vec<String> = parsed
                 .revset_args()
                 .into_iter()
                 .map(str::to_string)
                 .collect();
-            let qres = if revset_args.is_empty() {
-                parsed.execute(repo.as_ref(), &ws_name, &wc).await?
-            } else {
+            let qres = if args_may_contain_commit_hex(&revset_args) {
                 let mut tmp_tx = repo.start_transaction();
                 let indexed_foreign =
                     ensure_foreign_commits_indexed(tmp_tx.repo_mut(), &revset_args).await?;
@@ -1621,6 +1798,8 @@ impl Workspaces for JjServerWorkspacesService {
                     drop(tmp_tx);
                     parsed.execute(repo.as_ref(), &ws_name, &wc).await?
                 }
+            } else {
+                parsed.execute(repo.as_ref(), &ws_name, &wc).await?
             };
             Ok(QueryResponse {
                 output: qres.output,
@@ -1715,6 +1894,7 @@ impl Workspaces for JjServerWorkspacesService {
                 },
                 identity,
                 index_root: self.inner.index_dir.clone(),
+                repo_cache: Arc::clone(&self.inner.repo_cache),
                 kill_switch: self.inner.kill_switch.clone(),
                 metrics: self.inner.metrics.clone(),
             }
@@ -1738,6 +1918,7 @@ impl Workspaces for JjServerWorkspacesService {
                 repo_id: repo_id.clone(),
                 identity,
                 index_root: self.inner.index_dir.clone(),
+                repo_cache: Arc::clone(&self.inner.repo_cache),
                 kill_switch: self.inner.kill_switch.clone(),
                 metrics: self.inner.metrics.clone(),
             }

@@ -17,7 +17,9 @@
 //! # Authority and Crash-Safety Ordering
 //! Validates persisted operation and view digests on read, persists new views and
 //! operations through [`CompositeStore`], enforces [`OpWalkBudget`] on every operation read
-//! (including cache hits), and caches decoded operations and views strictly per request.
+//! (including cache hits via [`with_op_walk_budget`]), and keeps bounded decoded operation and
+//! view caches with explicit capacities (16,384 operations and 1,024 views per request by
+//! default, or tighter caller-supplied caps when cached across requests).
 
 use std::collections::HashMap;
 use std::fmt::{self, Debug};
@@ -45,6 +47,20 @@ pub const MAX_OP_WALK_VISITED: usize = 10_000;
 const OPERATION_CACHE_CAPACITY: usize = 16_384;
 
 const VIEW_CACHE_CAPACITY: usize = 1_024;
+
+tokio::task_local! {
+    static ACTIVE_OP_WALK_BUDGET: OpWalkBudget;
+}
+
+/// Runs `fut` with `budget` overriding [`ServerOpStore`]'s embedded [`OpWalkBudget`] for
+/// the current Tokio task, so a `ServerOpStore` cached across requests enforces a fresh
+/// per-request read cap without accumulating reads across requests.
+pub async fn with_op_walk_budget<Fut: std::future::Future>(
+    budget: OpWalkBudget,
+    fut: Fut,
+) -> Fut::Output {
+    ACTIVE_OP_WALK_BUDGET.scope(budget, fut).await
+}
 
 /// Typed error returned inside `OpStoreError::Other` when operation reads exceed
 /// [`OpWalkBudget`].
@@ -255,6 +271,24 @@ impl ServerOpStore {
         project_id: String,
         budget: OpWalkBudget,
     ) -> Self {
+        Self::with_project_id_budget_and_cache_capacities(
+            store,
+            repo_id,
+            project_id,
+            budget,
+            OPERATION_CACHE_CAPACITY,
+            VIEW_CACHE_CAPACITY,
+        )
+    }
+
+    pub fn with_project_id_budget_and_cache_capacities(
+        store: Arc<CompositeStore>,
+        repo_id: String,
+        project_id: String,
+        budget: OpWalkBudget,
+        operation_cache_capacity: usize,
+        view_cache_capacity: usize,
+    ) -> Self {
         Self {
             store,
             repo_id,
@@ -262,9 +296,24 @@ impl ServerOpStore {
             root_operation_id: OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES),
             budget,
             repo_verified: OnceLock::new(),
-            operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
-            view_cache: Mutex::new(BoundedCache::with_capacity(VIEW_CACHE_CAPACITY)),
+            operation_cache: Mutex::new(BoundedCache::with_capacity(operation_cache_capacity)),
+            view_cache: Mutex::new(BoundedCache::with_capacity(view_cache_capacity)),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cache_capacities(&self) -> (usize, usize) {
+        let op_cap = self
+            .operation_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity();
+        let view_cap = self
+            .view_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity();
+        (op_cap, view_cap)
     }
 
     pub(crate) fn with_project_id_and_budget_verified(
@@ -336,8 +385,9 @@ impl OpStore for ServerOpStore {
 
     async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation> {
         Self::check_rpc_deadline()?;
-        self.budget
-            .record_read()
+        ACTIVE_OP_WALK_BUDGET
+            .try_with(OpWalkBudget::record_read)
+            .unwrap_or_else(|_| self.budget.record_read())
             .map_err(|e| OpStoreError::Other(Box::new(e)))?;
 
         if let Some(op) = self

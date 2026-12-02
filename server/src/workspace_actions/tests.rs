@@ -1355,6 +1355,7 @@ async fn workspace_table_cas_prevents_backward_overwrite_and_closed_resurrection
         repo_id: repo.clone(),
         identity: None,
         index_root: h._index_dir.path().to_path_buf(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
     };
@@ -1497,6 +1498,7 @@ async fn query_diff_bounds_revisions_and_enforces_byte_cap_incrementally() {
         repo_id: repo.clone(),
         identity: None,
         index_root: h._index_dir.path().to_path_buf(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
     };
@@ -1817,6 +1819,7 @@ async fn quarantine_runs_after_auth_and_rechecks_inside_load_at_single_head() {
         repo_id: "app_ns_bob".into(),
         identity: None,
         index_root: dir.path().to_path_buf(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: ks.clone(),
         metrics: metrics.clone(),
     };
@@ -2158,6 +2161,7 @@ async fn conflicted_root_tree_returns_empty_tree_id_in_open_and_checkout() {
         repo_id: repo.clone(),
         identity: None,
         index_root: h._index_dir.path().to_path_buf(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
     };
@@ -2282,6 +2286,7 @@ async fn diff_trees_to_changes_enforces_byte_and_entry_caps() {
         repo_id: repo.clone(),
         identity: None,
         index_root: dir.path().to_path_buf(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
     };
@@ -2380,6 +2385,7 @@ async fn commit_scope_tree_auth_fast_paths_root_trees_and_caps_subtree_walk() {
         repo_id: repo.clone(),
         identity: None,
         index_root: h._index_dir.path().to_path_buf(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
     };
@@ -2811,6 +2817,7 @@ async fn small_hardening_fixes_regressions() {
         repo_id: repo,
         identity: None,
         index_root: h._index_dir.path().to_path_buf(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
     };
@@ -3369,6 +3376,7 @@ async fn snapshot_diff_rejects_oversized_file_and_conflict_without_reading_blobs
         index_root: h._index_dir.path().to_path_buf(),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
     };
     let read_ids_worker = read_ids.clone();
     run_jj_blocking(move || async move {
@@ -3512,6 +3520,7 @@ async fn query_diff_caps_oversized_files_and_cumulative_input_bytes_without_read
         index_root: h._index_dir.path().to_path_buf(),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
     };
     let read_ids_worker = read_ids.clone();
     run_jj_blocking(move || async move {
@@ -4023,6 +4032,7 @@ async fn run_actions_diff_cap_exceeded_does_not_publish_or_mutate_workspace_tabl
         index_root: dir.path().to_path_buf(),
         kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
         metrics: ServerMetrics::new(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
     };
     let big_commit_hex = run_jj_blocking(move || async move {
         let loaded = ctx.load_at_single_head().await?;
@@ -6817,5 +6827,1709 @@ async fn commit_scoped_caller_without_scope_rejected_on_read_rpcs() {
     assert_eq!(
         h.svc.checkout(checkout_req).await.unwrap_err().code(),
         Code::PermissionDenied
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repo_cache_defaults_to_disabled_and_invalidates_on_delete_when_enabled() {
+    assert_eq!(WorkspacesConfig::default().repo_cache_entries, 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            index_dir: Some(dir.path().to_path_buf()),
+            repo_cache_entries: 16,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let admin = svc.admin_service();
+    let project = unique("proj-rc");
+    let repo = unique("repo-rc");
+    store.register_project(&project, None).await.unwrap();
+
+    let ws = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    svc.query(Request::new(QueryRequest {
+        workspace_id: ws.clone(),
+        min_seq: 0,
+        command: "status".into(),
+        args: vec![],
+        max_bytes: 0,
+    }))
+    .await
+    .unwrap();
+
+    // Delete via Admin, recreate, and ensure no stale index ENOENT occurs.
+    admin
+        .delete_repository(Request::new(DeleteRepositoryRequest {
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+        }))
+        .await
+        .unwrap();
+    let reopened = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project,
+            repo_id: repo,
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reopened.workspace_id, ws);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repo_cache_isolates_callers_handles_consecutive_actions_and_backend_delete() {
+    use jj_server_common::backend::DeleteRepositoryRequest as BackendDeleteRequest;
+    use jj_server_common::backend::backend_service_server::BackendService as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CompositeStore::in_memory());
+    let authorizer = AuthorizedStoreFactory::new(store.clone());
+    let svc = JjServerWorkspacesService::new(
+        authorizer.clone(),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            index_dir: Some(dir.path().to_path_buf()),
+            repo_cache_entries: 16,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let backend = crate::backend::JjServerBackendService::with_authorized_store(
+        authorizer,
+        ServerMetrics::new(),
+    )
+    .with_workspace_repo_cleanup(svc.repo_cleanup());
+
+    let project = unique("proj-rc-iso");
+    let repo = unique("repo-rc-iso");
+    store.register_project(&project, None).await.unwrap();
+
+    let caller_a = CallerIdentity {
+        subject: "actor/ns/alice".into(),
+        actor_uid: Some("uid-a1".into()),
+        actor_name: Some("alice".into()),
+        atespace: Some("ns".into()),
+        is_worker_for_actor: false,
+        kind: CallerKind::OidcActor,
+    };
+    // Same subject, author_name, and atespace as caller_a, differing only in actor_uid.
+    let caller_diff_uid = CallerIdentity {
+        actor_uid: Some("uid-a2".into()),
+        ..caller_a.clone()
+    };
+    // Same subject, actor_uid, and atespace as caller_diff_uid, differing only in actor_name.
+    let caller_diff_name = CallerIdentity {
+        actor_name: Some("alice-alt".into()),
+        ..caller_diff_uid.clone()
+    };
+    // Same author_name ("alice") and actor_uid as caller_a, differing in subject.
+    let caller_same_author_diff_sub = CallerIdentity {
+        subject: "actor/ns/alice-other".into(),
+        ..caller_a.clone()
+    };
+
+    let mut open_req = Request::new(OpenWorkspaceRequest {
+        project_id: project.clone(),
+        repo_id: repo.clone(),
+        name: "default".into(),
+        base_commit_id: String::new(),
+    });
+    open_req.extensions_mut().insert(caller_a.clone());
+    let ws = svc
+        .open_workspace(open_req)
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+
+    let run_commit = |caller: CallerIdentity, msg: &str| {
+        let svc = svc.clone();
+        let ws = ws.clone();
+        let msg = msg.to_string();
+        async move {
+            let mut req = Request::new(RunActionsRequest {
+                workspace_id: ws,
+                min_seq: 0,
+                actions: vec![act(action::Action::Commit(CommitAction {
+                    message: msg,
+                    paths: vec![],
+                }))],
+            });
+            req.extensions_mut().insert(caller);
+            svc.run_actions(req).await.unwrap().into_inner()
+        }
+    };
+
+    // Consecutive RunActions by the same caller hit RepoCache, advance CasOpHeadsStore,
+    // and overwrite the single LRU slot without leaking dead operation heads.
+    let r1 = run_commit(caller_a.clone(), "alice 1").await;
+    assert_eq!(svc.inner.repo_cache.len(), 1);
+    assert_eq!(svc.inner.repo_cache.hits(), 0);
+
+    let r2 = run_commit(caller_a.clone(), "alice 2").await;
+    assert_eq!(
+        svc.inner.repo_cache.hits(),
+        1,
+        "2nd RunActions must hit RepoCache"
+    );
+    assert_eq!(
+        svc.inner.repo_cache.len(),
+        1,
+        "advancing op_id must overwrite the single LRU entry instead of leaking dead heads"
+    );
+    assert_ne!(r1.operation_id, r2.operation_id);
+
+    let r3 = run_commit(caller_a.clone(), "alice 3").await;
+    assert_eq!(
+        svc.inner.repo_cache.hits(),
+        2,
+        "3rd RunActions must hit RepoCache"
+    );
+    assert_eq!(svc.inner.repo_cache.len(), 1);
+    assert_ne!(r2.operation_id, r3.operation_id);
+
+    let live_heads = store.get_op_heads(&repo).await.unwrap();
+    assert_eq!(live_heads.len(), 1);
+    assert_eq!(hex::encode(&live_heads[0]), r3.operation_id);
+    let stored_c2 = store
+        .get_commit(&project, &hex::decode(&r2.created_commit_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_c2.parent_commit_ids,
+        vec![hex::decode(&r1.created_commit_id).unwrap()],
+        "cached commit must chain onto the previous commit via CasOpHeadsStore"
+    );
+    let stored_c3 = store
+        .get_commit(&project, &hex::decode(&r3.created_commit_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_c3.parent_commit_ids,
+        vec![hex::decode(&r2.created_commit_id).unwrap()]
+    );
+
+    // Caller differing only in actor_uid must miss caller_a's entry and stamp its own actor_uid.
+    let r_uid = run_commit(caller_diff_uid.clone(), "diff uid 1").await;
+    assert_eq!(svc.inner.repo_cache.hits(), 2);
+    assert_eq!(svc.inner.repo_cache.len(), 2);
+    let r_uid_2 = run_commit(caller_diff_uid, "diff uid 2").await;
+    assert_eq!(svc.inner.repo_cache.hits(), 3);
+    assert_eq!(svc.inner.repo_cache.len(), 2);
+    assert_ne!(r_uid.operation_id, r_uid_2.operation_id);
+
+    // Caller differing only in actor_name must miss and stamp its own author name.
+    let r_name = run_commit(caller_diff_name, "diff actor_name").await;
+    assert_eq!(svc.inner.repo_cache.hits(), 3);
+    assert_eq!(svc.inner.repo_cache.len(), 3);
+
+    // Caller sharing author_name ("alice") with a different subject must miss and stamp its own actor-sub.
+    let r_sub = run_commit(caller_same_author_diff_sub, "same author diff sub").await;
+    assert_eq!(svc.inner.repo_cache.hits(), 3);
+    assert_eq!(svc.inner.repo_cache.len(), 4);
+
+    let stored_r1 = store
+        .get_commit(&project, &hex::decode(&r1.created_commit_id).unwrap())
+        .await
+        .unwrap();
+    let stored_r_uid = store
+        .get_commit(&project, &hex::decode(&r_uid.created_commit_id).unwrap())
+        .await
+        .unwrap();
+    let stored_r_name = store
+        .get_commit(&project, &hex::decode(&r_name.created_commit_id).unwrap())
+        .await
+        .unwrap();
+    let stored_r_sub = store
+        .get_commit(&project, &hex::decode(&r_sub.created_commit_id).unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        stored_r1
+            .external_ids
+            .get(ACTOR_UID_EXTERNAL_ID_KEY)
+            .map(Vec::as_slice),
+        Some(b"uid-a1".as_slice())
+    );
+    assert_eq!(
+        stored_r_uid
+            .external_ids
+            .get(ACTOR_UID_EXTERNAL_ID_KEY)
+            .map(Vec::as_slice),
+        Some(b"uid-a2".as_slice())
+    );
+    let stored_r_name_wc = store
+        .get_commit(&project, &hex::decode(&r_name.wc_commit_id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_r_name.committer.as_ref().map(|c| c.name.as_str()),
+        Some("alice-alt")
+    );
+    assert_eq!(
+        stored_r_name_wc.author.as_ref().map(|a| a.name.as_str()),
+        Some("alice-alt")
+    );
+    assert_eq!(
+        stored_r_sub
+            .external_ids
+            .get(ACTOR_SUB_EXTERNAL_ID_KEY)
+            .map(Vec::as_slice),
+        Some(b"actor/ns/alice-other".as_slice())
+    );
+
+    // BackendService::delete_repository invokes WorkspaceRepoCleanup, evicts all callers,
+    // and lets a subsequent reopen succeed cleanly.
+    backend
+        .delete_repository(Request::new(BackendDeleteRequest {
+            repo_id: repo.clone(),
+            project_id: Some(project.clone()),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(svc.inner.repo_cache.len(), 0);
+    let reopened = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project,
+            repo_id: repo,
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reopened.workspace_id, ws);
+}
+
+#[tokio::test]
+async fn delete_repository_reresolves_rebound_project_under_lock() {
+    use jj_server_common::backend::DeleteRepositoryRequest as BackendDeleteRequest;
+    use jj_server_common::backend::backend_service_server::BackendService as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CompositeStore::in_memory());
+    let authorizer = AuthorizedStoreFactory::new(store.clone());
+    let svc = JjServerWorkspacesService::new(
+        authorizer.clone(),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            index_dir: Some(dir.path().to_path_buf()),
+            repo_cache_entries: 0,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let admin = svc.admin_service();
+    let cleanup = svc.repo_cleanup();
+    let backend = crate::backend::JjServerBackendService::with_authorized_store(
+        authorizer,
+        ServerMetrics::new(),
+    )
+    .with_workspace_repo_cleanup(cleanup.clone());
+
+    let proj_a = unique("proj-rebind-a");
+    let proj_b = unique("proj-rebind-b");
+    store.register_project(&proj_a, None).await.unwrap();
+    store.register_project(&proj_b, None).await.unwrap();
+
+    // 1) BackendService::delete_repository re-resolves project after acquiring delete lock.
+    let repo_backend = unique("repo-rebind-be");
+    store
+        .register_repo_in_project(&repo_backend, Some(&proj_a), None)
+        .await
+        .unwrap();
+    let guard = cleanup.lock_repo_for_delete(&repo_backend).await.unwrap();
+    let backend_clone = backend.clone();
+    let repo_be_clone = repo_backend.clone();
+    let del_task = tokio::spawn(async move {
+        backend_clone
+            .delete_repository(Request::new(BackendDeleteRequest {
+                repo_id: repo_be_clone,
+                project_id: None,
+            }))
+            .await
+    });
+    // Let the spawned delete run its pre-lock resolve_repo_project and park on the mutex.
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert!(!del_task.is_finished());
+
+    // Rebind the repo to proj_b and populate proj_b's replica-local index directory.
+    assert!(
+        store
+            .delete_repository(&repo_backend, Some(&proj_a))
+            .await
+            .unwrap()
+    );
+    store
+        .register_repo_in_project(&repo_backend, Some(&proj_b), None)
+        .await
+        .unwrap();
+    let proj_b_index = super::engine::repo_index_dir(dir.path(), &proj_b, &repo_backend);
+    std::fs::create_dir_all(&proj_b_index).unwrap();
+    std::fs::write(proj_b_index.join("marker"), b"stale").unwrap();
+    drop(guard);
+
+    let resp = del_task.await.unwrap().unwrap().into_inner();
+    assert!(resp.existed);
+    assert!(
+        !proj_b_index.exists(),
+        "BackendService::delete_repository must clean up the rebound project's index dir"
+    );
+
+    // 2) JjServerAdminService::delete_repository re-resolves project after acquiring write lock.
+    let repo_admin = unique("repo-rebind-adm");
+    store
+        .register_repo_in_project(&repo_admin, Some(&proj_a), None)
+        .await
+        .unwrap();
+    let guard = svc
+        .inner
+        .repo_write_locks
+        .lock_repo_write(&repo_admin)
+        .await
+        .unwrap();
+    let admin_clone = admin.clone();
+    let repo_adm_clone = repo_admin.clone();
+    let admin_del_task = tokio::spawn(async move {
+        admin_clone
+            .delete_repository(Request::new(DeleteRepositoryRequest {
+                repo_id: repo_adm_clone,
+                project_id: String::new(),
+            }))
+            .await
+    });
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert!(!admin_del_task.is_finished());
+
+    assert!(
+        store
+            .delete_repository(&repo_admin, Some(&proj_a))
+            .await
+            .unwrap()
+    );
+    store
+        .register_repo_in_project(&repo_admin, Some(&proj_b), None)
+        .await
+        .unwrap();
+    let admin_proj_b_index = super::engine::repo_index_dir(dir.path(), &proj_b, &repo_admin);
+    std::fs::create_dir_all(&admin_proj_b_index).unwrap();
+    std::fs::write(admin_proj_b_index.join("marker"), b"stale").unwrap();
+    drop(guard);
+
+    let admin_resp = admin_del_task.await.unwrap().unwrap().into_inner();
+    assert!(admin_resp.deleted);
+    assert!(
+        !admin_proj_b_index.exists(),
+        "Admin::delete_repository must clean up the rebound project's index dir"
+    );
+}
+
+#[test]
+fn args_may_contain_commit_hex_matches_only_full_length_hex_runs() {
+    let full_lower = "0123456789abcdef".repeat(2) + "01234567";
+    let full_upper = full_lower.to_ascii_uppercase();
+    assert_eq!(full_lower.len(), jj_server_common::COMMIT_ID_LENGTH * 2);
+
+    assert!(!super::args_may_contain_commit_hex(&[]));
+    assert!(!super::args_may_contain_commit_hex(&[
+        "status".into(),
+        "-r".into(),
+        "@ | main".into(),
+    ]));
+    assert!(!super::args_may_contain_commit_hex(&[
+        "-r".into(),
+        full_lower[..full_lower.len() - 1].into(),
+    ]));
+    // Non-hex character splitting two 20-char runs must not match.
+    assert!(!super::args_may_contain_commit_hex(&[format!(
+        "{}g{}",
+        &full_lower[..20],
+        &full_lower[20..]
+    )]));
+
+    assert!(super::args_may_contain_commit_hex(std::slice::from_ref(
+        &full_lower
+    )));
+    assert!(super::args_may_contain_commit_hex(std::slice::from_ref(
+        &full_upper
+    )));
+    assert!(super::args_may_contain_commit_hex(&[
+        "-r".into(),
+        format!("ancestors({full_lower}, 2)"),
+    ]));
+    assert!(super::args_may_contain_commit_hex(&[format!(
+        "--from={full_upper}"
+    )]));
+}
+
+#[test]
+fn is_index_store_not_found_matches_only_not_found_index_store_errors() {
+    use jj_lib::index_store::IndexStoreError;
+    use jj_lib::repo::RepoLoaderError;
+    use jj_lib::transaction::TransactionCommitError;
+
+    let read_not_found = IndexStoreError::Read(Box::new(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "reaped op_links",
+    )));
+    assert!(super::engine::is_index_store_not_found(&read_not_found));
+    assert!(super::engine::is_index_store_not_found(
+        &RepoLoaderError::IndexStore(read_not_found)
+    ));
+
+    let write_not_found = IndexStoreError::Write(Box::new(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "reaped index_dir",
+    )));
+    assert!(super::engine::is_index_store_not_found(&write_not_found));
+    assert!(super::engine::is_index_store_not_found(
+        &TransactionCommitError::IndexStore(write_not_found)
+    ));
+
+    let write_perm_denied = IndexStoreError::Write(Box::new(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "read-only fs",
+    )));
+    assert!(!super::engine::is_index_store_not_found(&write_perm_denied));
+
+    let plain_not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "unrelated");
+    assert!(!super::engine::is_index_store_not_found(&plain_not_found));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repo_cache_self_heals_after_reaped_index_dir_and_respects_epoch_in_cache_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            index_dir: Some(dir.path().to_path_buf()),
+            repo_cache_entries: 16,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let project = unique("proj-reap");
+    let repo = unique("repo-reap");
+    store.register_project(&project, None).await.unwrap();
+
+    let ws = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: project.clone(),
+            repo_id: repo.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+
+    let run_commit = |msg: &str| {
+        let svc = svc.clone();
+        let ws = ws.clone();
+        let msg = msg.to_string();
+        async move {
+            svc.run_actions(Request::new(RunActionsRequest {
+                workspace_id: ws,
+                min_seq: 0,
+                actions: vec![act(action::Action::Commit(CommitAction {
+                    message: msg,
+                    paths: vec![],
+                }))],
+            }))
+            .await
+        }
+    };
+
+    // Populate RepoCache and on-disk index_dir.
+    run_commit("before reap").await.unwrap();
+    assert_eq!(svc.inner.repo_cache.len(), 1);
+    let idx_dir = super::engine::repo_index_dir(dir.path(), &project, &repo);
+    assert!(idx_dir.is_dir());
+
+    // Simulate an external temp-dir reaper deleting index_dir while the repo stays cached.
+    std::fs::remove_dir_all(&idx_dir).unwrap();
+    assert!(!idx_dir.exists());
+
+    // The cached handle fails with IndexStoreError::Write(NotFound) and self-evicts.
+    let err = run_commit("hit reaped cache")
+        .await
+        .expect_err("cached repo with reaped index_dir must fail on write_index");
+    assert_eq!(err.code(), Code::Internal);
+    assert_eq!(
+        svc.inner.repo_cache.len(),
+        0,
+        "IndexStoreError(NotFound) must evict the broken cached repo"
+    );
+
+    // Next attempt misses RepoCache, recreates index_dir, rebuilds the index, and succeeds.
+    run_commit("after self-heal")
+        .await
+        .expect("next attempt after eviction must rebuild index_dir cleanly");
+    assert!(idx_dir.is_dir());
+    assert_eq!(svc.inner.repo_cache.len(), 1);
+    let hits_before = svc.inner.repo_cache.hits();
+    run_commit("steady state hit").await.unwrap();
+    assert_eq!(svc.inner.repo_cache.hits(), hits_before + 1);
+
+    // Verify ctx.cache_repo refuses to re-insert across an invalidation epoch bump.
+    let ctx = svc.read_context(None, &repo, "epoch check").await.unwrap();
+    let stale_epoch = ctx.cache_epoch();
+    let loaded = super::engine::run_jj_blocking({
+        let ctx = ctx.clone();
+        move || async move {
+            let r = ctx.load_single_head_readonly().await?;
+            // Bump epoch while holding the loaded repo.
+            ctx.repo_cache.invalidate_repo(&ctx.repo_id);
+            assert_eq!(ctx.repo_cache.len(), 0);
+            ctx.cache_repo(&r, stale_epoch);
+            assert_eq!(
+                ctx.repo_cache.len(),
+                0,
+                "cache_repo must not re-insert after epoch bump"
+            );
+            Ok(())
+        }
+    })
+    .await;
+    loaded.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_repository_cleanup_scopes_projects_and_guards_metrics_on_nonexistent() {
+    use jj_server_common::backend::DeleteRepositoryRequest as BackendDeleteRequest;
+    use jj_server_common::backend::backend_service_server::BackendService as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CompositeStore::in_memory());
+    let authorizer = AuthorizedStoreFactory::new(store.clone());
+    let metrics = ServerMetrics::new();
+    let svc = JjServerWorkspacesService::new(
+        authorizer.clone(),
+        metrics.clone(),
+        WorkspacesConfig {
+            index_dir: Some(dir.path().to_path_buf()),
+            repo_cache_entries: 16,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let admin = svc.admin_service();
+    let cleanup = svc.repo_cleanup();
+    let backend_metrics = ServerMetrics::new();
+    let backend = crate::backend::JjServerBackendService::with_authorized_store(
+        authorizer,
+        backend_metrics.clone(),
+    )
+    .with_workspace_repo_cleanup(cleanup.clone());
+
+    let proj_a = unique("proj-scope-a");
+    let proj_b = unique("proj-scope-b");
+    store.register_project(&proj_a, None).await.unwrap();
+    store.register_project(&proj_b, None).await.unwrap();
+
+    // 1) Admin & Backend delete_repository on a non-existent repo must not clear active_workspaces.
+    let ghost_repo = unique("repo-ghost");
+    metrics.record_workspace_upsert(&ghost_repo, "default");
+    backend_metrics.record_workspace_upsert(&ghost_repo, "default");
+    assert_eq!(metrics.snapshot().active_workspaces, 1);
+    assert_eq!(backend_metrics.snapshot().active_workspaces, 1);
+    let resp = admin
+        .delete_repository(Request::new(DeleteRepositoryRequest {
+            project_id: proj_a.clone(),
+            repo_id: ghost_repo.clone(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!resp.deleted);
+    assert_eq!(
+        metrics.snapshot().active_workspaces,
+        1,
+        "Admin deleted=false must not invoke record_repository_deleted"
+    );
+    let backend_ghost = backend
+        .delete_repository(Request::new(BackendDeleteRequest {
+            repo_id: ghost_repo,
+            project_id: Some(proj_a.clone()),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!backend_ghost.existed);
+    assert_eq!(
+        backend_metrics.snapshot().active_workspaces,
+        1,
+        "Backend existed=false must not invoke record_repository_deleted"
+    );
+
+    // 2) Project mismatch on Admin & Backend delete must preserve live proj_b index and cache.
+    let repo_mismatch = unique("repo-mismatch");
+    let ws_b = svc
+        .open_workspace(Request::new(OpenWorkspaceRequest {
+            project_id: proj_b.clone(),
+            repo_id: repo_mismatch.clone(),
+            name: "default".into(),
+            base_commit_id: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace_id;
+    svc.query(Request::new(QueryRequest {
+        workspace_id: ws_b.clone(),
+        min_seq: 0,
+        command: "status".into(),
+        args: vec![],
+        max_bytes: 0,
+    }))
+    .await
+    .unwrap();
+    let proj_b_idx = super::engine::repo_index_dir(dir.path(), &proj_b, &repo_mismatch);
+    assert!(proj_b_idx.is_dir());
+    let cache_len_before = svc.inner.repo_cache.len();
+    assert!(cache_len_before >= 1);
+
+    let err_admin = admin
+        .delete_repository(Request::new(DeleteRepositoryRequest {
+            project_id: proj_a.clone(),
+            repo_id: repo_mismatch.clone(),
+        }))
+        .await
+        .expect_err("Admin delete with mismatched project_id must fail");
+    assert_eq!(err_admin.code(), Code::FailedPrecondition);
+    assert!(
+        proj_b_idx.is_dir(),
+        "mismatched Admin delete must not remove proj_b live index dir"
+    );
+    assert_eq!(svc.inner.repo_cache.len(), cache_len_before);
+
+    let err_backend = backend
+        .delete_repository(Request::new(BackendDeleteRequest {
+            repo_id: repo_mismatch.clone(),
+            project_id: Some(proj_a.clone()),
+        }))
+        .await
+        .expect_err("Backend delete with mismatched project_id must fail");
+    assert_eq!(err_backend.code(), Code::FailedPrecondition);
+    assert!(
+        proj_b_idx.is_dir(),
+        "mismatched Backend delete must not remove proj_b live index dir"
+    );
+    assert_eq!(svc.inner.repo_cache.len(), cache_len_before);
+
+    // 3) Cleanup must not delete a live index directory if repo was concurrently re-registered
+    // under another project, even when the other project is cached or passed as a candidate.
+    let repo_rereg = unique("repo-rereg");
+    svc.open_workspace(Request::new(OpenWorkspaceRequest {
+        project_id: proj_b.clone(),
+        repo_id: repo_rereg.clone(),
+        name: "default".into(),
+        base_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+    let rereg_b_idx = super::engine::repo_index_dir(dir.path(), &proj_b, &repo_rereg);
+    let rereg_a_idx = super::engine::repo_index_dir(dir.path(), &proj_a, &repo_rereg);
+    std::fs::create_dir_all(&rereg_a_idx).unwrap();
+    std::fs::write(rereg_a_idx.join("stale"), b"a").unwrap();
+    assert!(rereg_b_idx.is_dir());
+
+    let guard = cleanup.lock_repo_for_delete(&repo_rereg).await.unwrap();
+    cleanup
+        .cleanup_deleted_repo_locked(
+            &guard,
+            &repo_rereg,
+            true,
+            Some(&proj_a),
+            &[proj_a.clone(), proj_b.clone()],
+        )
+        .await;
+    drop(guard);
+    assert!(
+        !rereg_a_idx.exists(),
+        "stale proj_a index dir must be cleaned"
+    );
+    assert!(
+        rereg_b_idx.is_dir(),
+        "live proj_b index dir must NOT be deleted during proj_a cleanup"
+    );
+
+    // Same protection when expected_project is None and repo is currently live in proj_b.
+    std::fs::create_dir_all(&rereg_a_idx).unwrap();
+    let guard = cleanup.lock_repo_for_delete(&repo_rereg).await.unwrap();
+    cleanup
+        .cleanup_deleted_repo_locked(
+            &guard,
+            &repo_rereg,
+            true,
+            None,
+            &[proj_a.clone(), proj_b.clone()],
+        )
+        .await;
+    drop(guard);
+    assert!(!rereg_a_idx.exists());
+    assert!(
+        rereg_b_idx.is_dir(),
+        "live proj_b index dir must NOT be deleted when repo is currently live in proj_b"
+    );
+
+    // 4) Idempotent Backend delete with explicit expected_project_id still cleans stale index dir
+    // when repo was already deleted on another replica (pre_lock=None, post_lock=None).
+    let repo_idem = unique("repo-idem");
+    let idem_a_idx = super::engine::repo_index_dir(dir.path(), &proj_a, &repo_idem);
+    std::fs::create_dir_all(&idem_a_idx).unwrap();
+    std::fs::write(idem_a_idx.join("stale"), b"idem").unwrap();
+    let idem_resp = backend
+        .delete_repository(Request::new(BackendDeleteRequest {
+            repo_id: repo_idem,
+            project_id: Some(proj_a),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!idem_resp.existed);
+    assert!(
+        !idem_a_idx.exists(),
+        "idempotent Backend delete with expected_project_id must clean stale index dir"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repo_cache_divergent_merge_rebinds_operation_to_bounded_op_store() {
+    use jj_lib::merged_tree::MergedTree;
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::repo::Repo as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CompositeStore::in_memory());
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            index_dir: Some(dir.path().to_path_buf()),
+            repo_cache_entries: 16,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let project = unique("proj-div-rebind");
+    let repo = unique("repo-div-rebind");
+    store.register_project(&project, None).await.unwrap();
+
+    svc.open_workspace(Request::new(OpenWorkspaceRequest {
+        project_id: project.clone(),
+        repo_id: repo.clone(),
+        name: "default".into(),
+        base_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+
+    let ctx = svc
+        .read_context(None, &repo, "divergent merge rebind check")
+        .await
+        .unwrap();
+
+    super::engine::run_jj_blocking(move || async move {
+        let base = ctx.load_single_head_readonly().await?;
+        let root_id = base.store().root_commit_id().clone();
+        let empty_tree =
+            MergedTree::resolved(base.store().clone(), base.store().empty_tree_id().clone());
+
+        let mut tx1 = base.start_transaction();
+        tx1.repo_mut()
+            .new_commit(vec![root_id.clone()], empty_tree.clone())
+            .set_description("divergent side 1")
+            .write()
+            .await
+            .unwrap();
+        let _repo1 = tx1.commit("side 1").await.unwrap();
+
+        let mut tx2 = base.start_transaction();
+        tx2.repo_mut()
+            .new_commit(vec![root_id], empty_tree)
+            .set_description("divergent side 2")
+            .write()
+            .await
+            .unwrap();
+        let repo2 = tx2.write("side 2").await.unwrap().leave_unpublished();
+        ctx.store
+            .update_op_heads_for_project(
+                &ctx.repo_id,
+                &ctx.project_id,
+                &[],
+                repo2.op_id().as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ctx.store
+                .get_op_heads_for_project(&ctx.repo_id, &ctx.project_id)
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "precondition: repository must have 2 divergent operation heads"
+        );
+
+        let merged = ctx.load_at_single_head().await?;
+        assert_eq!(
+            ctx.store
+                .get_op_heads_for_project(&ctx.repo_id, &ctx.project_id)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "load_at_single_head must merge divergent heads down to 1"
+        );
+        assert!(
+            Arc::ptr_eq(&merged.operation().op_store(), merged.op_store()),
+            "merged repo operation must be rebound to pinned_loader's bounded op_store"
+        );
+
+        let hits_before = ctx.repo_cache.hits();
+        let cached = ctx.load_single_head_readonly().await?;
+        assert_eq!(
+            ctx.repo_cache.hits(),
+            hits_before + 1,
+            "divergent merge must populate RepoCache for subsequent loads"
+        );
+        assert!(Arc::ptr_eq(&cached, &merged));
+        assert!(
+            Arc::ptr_eq(&cached.operation().op_store(), cached.op_store()),
+            "cached repo operation must point to pinned_loader's bounded op_store"
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+struct SilentReadGate {
+    armed: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+}
+
+impl SilentReadGate {
+    fn new() -> Self {
+        Self {
+            armed: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            waker: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn arm(&self) {
+        self.waker.lock().unwrap().take();
+        self.released
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn release_silently(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn release_and_wake(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    async fn maybe_pause(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.armed.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let mut notified = false;
+        std::future::poll_fn(|cx| {
+            if self.released.load(Ordering::SeqCst) {
+                return std::task::Poll::Ready(());
+            }
+            *self.waker.lock().unwrap() = Some(cx.waker().clone());
+            if !notified {
+                notified = true;
+                self.entered.notify_one();
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+    }
+}
+
+struct GatedSqliteMeta {
+    inner: SqliteMetadataStore,
+    commit_gate: SilentReadGate,
+    tree_gate: SilentReadGate,
+}
+
+#[tonic::async_trait]
+impl MetadataStore for GatedSqliteMeta {
+    fn backend_name(&self) -> &'static str {
+        "gated-sqlite"
+    }
+    async fn register_project(
+        &self,
+        project_id: &str,
+        name: Option<&str>,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.register_project(project_id, name).await
+    }
+    async fn is_project_registered(&self, project_id: &str) -> crate::store::StoreResult<bool> {
+        self.inner.is_project_registered(project_id).await
+    }
+    async fn get_repo_project_id(
+        &self,
+        repo_id: &str,
+    ) -> crate::store::StoreResult<Option<String>> {
+        self.inner.get_repo_project_id(repo_id).await
+    }
+    async fn get_repo_project_and_op_heads(
+        &self,
+        repo_id: &str,
+    ) -> crate::store::StoreResult<(String, Vec<crate::store::OpId>)> {
+        self.inner.get_repo_project_and_op_heads(repo_id).await
+    }
+    async fn register_repo_in_project(
+        &self,
+        repo_id: &str,
+        project_id: &str,
+        name: Option<&str>,
+    ) -> crate::store::StoreResult<String> {
+        self.inner
+            .register_repo_in_project(repo_id, project_id, name)
+            .await
+    }
+    async fn delete_repository(
+        &self,
+        repo_id: &str,
+        expected_project_id: Option<&str>,
+    ) -> crate::store::StoreResult<bool> {
+        self.inner
+            .delete_repository(repo_id, expected_project_id)
+            .await
+    }
+    async fn get_commit(
+        &self,
+        project_id: &str,
+        commit_id: &[u8],
+    ) -> crate::store::StoreResult<Option<jj_server_common::backend::Commit>> {
+        self.commit_gate.maybe_pause().await;
+        self.inner.get_commit(project_id, commit_id).await
+    }
+    async fn get_commit_generation(
+        &self,
+        project_id: &str,
+        commit_id: &[u8],
+    ) -> crate::store::StoreResult<Option<u64>> {
+        self.inner
+            .get_commit_generation(project_id, commit_id)
+            .await
+    }
+    async fn put_commit(
+        &self,
+        project_id: &str,
+        commit_id: &[u8],
+        commit: &jj_server_common::backend::Commit,
+        generation: u64,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_commit(project_id, commit_id, commit, generation)
+            .await
+    }
+    async fn list_commit_ids(
+        &self,
+        project_id: &str,
+        after_commit_id: Option<&[u8]>,
+        limit: usize,
+    ) -> crate::store::StoreResult<Vec<crate::store::CommitId>> {
+        self.inner
+            .list_commit_ids(project_id, after_commit_id, limit)
+            .await
+    }
+    async fn current_commit_watermark(
+        &self,
+        project_id: &str,
+    ) -> crate::store::StoreResult<Vec<u8>> {
+        self.inner.current_commit_watermark(project_id).await
+    }
+    async fn list_commit_ids_since(
+        &self,
+        project_id: &str,
+        since_token: &[u8],
+        limit: usize,
+    ) -> crate::store::StoreResult<(Vec<crate::store::CommitId>, Vec<u8>, bool)> {
+        self.inner
+            .list_commit_ids_since(project_id, since_token, limit)
+            .await
+    }
+    async fn resolve_commit_id_prefix(
+        &self,
+        project_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> crate::store::StoreResult<Vec<crate::store::CommitId>> {
+        self.inner
+            .resolve_commit_id_prefix(project_id, min_id, max_id)
+            .await
+    }
+    async fn get_tree(
+        &self,
+        project_id: &str,
+        tree_id: &[u8],
+    ) -> crate::store::StoreResult<Option<Vec<jj_server_common::backend::TreeEntry>>> {
+        self.tree_gate.maybe_pause().await;
+        self.inner.get_tree(project_id, tree_id).await
+    }
+    async fn put_tree(
+        &self,
+        project_id: &str,
+        tree_id: &[u8],
+        entries: &[jj_server_common::backend::TreeEntry],
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_tree(project_id, tree_id, entries).await
+    }
+    async fn find_existing_trees(
+        &self,
+        project_id: &str,
+        tree_ids: &[Vec<u8>],
+    ) -> crate::store::StoreResult<std::collections::HashSet<Vec<u8>>> {
+        self.inner.find_existing_trees(project_id, tree_ids).await
+    }
+    async fn get_symlink(
+        &self,
+        project_id: &str,
+        symlink_id: &[u8],
+    ) -> crate::store::StoreResult<Option<String>> {
+        self.inner.get_symlink(project_id, symlink_id).await
+    }
+    async fn put_symlink(
+        &self,
+        project_id: &str,
+        symlink_id: &[u8],
+        target: &str,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_symlink(project_id, symlink_id, target).await
+    }
+    async fn find_existing_symlinks(
+        &self,
+        project_id: &str,
+        symlink_ids: &[Vec<u8>],
+    ) -> crate::store::StoreResult<std::collections::HashSet<Vec<u8>>> {
+        self.inner
+            .find_existing_symlinks(project_id, symlink_ids)
+            .await
+    }
+    async fn get_blob_record(
+        &self,
+        project_id: &str,
+        blob_id: &[u8],
+    ) -> crate::store::StoreResult<Option<crate::store::BlobRecord>> {
+        self.inner.get_blob_record(project_id, blob_id).await
+    }
+    async fn get_blob_sizes_batch(
+        &self,
+        project_id: &str,
+        blob_ids: &[Vec<u8>],
+    ) -> crate::store::StoreResult<std::collections::HashMap<Vec<u8>, u64>> {
+        self.inner.get_blob_sizes_batch(project_id, blob_ids).await
+    }
+    async fn get_global_blob_record(
+        &self,
+        blob_id: &[u8],
+    ) -> crate::store::StoreResult<Option<crate::store::BlobRecord>> {
+        self.inner.get_global_blob_record(blob_id).await
+    }
+    async fn put_blob_record(
+        &self,
+        project_id: &str,
+        record: &crate::store::BlobRecord,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_blob_record(project_id, record).await
+    }
+    async fn add_blob_replica_location(
+        &self,
+        blob_id: &[u8],
+        location: &str,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .add_blob_replica_location(blob_id, location)
+            .await
+    }
+    async fn get_operation(
+        &self,
+        repo_id: &str,
+        op_id: &[u8],
+    ) -> crate::store::StoreResult<Option<jj_server_common::op_store::Operation>> {
+        self.inner.get_operation(repo_id, op_id).await
+    }
+    async fn get_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        op_id: &[u8],
+    ) -> crate::store::StoreResult<Option<jj_server_common::op_store::Operation>> {
+        self.inner
+            .get_operation_for_project(repo_id, expected_project_id, op_id)
+            .await
+    }
+    async fn put_operation(
+        &self,
+        repo_id: &str,
+        op_id: &[u8],
+        op: &jj_server_common::op_store::Operation,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_operation(repo_id, op_id, op).await
+    }
+    async fn put_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        op_id: &[u8],
+        op: &jj_server_common::op_store::Operation,
+        require_dependencies_exist: bool,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_operation_for_project(
+                repo_id,
+                expected_project_id,
+                op_id,
+                op,
+                require_dependencies_exist,
+            )
+            .await
+    }
+    async fn resolve_operation_id_prefix(
+        &self,
+        repo_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .resolve_operation_id_prefix(repo_id, min_id, max_id)
+            .await
+    }
+    async fn resolve_operation_id_prefix_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .resolve_operation_id_prefix_for_project(repo_id, expected_project_id, min_id, max_id)
+            .await
+    }
+    async fn get_view(
+        &self,
+        repo_id: &str,
+        view_id: &[u8],
+    ) -> crate::store::StoreResult<Option<jj_server_common::op_store::View>> {
+        self.inner.get_view(repo_id, view_id).await
+    }
+    async fn get_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> crate::store::StoreResult<Option<jj_server_common::op_store::View>> {
+        self.inner
+            .get_view_for_project(repo_id, expected_project_id, view_id)
+            .await
+    }
+    async fn has_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> crate::store::StoreResult<bool> {
+        self.inner
+            .has_view_for_project(repo_id, expected_project_id, view_id)
+            .await
+    }
+    async fn put_view(
+        &self,
+        repo_id: &str,
+        view_id: &[u8],
+        view: &jj_server_common::op_store::View,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_view(repo_id, view_id, view).await
+    }
+    async fn put_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &jj_server_common::op_store::View,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_view_for_project(repo_id, expected_project_id, view_id, view)
+            .await
+    }
+    async fn get_op_heads(
+        &self,
+        repo_id: &str,
+    ) -> crate::store::StoreResult<Option<Vec<crate::store::OpId>>> {
+        self.inner.get_op_heads(repo_id).await
+    }
+    async fn update_op_heads(
+        &self,
+        repo_id: &str,
+        old_ids: &[Vec<u8>],
+        new_id: &[u8],
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner.update_op_heads(repo_id, old_ids, new_id).await
+    }
+    async fn update_op_heads_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        old_head_ids: &[Vec<u8>],
+        new_head_id: &[u8],
+        require_op_exists: bool,
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .update_op_heads_for_project(
+                repo_id,
+                expected_project_id,
+                old_head_ids,
+                new_head_id,
+                require_op_exists,
+            )
+            .await
+    }
+    async fn publish_operation_atomic(
+        &self,
+        repo_id: &str,
+        view_id: &[u8],
+        view: &jj_server_common::op_store::View,
+        op_id: &[u8],
+        op: &jj_server_common::op_store::Operation,
+        old_ids: &[Vec<u8>],
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
+            .await
+    }
+    async fn publish_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &jj_server_common::op_store::View,
+        op_id: &[u8],
+        op: &jj_server_common::op_store::Operation,
+        old_op_head_ids: &[Vec<u8>],
+        require_dependencies_exist: bool,
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .publish_operation_for_project(
+                repo_id,
+                expected_project_id,
+                view_id,
+                view,
+                op_id,
+                op,
+                old_op_head_ids,
+                require_dependencies_exist,
+            )
+            .await
+    }
+    async fn compare_and_swap_op_heads(
+        &self,
+        repo_id: &str,
+        expected_old_ids: &[Vec<u8>],
+        new_id: &[u8],
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .compare_and_swap_op_heads(repo_id, expected_old_ids, new_id)
+            .await
+    }
+    async fn update_op_heads_cas_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        expected_exact_heads: &[Vec<u8>],
+        new_head_id: &[u8],
+        require_op_exists: bool,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .update_op_heads_cas_for_project(
+                repo_id,
+                expected_project_id,
+                expected_exact_heads,
+                new_head_id,
+                require_op_exists,
+            )
+            .await
+    }
+    async fn get_workspace(
+        &self,
+        repo_id: &str,
+        workspace_name: &str,
+    ) -> crate::store::StoreResult<Option<jj_server_common::workspace::WorkspaceState>> {
+        self.inner.get_workspace(repo_id, workspace_name).await
+    }
+    async fn get_repo_project_and_workspace(
+        &self,
+        repo_id: &str,
+        workspace_name: &str,
+    ) -> crate::store::StoreResult<
+        Option<(String, Option<jj_server_common::workspace::WorkspaceState>)>,
+    > {
+        self.inner
+            .get_repo_project_and_workspace(repo_id, workspace_name)
+            .await
+    }
+    async fn put_workspace_cas(
+        &self,
+        workspace: &jj_server_common::workspace::WorkspaceState,
+        expected_operation_id: Option<&[u8]>,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_workspace_cas(workspace, expected_operation_id)
+            .await
+    }
+    async fn put_workspace_cas_for_project(
+        &self,
+        expected_project_id: &str,
+        workspace: &jj_server_common::workspace::WorkspaceState,
+        expected_operation_id: Option<&[u8]>,
+        require_operation_exists: bool,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_workspace_cas_for_project(
+                expected_project_id,
+                workspace,
+                expected_operation_id,
+                require_operation_exists,
+            )
+            .await
+    }
+    async fn list_workspaces(
+        &self,
+        repo_id: &str,
+    ) -> crate::store::StoreResult<Vec<jj_server_common::workspace::WorkspaceState>> {
+        self.inner.list_workspaces(repo_id).await
+    }
+    async fn list_workspaces_page_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        after_workspace_name: Option<&str>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> crate::store::StoreResult<(Vec<jj_server_common::workspace::WorkspaceState>, bool)> {
+        self.inner
+            .list_workspaces_page_for_project(
+                repo_id,
+                expected_project_id,
+                after_workspace_name,
+                limit,
+                max_bytes,
+            )
+            .await
+    }
+    async fn delete_workspace(
+        &self,
+        repo_id: &str,
+        workspace_name: &str,
+    ) -> crate::store::StoreResult<bool> {
+        self.inner.delete_workspace(repo_id, workspace_name).await
+    }
+    async fn delete_workspace_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        workspace_name: &str,
+    ) -> crate::store::StoreResult<bool> {
+        self.inner
+            .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+            .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repo_cache_shared_store_reads_do_not_inherit_short_waiter_deadline() {
+    use std::time::{Duration, Instant};
+
+    use jj_lib::backend::{CopyId, TreeValue};
+    use jj_lib::merged_tree::MergedTree;
+    use jj_lib::merged_tree_builder::MergedTreeBuilder;
+    use jj_lib::repo::Repo as _;
+    use jj_lib::repo_path::{RepoPath, RepoPathBuf};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite = SqliteMetadataStore::open(&dir.path().join("meta.db")).unwrap();
+    let meta = Arc::new(GatedSqliteMeta {
+        inner: sqlite,
+        commit_gate: SilentReadGate::new(),
+        tree_gate: SilentReadGate::new(),
+    });
+    let blobs = Arc::new(crate::store::MemoryBlobStore::new());
+    let store = Arc::new(CompositeStore::new(meta.clone(), blobs));
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            index_dir: Some(dir.path().join("idx")),
+            repo_cache_entries: 16,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let project = unique("proj-cached-dl");
+    let repo = unique("repo-cached-dl");
+    store.register_project(&project, None).await.unwrap();
+
+    svc.open_workspace(Request::new(OpenWorkspaceRequest {
+        project_id: project.clone(),
+        repo_id: repo.clone(),
+        name: "default".into(),
+        base_commit_id: String::new(),
+    }))
+    .await
+    .unwrap();
+
+    let ctx = svc
+        .read_context(None, &repo, "cached store deadline isolation check")
+        .await
+        .unwrap();
+
+    let (commit_id, tree_id) = {
+        let base = ctx.load_at_single_head().await.unwrap();
+        let mut tx = base.start_transaction();
+        let jj_store = tx.repo().store().clone();
+        let root_id = jj_store.root_commit_id().clone();
+        let path = RepoPath::from_internal_string("hello.txt").unwrap();
+        let file_id = jj_store
+            .write_file(path, &mut &b"hello world\n"[..])
+            .await
+            .unwrap();
+        let mut builder = MergedTreeBuilder::new(MergedTree::resolved(
+            jj_store.clone(),
+            jj_store.empty_tree_id().clone(),
+        ));
+        builder.set_or_remove(
+            path.to_owned(),
+            Some(TreeValue::File {
+                id: file_id,
+                executable: false,
+                copy_id: CopyId::placeholder(),
+            }),
+        );
+        let tree = builder.write_tree().await.unwrap();
+        let tree_id = tree.tree_ids().as_resolved().unwrap().clone();
+        let commit = tx
+            .repo_mut()
+            .new_commit(vec![root_id], tree)
+            .set_description("seed commit with file")
+            .write()
+            .await
+            .unwrap();
+        let cid = commit.id().clone();
+        tx.commit("seed commit").await.unwrap();
+        (cid, tree_id)
+    };
+
+    let repo_a = ctx.load_single_head_readonly().await.unwrap();
+    let repo_b = ctx.load_single_head_readonly().await.unwrap();
+    assert!(Arc::ptr_eq(&repo_a, &repo_b));
+    assert!(ctx.repo_cache.hits() >= 1);
+    assert_ne!(tree_id, *repo_a.store().empty_tree_id());
+
+    let long_deadline = Instant::now() + Duration::from_secs(30);
+    let expired_deadline = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+
+    // 1) Deterministic handoff for read_commit: starter with long deadline parks in
+    //    GatedSqliteMeta::get_commit, then an expired-deadline waiter joins CachedLoader and
+    //    polls the shared future into SqliteMetadataStore::get_commit.
+    repo_a.store().clear_caches();
+    meta.commit_gate.arm();
+    let mut commit_long = Box::pin(crate::resilience::with_rpc_deadline(
+        Some(long_deadline),
+        repo_a.store().get_commit_async(&commit_id),
+    ));
+    {
+        let entered = meta.commit_gate.entered.notified();
+        tokio::pin!(entered);
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut commit_long => panic!("expected commit read to pause at gate, got {res:?}"),
+        }
+    }
+    meta.commit_gate.release_silently();
+    let waiter_commit = crate::resilience::with_rpc_deadline(
+        Some(expired_deadline),
+        repo_b.store().get_commit_async(&commit_id),
+    )
+    .await;
+    let starter_commit = commit_long
+        .await
+        .expect("long-deadline starter must not fail with DEADLINE_EXCEEDED from waiter poll");
+    assert_eq!(starter_commit.id(), &commit_id);
+    assert_eq!(
+        waiter_commit
+            .expect("detached cached commit read must not fail under expired waiter deadline")
+            .id(),
+        &commit_id
+    );
+
+    // 2) Deterministic handoff for read_tree: same check for tree_cache CachedLoader.
+    repo_a.store().clear_caches();
+    meta.tree_gate.arm();
+    let mut tree_long = Box::pin(crate::resilience::with_rpc_deadline(
+        Some(long_deadline),
+        repo_a.store().get_tree(RepoPathBuf::root(), &tree_id),
+    ));
+    {
+        let entered = meta.tree_gate.entered.notified();
+        tokio::pin!(entered);
+        tokio::select! {
+            biased;
+            () = &mut entered => {}
+            res = &mut tree_long => panic!("expected tree read to pause at gate, got {res:?}"),
+        }
+    }
+    meta.tree_gate.release_silently();
+    let waiter_tree = crate::resilience::with_rpc_deadline(
+        Some(expired_deadline),
+        repo_b.store().get_tree(RepoPathBuf::root(), &tree_id),
+    )
+    .await;
+    let starter_tree = tree_long
+        .await
+        .expect("long-deadline tree starter must not fail with DEADLINE_EXCEEDED from waiter poll");
+    assert_eq!(starter_tree.id(), &tree_id);
+    assert_eq!(
+        waiter_tree
+            .expect("detached cached tree read must not fail under expired waiter deadline")
+            .id(),
+        &tree_id
+    );
+
+    // 3) Concurrent run_jj_blocking callers: a short-deadline waiter still times out cleanly
+    //    via run_jj_blocking's own deadline guard while the long-deadline caller succeeds once
+    //    storage finishes.
+    for test_tree in [false, true] {
+        repo_a.store().clear_caches();
+        let gate = if test_tree {
+            &meta.tree_gate
+        } else {
+            &meta.commit_gate
+        };
+        gate.arm();
+
+        let ctx_long = ctx.clone();
+        let commit_id_long = commit_id.clone();
+        let tree_id_long = tree_id.clone();
+        let long_task = tokio::spawn(crate::resilience::with_rpc_deadline(
+            Some(Instant::now() + Duration::from_secs(30)),
+            super::engine::run_jj_blocking(move || async move {
+                let r = ctx_long.load_single_head_readonly().await?;
+                if test_tree {
+                    let t = r
+                        .store()
+                        .get_tree(RepoPathBuf::root(), &tree_id_long)
+                        .await
+                        .map_err(|e| super::engine::backend_status("read tree", e))?;
+                    assert_eq!(t.id(), &tree_id_long);
+                } else {
+                    let c = r
+                        .store()
+                        .get_commit_async(&commit_id_long)
+                        .await
+                        .map_err(|e| super::engine::backend_status("read commit", e))?;
+                    assert_eq!(c.id(), &commit_id_long);
+                }
+                Ok(())
+            }),
+        ));
+
+        gate.entered.notified().await;
+
+        let ctx_short = ctx.clone();
+        let commit_id_short = commit_id.clone();
+        let tree_id_short = tree_id.clone();
+        let short_err = crate::resilience::with_rpc_deadline(
+            Some(Instant::now() + Duration::from_millis(40)),
+            super::engine::run_jj_blocking(move || async move {
+                let r = ctx_short.load_single_head_readonly().await?;
+                if test_tree {
+                    r.store()
+                        .get_tree(RepoPathBuf::root(), &tree_id_short)
+                        .await
+                        .map_err(|e| super::engine::backend_status("read tree", e))?;
+                } else {
+                    r.store()
+                        .get_commit_async(&commit_id_short)
+                        .await
+                        .map_err(|e| super::engine::backend_status("read commit", e))?;
+                }
+                Ok(())
+            }),
+        )
+        .await
+        .expect_err("short-deadline waiter must still time out via run_jj_blocking");
+        assert_eq!(short_err.code(), tonic::Code::DeadlineExceeded);
+
+        gate.release_and_wake();
+        long_task
+            .await
+            .unwrap()
+            .expect("long-deadline caller must succeed after short-deadline waiter expires");
+    }
+
+    // 4) Uncached RepoCache (repo_cache_entries == 0) keeps direct RPC_DEADLINE propagation.
+    let uncached_svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            index_dir: Some(dir.path().join("idx-uncached")),
+            repo_cache_entries: 0,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let uncached_ctx = uncached_svc
+        .read_context(None, &repo, "uncached deadline propagation check")
+        .await
+        .unwrap();
+    let uncached_repo = uncached_ctx.load_single_head_readonly().await.unwrap();
+    uncached_repo.store().clear_caches();
+    let uncached_err = crate::resilience::with_rpc_deadline(
+        Some(expired_deadline),
+        uncached_repo.store().get_commit_async(&commit_id),
+    )
+    .await
+    .expect_err("uncached store must still propagate RPC_DEADLINE into storage");
+    assert_eq!(
+        super::engine::backend_status("uncached read commit", uncached_err).code(),
+        tonic::Code::DeadlineExceeded
     );
 }

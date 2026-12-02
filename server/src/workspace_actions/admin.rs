@@ -26,7 +26,6 @@ use jj_server_common::v1::{
 };
 
 use super::Inner;
-use super::engine::repo_index_dir;
 use crate::backend::validate_identifier;
 
 /// `jj_server.v1.Admin` implementation sharing caches with [`super::JjServerWorkspacesService`].
@@ -99,35 +98,58 @@ impl Admin for JjServerAdminService {
             validate_identifier(project_id, "project_id")?;
             Some(project_id)
         };
-
         let delete_res: Result<
-            (bool, Option<String>, tokio::sync::OwnedMutexGuard<()>),
+            (bool, Vec<String>, tokio::sync::OwnedMutexGuard<()>),
             tonic::Status,
         > = async {
             store.ensure_repo_write_authorized(repo_id)?;
             if let Some(pid) = expected_project {
                 store.check_project_access(pid)?;
             }
-            let guard = self.inner.repo_write_locks.lock_repo_write(repo_id).await?;
-            let bound_project = match expected_project {
-                Some(pid) => Some(pid.to_string()),
-                None => match store
-                    .resolve_repo_project(repo_id, "deleting a repository")
-                    .await
-                {
-                    Ok(pid) => Some(pid),
-                    Err(crate::store::StoreError::RepoNotFound { .. }) => None,
-                    Err(err) => return Err(err.into()),
-                },
+            // Resolve the project (and check ProjectAccessPolicy) before taking the repo write mutex.
+            let pre_lock_project = match store
+                .resolve_repo_project(repo_id, "deleting a repository")
+                .await
+            {
+                Ok(pid) => Some(pid),
+                Err(crate::store::StoreError::RepoNotFound { .. }) => None,
+                Err(err) => return Err(err.into()),
             };
+            let guard = self.inner.repo_write_locks.lock_repo_write(repo_id).await?;
+            // Re-resolve under the lock in case the repository was rebound while waiting.
+            let post_lock_project = match store
+                .resolve_repo_project(repo_id, "deleting a repository")
+                .await
+            {
+                Ok(pid) => Some(pid),
+                Err(crate::store::StoreError::RepoNotFound { .. }) => None,
+                Err(err) => return Err(err.into()),
+            };
+            let mut candidate_projects = Vec::new();
+            for pid in post_lock_project
+                .into_iter()
+                .chain(pre_lock_project)
+                .chain(expected_project.map(str::to_string))
+            {
+                if !candidate_projects.iter().any(|p| p == &pid) {
+                    candidate_projects.push(pid);
+                }
+            }
             let deleted = store.delete_repository(repo_id, expected_project).await?;
-            Ok((deleted, bound_project, guard))
+            Ok((deleted, candidate_projects, guard))
         }
         .await;
 
-        let (deleted, bound_project, _guard) = match delete_res {
+        let (deleted, candidate_projects, guard) = match delete_res {
             Ok(outcome) => outcome,
             Err(status) => {
+                if status.code() == tonic::Code::FailedPrecondition
+                    && let Some(expected) = expected_project
+                {
+                    self.inner
+                        .repo_cache
+                        .invalidate_repo_projects(repo_id, &[expected]);
+                }
                 tracing::warn!(
                     target: "audit",
                     event = "delete_repository_rejected",
@@ -145,6 +167,19 @@ impl Admin for JjServerAdminService {
             }
         };
 
+        self.inner
+            .cleanup_deleted_repo_locked(
+                &guard,
+                repo_id,
+                deleted,
+                expected_project,
+                &candidate_projects,
+            )
+            .await;
+        if deleted {
+            self.inner.metrics.record_repository_deleted(repo_id);
+        }
+        drop(guard);
         tracing::warn!(
             target: "audit",
             event = "delete_repository",
@@ -157,14 +192,6 @@ impl Admin for JjServerAdminService {
             existed = deleted,
             "Repository deleted"
         );
-        if deleted {
-            if let Some(bound) = bound_project {
-                let dir = repo_index_dir(&self.inner.index_dir, &bound, repo_id);
-                let _ = tokio::fs::remove_dir_all(dir).await;
-            }
-            self.inner.metrics.record_repository_deleted(repo_id);
-        }
-        drop(_guard);
         Ok(tonic::Response::new(DeleteRepositoryResponse { deleted }))
     }
 

@@ -148,6 +148,7 @@ pub struct ServerBackend {
     repo_id: String,
     project_id: OnceLock<String>,
     actor_identity: Option<CallerIdentity>,
+    detached_cached_read_deadline: bool,
     root_commit_id: CommitId,
     root_change_id: ChangeId,
     empty_tree_id: TreeId,
@@ -169,6 +170,7 @@ impl ServerBackend {
             repo_id,
             project_id: OnceLock::new(),
             actor_identity: None,
+            detached_cached_read_deadline: false,
             root_commit_id: CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES),
             root_change_id: ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES),
             empty_tree_id: TreeId::from_hex(jj_server_common::EMPTY_TREE_ID_HEX),
@@ -183,6 +185,7 @@ impl ServerBackend {
             repo_id,
             project_id: cell,
             actor_identity: None,
+            detached_cached_read_deadline: false,
             root_commit_id: CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES),
             root_change_id: ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES),
             empty_tree_id: TreeId::from_hex(jj_server_common::EMPTY_TREE_ID_HEX),
@@ -195,6 +198,25 @@ impl ServerBackend {
     pub fn with_actor_identity(mut self, identity: Option<CallerIdentity>) -> Self {
         self.actor_identity = identity;
         self
+    }
+
+    /// Detaches `RPC_DEADLINE` from `CachedLoader`-backed reads (`read_commit` and `read_tree`)
+    /// so a `jj_lib::store::Store` shared across cached `ReadonlyRepo` handles cannot fail one
+    /// caller with a concurrent waiter's shorter deadline.
+    pub fn with_detached_cached_read_deadline(mut self, detached: bool) -> Self {
+        self.detached_cached_read_deadline = detached;
+        self
+    }
+
+    async fn run_cached_read<T, Fut>(&self, fut: Fut) -> T
+    where
+        Fut: std::future::Future<Output = T>,
+    {
+        if self.detached_cached_read_deadline {
+            crate::resilience::with_rpc_deadline(None, fut).await
+        } else {
+            fut.await
+        }
     }
 
     async fn resolve_project_id(&self, action: &str) -> BackendResult<&str> {
@@ -401,19 +423,22 @@ impl Backend for ServerBackend {
             return Ok(Tree::from_sorted_entries(vec![]));
         }
 
-        let project_id = self.resolve_project_id("reading trees").await?;
         let proto_entries = self
-            .store
-            .get_tree(project_id, id.as_bytes())
-            .await
-            .map_err(|e| match e {
-                StoreError::ObjectNotFound { .. } => BackendError::ObjectNotFound {
-                    object_type: "tree".into(),
-                    hash: id.hex(),
-                    source: Some(e.into()),
-                },
-                other => BackendError::Other(other.into()),
-            })?;
+            .run_cached_read(async {
+                let project_id = self.resolve_project_id("reading trees").await?;
+                self.store
+                    .get_tree(project_id, id.as_bytes())
+                    .await
+                    .map_err(|e| match e {
+                        StoreError::ObjectNotFound { .. } => BackendError::ObjectNotFound {
+                            object_type: "tree".into(),
+                            hash: id.hex(),
+                            source: Some(e.into()),
+                        },
+                        other => BackendError::Other(other.into()),
+                    })
+            })
+            .await?;
 
         let mut jj_entries = Vec::with_capacity(proto_entries.len());
         for entry in proto_entries {
@@ -460,19 +485,22 @@ impl Backend for ServerBackend {
             ));
         }
 
-        let project_id = self.resolve_project_id("reading commits").await?;
         let mut proto_commit = self
-            .store
-            .get_commit(project_id, id.as_bytes())
-            .await
-            .map_err(|e| match e {
-                StoreError::ObjectNotFound { .. } => BackendError::ObjectNotFound {
-                    object_type: "commit".into(),
-                    hash: id.hex(),
-                    source: Some(e.into()),
-                },
-                other => BackendError::Other(other.into()),
-            })?;
+            .run_cached_read(async {
+                let project_id = self.resolve_project_id("reading commits").await?;
+                self.store
+                    .get_commit(project_id, id.as_bytes())
+                    .await
+                    .map_err(|e| match e {
+                        StoreError::ObjectNotFound { .. } => BackendError::ObjectNotFound {
+                            object_type: "commit".into(),
+                            hash: id.hex(),
+                            source: Some(e.into()),
+                        },
+                        other => BackendError::Other(other.into()),
+                    })
+            })
+            .await?;
         validate_stored_commit(id, &mut proto_commit).map_err(|e| BackendError::Other(e.into()))?;
         commit_from_proto(proto_commit)
     }
