@@ -1384,6 +1384,25 @@ fn pg_statement_timeout_ms_clamps_submillisecond_and_upper_bounds() {
 }
 
 #[test]
+fn should_tighten_statement_timeout_skips_near_session_default() {
+    let threshold = SESSION_STATEMENT_TIMEOUT - STATEMENT_TIMEOUT_SLACK;
+    assert!(should_tighten_statement_timeout(Duration::ZERO));
+    assert!(should_tighten_statement_timeout(Duration::from_millis(1)));
+    assert!(should_tighten_statement_timeout(
+        threshold - Duration::from_millis(1)
+    ));
+    assert!(!should_tighten_statement_timeout(threshold));
+    assert!(!should_tighten_statement_timeout(
+        SESSION_STATEMENT_TIMEOUT - Duration::from_millis(10)
+    ));
+    assert!(!should_tighten_statement_timeout(SESSION_STATEMENT_TIMEOUT));
+    assert!(!should_tighten_statement_timeout(
+        SESSION_STATEMENT_TIMEOUT + Duration::from_secs(30)
+    ));
+    assert!(!should_tighten_statement_timeout(Duration::MAX));
+}
+
+#[test]
 fn classify_query_canceled_distinguishes_rpc_deadline_from_session_timeout_and_operator_cancel() {
     // Session default 60s `statement_timeout` without an expired RPC deadline or tightened local
     // RPC timeout stays retryable `Unavailable`.

@@ -43,8 +43,14 @@ pub(super) const POOL_RECYCLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default per-connection `statement_timeout` applied via `post_create` (`60s`). Per-transaction
 /// `SET LOCAL statement_timeout` tightens below this cap when an active RPC deadline is shorter
-/// and never loosens past it.
+/// than `SESSION_STATEMENT_TIMEOUT - STATEMENT_TIMEOUT_SLACK` and never loosens past it.
 pub(super) const SESSION_STATEMENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Slack window below [`SESSION_STATEMENT_TIMEOUT`] within which `SET LOCAL statement_timeout`
+/// is skipped. Default 60s RPC deadlines arrive at a transaction with ~59.99s remaining;
+/// skipping `SET LOCAL` within this window eliminates a per-transaction round trip while
+/// `tokio::time::timeout` still enforces the exact RPC deadline client-side.
+pub(super) const STATEMENT_TIMEOUT_SLACK: Duration = Duration::from_secs(5);
 
 /// Session-level timeout defaults applied to every newly created pooled connection so stuck
 /// statements, `FOR NO KEY UPDATE` lock waits, and idle-in-transaction sessions cannot pin
@@ -329,15 +335,23 @@ pub(super) fn pg_statement_timeout_ms(remaining: Duration) -> u64 {
     }
 }
 
-/// Tightens `SET LOCAL statement_timeout` for the active transaction when `remaining` is shorter
-/// than [`SESSION_STATEMENT_TIMEOUT`]. Returns `Ok(true)` when a tighter local timeout was applied
-/// (automatically reverted to the 60s session default on commit or rollback), or `Ok(false)` when
-/// the session default already bounds the statement strictly tighter.
+/// Returns `true` when `remaining` is materially tighter than [`SESSION_STATEMENT_TIMEOUT`]
+/// (beyond [`STATEMENT_TIMEOUT_SLACK`]) and warrants a per-transaction
+/// `SET LOCAL statement_timeout` round trip.
+pub(super) fn should_tighten_statement_timeout(remaining: Duration) -> bool {
+    remaining.saturating_add(STATEMENT_TIMEOUT_SLACK) < SESSION_STATEMENT_TIMEOUT
+}
+
+/// Tightens `SET LOCAL statement_timeout` for the active transaction when `remaining` is
+/// materially shorter than [`SESSION_STATEMENT_TIMEOUT`]. Returns `Ok(true)` when a tighter
+/// local timeout was applied (automatically reverted to the 60s session default on commit or
+/// rollback), or `Ok(false)` when the session default is already within
+/// [`STATEMENT_TIMEOUT_SLACK`] (or tighter).
 pub(super) async fn apply_tx_statement_timeout(
     tx: &Transaction<'_>,
     remaining: Duration,
 ) -> Result<bool, tokio_postgres::Error> {
-    if remaining >= SESSION_STATEMENT_TIMEOUT {
+    if !should_tighten_statement_timeout(remaining) {
         return Ok(false);
     }
     let timeout_ms = pg_statement_timeout_ms(remaining);
@@ -445,9 +459,10 @@ impl PostgresMetadataStore {
                                         );
                                     }
                                     Some(rem) => {
-                                        let tightened = rem < SESSION_STATEMENT_TIMEOUT;
+                                        let mut tightened = false;
                                         let exec_fut = async {
-                                            let _ = apply_tx_statement_timeout(&tx, rem).await?;
+                                            tightened =
+                                                apply_tx_statement_timeout(&tx, rem).await?;
                                             op(&tx).await
                                         };
                                         match tokio::time::timeout(rem, exec_fut).await {
