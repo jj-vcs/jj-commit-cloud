@@ -20,7 +20,6 @@ REPO_ROOT="$(cd "$TOFU_DIR/../../.." && pwd)"
 
 PROJECT=""
 REGION=""            # empty: the setup's region, or europe-west3 for a new setup
-ZONE=""              # empty: the VM's zone, or the first zone of the region for a new VM
 PREFIX="jj-cc"
 ASSUME_YES=false
 DEFAULT_REGION="europe-west3"
@@ -54,6 +53,15 @@ check_tools() {
   gcloud auth application-default print-access-token >/dev/null 2>&1 \
     || die "OpenTofu needs Application Default Credentials: run 'gcloud auth application-default login'"
 }
+
+check_k8s_tools() {
+  command -v kubectl >/dev/null \
+    || die "needs kubectl on PATH (e.g. 'gcloud components install kubectl')"
+  command -v gke-gcloud-auth-plugin >/dev/null \
+    || die "needs gke-gcloud-auth-plugin on PATH (e.g. 'gcloud components install gke-gcloud-auth-plugin')"
+}
+
+kube_context() { echo "gke_${PROJECT}_${REGION}_${PREFIX}"; }
 
 state_bucket() { echo "gs://${PROJECT}-${PREFIX}-tofu-state"; }
 
@@ -101,8 +109,7 @@ token_readers_in_state() {
 
 # Variables every plan, apply and destroy needs. Callers append to TOFU_VARS.
 set_tofu_vars() {
-  TOFU_VARS=(-var "project=$PROJECT" -var "region=$REGION" -var "name_prefix=$PREFIX"
-    -var "zone=$ZONE")
+  TOFU_VARS=(-var "project=$PROJECT" -var "region=$REGION" -var "name_prefix=$PREFIX")
 }
 
 # The gcloud account running this script, as an IAM member ("user:..." or "serviceAccount:...").

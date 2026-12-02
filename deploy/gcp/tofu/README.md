@@ -1,4 +1,4 @@
-# Try jj-commit-cloud on Google Cloud
+# Try jj-commit-cloud on Google Cloud (GKE Autopilot)
 
 ## Summary
 
@@ -9,16 +9,17 @@ deploy/gcp/tofu/up.sh --project YOUR_PROJECT --yes
 deploy/gcp/tofu/down.sh --project YOUR_PROJECT
 ```
 
-The server, jj-cc-server, runs on a Compute Engine VM with no public IP. Repository metadata (commits, trees, operations, views) lives in [Cloud Spanner](https://cloud.google.com/spanner) and file contents live in [Cloud Storage](https://cloud.google.com/storage). You reach the server through an Identity-Aware Proxy (IAP) tunnel with a bearer token, using a jj client you build from this repository.
+The server, jj-cc-server, runs as a stateless Kubernetes `Deployment` (default 2 replicas) on a regional [GKE Autopilot](https://cloud.google.com/kubernetes-engine/docs/concepts/autopilot-overview) cluster with private nodes. Repository metadata (commits, trees, operations, views) lives in [Cloud Spanner](https://cloud.google.com/spanner) and file contents live in [Cloud Storage](https://cloud.google.com/storage). Pods authenticate to Spanner and Cloud Storage via Workload Identity, mount the bearer token from Secret Manager through GKE's managed Secret Manager CSI add-on (`secrets-store-gke.csi.k8s.io`), and serve behind a private `ClusterIP` service reached via `kubectl port-forward`.
 
 This page covers the setup, a smoke test that checks it end to end, hands-on scenarios, and what the setup can and cannot do today. You pay for the resources while they exist ([Costs](#costs)).
 
 ## Before You Start
 
 * A Google Cloud project with billing enabled, and an account that can create resources and grant IAM roles in it, such as a project Owner.
-* A free quota of 2 vCPUs in the region (default `europe-west3`; choose another with `--region` on the first run).
+* Sufficient vCPU and IP quota in the region (default `europe-west3`; choose another with `--region` on the first run) for a regional GKE Autopilot cluster and its pods.
 * On your machine:
   * the [gcloud CLI](https://cloud.google.com/sdk/docs/install), signed in twice: `gcloud auth login` for gcloud, and `gcloud auth application-default login` for OpenTofu;
+  * `kubectl` and `gke-gcloud-auth-plugin` (`gcloud components install kubectl gke-gcloud-auth-plugin`);
   * [OpenTofu](https://opentofu.org/docs/intro/install/) 1.6 or later, or Terraform 1.5 or later;
   * a stable Rust toolchain from [rustup](https://rustup.rs) (this repository's [rust-toolchain.toml](../../../rust-toolchain.toml) selects it) and a C compiler (`sudo apt-get install build-essential` on Debian and Ubuntu);
   * bash 4.4 or later (macOS ships 3.2: `brew install bash`), `git` and `openssl`.
@@ -48,33 +49,33 @@ export PATH="$PWD/target/release:$PATH"
 deploy/gcp/tofu/up.sh --project YOUR_PROJECT --yes
 ```
 
-The first run takes 10 to 15 minutes, most of it building the server image (7 to 11 minutes in test runs). `up.sh` does six things. Running it again changes only what differs, reuses an image built earlier, and restarts the VM if its server is not running:
+The first run takes roughly 20 minutes: GKE Autopilot cluster creation (~6–10 minutes), building the server image with Cloud Build (~7–11 minutes), and Autopilot node auto-provisioning for the first pods (~2–4 minutes). `up.sh` does five things. Running it again changes only what differs, reuses the cluster and an image built earlier, and performs a rolling update when `--image`, `--rebuild`, or `--replicas` changes:
 
 1. Enables the Service Usage, Resource Manager and Compute Engine APIs, and creates a versioned bucket `gs://YOUR_PROJECT-jj-cc-tofu-state` for the OpenTofu state, in the setup's region. Later runs read the region from this bucket, so they need only `--project` (and `--prefix`, if you set one).
-2. Applies the OpenTofu code (table below). The VM goes in the first zone of the region that is up, unless `--zone` names one.
+2. Applies the OpenTofu code (table below), creating the VPC-native subnet, Spanner instance/database, buckets, Artifact Registry repository, service accounts/IAM bindings, Secret Manager secret, and regional GKE Autopilot cluster.
 3. Creates the Spanner tables from [server/sql/spanner_schema.sql](../../../server/sql/spanner_schema.sql).
-4. Generates the bearer token with `openssl rand -hex 32` and stores it in Secret Manager, readable by the server and by everyone who has run `up.sh` for this setup. The token never enters OpenTofu state.
-5. Builds the server image from this checkout with Cloud Build ([build-image.sh](build-image.sh)), unless an image is deployed or built already, or `--image` names one. `--image` takes only images in the setup's own repository (`REGION-docker.pkg.dev/YOUR_PROJECT/jj-cc`), the only one the server may pull from. `--rebuild` builds again; the repository keeps the 3 newest images.
-6. Creates the VM with that image and waits until its startup script reports that the server is running.
+4. Generates the bearer token with `openssl rand -hex 32` and stores it in Secret Manager, readable by the server's Kubernetes ServiceAccount (via Workload Identity Federation and the GKE Secret Manager CSI add-on) and by everyone who has run `up.sh` for this setup. The token never enters OpenTofu state or Kubernetes etcd.
+5. Builds the server image from this checkout with Cloud Build ([build-image.sh](build-image.sh)) unless an image is already deployed/built or `--image` names one, renders [k8s.yaml.tmpl](k8s.yaml.tmpl), applies it with `kubectl`, and waits for `kubectl rollout status`. `--image` takes only images in the setup's own repository (`REGION-docker.pkg.dev/YOUR_PROJECT/jj-cc`), the only one the cluster's node service account may pull from. `--rebuild` builds again; the repository keeps the 3 newest images.
 
 | File | Contents |
 | --- | --- |
 | [apis.tf](apis.tf) | Google APIs the setup uses |
-| [network.tf](network.tf) | VPC, subnet with Private Google Access, IAP-only firewall rule |
+| [network.tf](network.tf) | VPC and VPC-native subnet with Private Google Access and Pod/Service secondary ranges |
 | [spanner.tf](spanner.tf) | Spanner instance and database |
 | [storage.tf](storage.tf) | Blob bucket, build bucket, image repository |
-| [accounts.tf](accounts.tf) | Server and build service accounts, token secret, every IAM grant |
-| [server.tf](server.tf) | The VM and its [startup script](startup.sh.tftpl) |
+| [accounts.tf](accounts.tf) | Server, GKE node, and build service accounts, token secret, Workload Identity and IAM grants |
+| [cluster.tf](cluster.tf) | Regional GKE Autopilot cluster with private nodes and managed Secret Manager CSI add-on |
+| [k8s.yaml.tmpl](k8s.yaml.tmpl) | Kubernetes Namespace, ServiceAccount, SecretProviderClass, Deployment, and ClusterIP Service |
 
-All names start with `--prefix` (default `jj-cc`), so several setups can share a project. The commands on this page use the default names, such as `jj-cc-server` and `jj-cc-auth-token`; `up.sh` prints the ones for your setup. `up.sh --help` lists the other options.
+All names (including the Kubernetes namespace) start with `--prefix` (default `jj-cc`), so several setups can share a project. The commands on this page use the default names, such as cluster/namespace `jj-cc` and secret `jj-cc-auth-token`; `up.sh` prints the ones for your setup. `up.sh --help` lists the other options.
 
 ## Connect
 
-Open the tunnel in one terminal and leave it running (`up.sh` prints this command with your zone):
+`up.sh` already configures `kubectl` on the machine that ran it. Open a port-forward in one terminal and leave it running (`up.sh` prints the exact command for your project and region):
 
 ```bash
-gcloud compute start-iap-tunnel jj-cc-server 8080 --local-host-port=127.0.0.1:8080 \
-  --zone=europe-west3-a --project=YOUR_PROJECT
+kubectl --context=gke_YOUR_PROJECT_europe-west3_jj-cc --namespace=jj-cc \
+  port-forward service/jj-cc-server 8080:8080 --address=127.0.0.1
 ```
 
 In a second terminal, give the client the server address and token:
@@ -87,13 +88,14 @@ export JJ_CC_USE_DAEMON=0
 
 `JJ_CC_USE_DAEMON=0` connects jj directly to the server; [Share a Local Cache](#share-a-local-cache-between-two-clients) turns the cache on.
 
-To let a teammate read the token, run `up.sh` once more with `--token-reader user:THEIR_EMAIL` (repeatable); earlier readers keep their access. To open the tunnel they also need, in the project, the IAP-secured Tunnel User role and permission to view the VM (such as Compute Viewer).
+To let a teammate read the token, run `up.sh` once more with `--token-reader user:THEIR_EMAIL` (repeatable); earlier readers keep their access. To run `kubectl port-forward`, they also need permission to fetch cluster credentials (`roles/container.clusterViewer`) and Kubernetes RBAC for `pods/portforward` in the setup's namespace.
 
-To replace the token, add a new version and restart the VM, which reads the token when it boots:
+To replace the token, add a new Secret Manager version and trigger a rolling restart so pods mount the new version:
 
 ```bash
 openssl rand -hex 32 | gcloud secrets versions add jj-cc-auth-token --project=YOUR_PROJECT --data-file=-
-gcloud compute instances reset jj-cc-server --zone=ZONE --project=YOUR_PROJECT
+kubectl --context=gke_YOUR_PROJECT_europe-west3_jj-cc --namespace=jj-cc \
+  rollout restart deployment/jj-cc-server
 ```
 
 ## Check That It Works: the Smoke Test
@@ -102,7 +104,7 @@ gcloud compute instances reset jj-cc-server --zone=ZONE --project=YOUR_PROJECT
 cargo xtask smoke --server "$SERVER" --jj-bin target/release/jj
 ```
 
-The smoke test creates a new repository on the server and runs six steps against it, printing one line per step and `Smoke verification PASSED` at the end (about 30 seconds through the tunnel in a test run):
+The smoke test creates a new repository on the server and runs six steps against it, printing one line per step and `Smoke verification PASSED` at the end:
 
 1. Creates the repository and a workspace.
 2. Commits a first version of a small project.
@@ -142,7 +144,7 @@ jj cc clone --server "$SERVER" jj-main ~/cc/jj-ws
 jj -R ~/cc/jj-ws log -r 'main | main-'
 ```
 
-Every local branch becomes a bookmark, commit ids stay the Git SHA-1s, and change ids are derived from them, so importing the same repository twice gives the same ids. Symlinks are kept, and submodules are kept as Git submodule entries. For jj's own repository (about 12,400 commits) the import took 33 minutes with the client on a VM in the same region as the server, in a separate test. Expect it to take longer through the tunnel: the importer uploads one object per request.
+Every local branch becomes a bookmark, commit ids stay the Git SHA-1s, and change ids are derived from them, so importing the same repository twice gives the same ids. Symlinks are kept, and submodules are kept as Git submodule entries. Note that `import-git` and `export-git` send one object per request and can take tens of minutes on large repos; if `kubectl port-forward` drops mid-run, restart it (for long-lived team use, front the `Service` with a TLS-terminating GKE Gateway or Ingress).
 
 To get a Git repository back:
 
@@ -150,8 +152,6 @@ To get a Git repository back:
 jj cc export-git --server "$SERVER" --repo-id jj-main --git-dir ~/cc/jj-export --bare
 git -C ~/cc/jj-export log --oneline -3 main
 ```
-
-The export reads one object per request as well: for the same repository it took about 1.5 hours in the same test.
 
 ### Share a Local Cache Between Two Clients
 
@@ -168,7 +168,7 @@ jj cc daemon stop
 export JJ_CC_USE_DAEMON=0
 ```
 
-For jj's repository, the first clone took about 60 seconds through the tunnel and the second about 5 seconds. The daemon listens on a Unix socket under `$XDG_RUNTIME_DIR`; if that path is longer than about 100 characters the daemon cannot start and jj connects to the server directly.
+The daemon listens on a Unix socket under `$XDG_RUNTIME_DIR`; if that path is longer than about 100 characters the daemon cannot start and jj connects to the server directly.
 
 ### See Where the Data Lives
 
@@ -186,16 +186,17 @@ The setup runs jj-commit-cloud as it is on `main`; the [project status](../../..
 
 Works:
 
-* **Shared repositories:** any number of workspaces, on any machines that can open the tunnel, work on one repository with ordinary jj commands, with no `.git` or `.jj` history on disk.
+* **Shared repositories:** any number of workspaces, on any machines with cluster access, work on one repository with ordinary jj commands, with no `.git` or `.jj` history on disk.
 * **Concurrent writers:** two clients that commit at the same time both succeed; the server keeps both operation heads and merges them. `cargo test -p cli --test test_two_writer_race` shows this on a local server.
+* **Rolling updates & health checks:** Kubernetes monitors `jj-cc-server` with native gRPC readiness/liveness probes and rolls out new images without recreating the cluster.
 * **Git in and out:** import keeps Git commit ids, branches, symlinks and submodule entries; export recreates the Git repository.
 * **Local cache:** jj-cc-daemon serves repeated reads from memory and disk.
 
 Limits:
 
 * **No virtual file system yet:** every workspace is a full checkout. On-demand checkouts are the work of the companion project [jj-vfs](https://github.com/jj-vcs/jj-vfs).
-* **One token for everyone:** anyone with the bearer token can read and write every repository on the server.
-* **Plaintext gRPC behind IAP:** the IAP tunnel encrypts traffic; the server itself serves no TLS, so keep port 8080 closed to the internet (the firewall rule does).
+* **One token for everyone:** anyone with the bearer token can read and write every repository on the server. (The server also supports OIDC JWT and Kubernetes `TokenReview` auth; see [deploy/k8s/gcp/gke-substrate.yaml](../../k8s/gcp/gke-substrate.yaml).)
+* **Plaintext gRPC behind `kubectl port-forward`:** `kubectl port-forward` encrypts traffic through the GKE API server, and pins the forwarded stream to a single pod; the server itself serves no TLS. For multi-replica L7 gRPC load balancing without port-forwarding, add a TLS-terminating GKE Gateway or Ingress.
 * **Slow bulk transfer:** import and export send one object per request, and a second import uploads everything again.
 * **Git tags are not imported.**
 * **One region, files up to 512 MiB each.**
@@ -203,24 +204,25 @@ Limits:
 
 ## Costs
 
-These parts bill while they exist: the Spanner instance (100 processing units, by the hour), the VM (`e2-standard-2`, by the hour while running) and its 20 GB disk, stored objects, and Cloud Build minutes for each image build. Check current prices for your region with the [Google Cloud pricing calculator](https://cloud.google.com/products/calculator).
+These parts bill while they exist: the Spanner instance (100 processing units, by the hour), the GKE Autopilot cluster management fee (after a billing account's single free cluster), Autopilot pod compute (`500m` CPU / `512Mi` RAM / `2560Mi` ephemeral storage per replica), stored objects, and Cloud Build minutes for each image build. Check current prices for your region with the [Google Cloud pricing calculator](https://cloud.google.com/products/calculator).
 
-* **Stop the VM:** `deploy/gcp/tofu/up.sh --project YOUR_PROJECT --stop`, and start it again with `up.sh`. Spanner keeps billing.
-* **Stop all costs:** `deploy/gcp/tofu/down.sh --project YOUR_PROJECT`. It deletes the Spanner database and the blob bucket with their data, after you type the prefix to confirm. It also works after an `up.sh` run that failed partway. The enabled APIs and the state bucket stay; `down.sh` prints how to delete the bucket, which holds only the OpenTofu state.
+* **Scale pods to zero:** `deploy/gcp/tofu/up.sh --project YOUR_PROJECT --stop`, and scale back up with `up.sh`. Autopilot pod compute stops billing, while the GKE control plane (if past the free-tier cluster) and Spanner keep billing.
+* **Stop all costs:** `deploy/gcp/tofu/down.sh --project YOUR_PROJECT`. It deletes the GKE Autopilot cluster, the Spanner database, and the blob bucket with their data, after you type the prefix to confirm. It also works after an `up.sh` run that failed partway, and does not require `kubectl`. The enabled APIs and the state bucket stay; `down.sh` prints how to delete the bucket, which holds only the OpenTofu state.
 
 While the setup exists, the database has drop protection (gcloud, the console and OpenTofu all refuse to delete it), the blob bucket cannot be deleted with objects in it, and deleted objects stay recoverable for 7 days. `down.sh` turns these off before it deletes, so nothing stays billed afterwards.
 
-## Relation to cargo xtask up gce
+## Relation to cargo xtask up gke
 
-`cargo xtask up gce` ([docs/google-cloud.md](../../../docs/google-cloud.md)) deploys the same server shape: Container-Optimized OS, Spanner, Cloud Storage, token in Secret Manager, IAP tunnel. The two stay side by side:
+`cargo xtask up gke` ([docs/google-cloud.md](../../../docs/google-cloud.md)) deploys the same server shape on GKE Autopilot. The two stay side by side:
 
-| | `up.sh` (OpenTofu) | `cargo xtask up gce` |
+| | `up.sh` (OpenTofu) | `cargo xtask up gke` |
 | --- | --- | --- |
-| **Needs** | gcloud, OpenTofu | gcloud, Rust toolchain |
-| **Re-running** | Applies only the differences, reuses a built image, restarts a VM whose server is not running | Checks each resource before creating it |
-| **Network** | Its own VPC | The project's `default` VPC |
-| **Image build** | Its own build account and bucket, `e2-highcpu-8` | The project's default Cloud Build account, which needs manual grants |
-| **Extras** | None | Second region (`--peer-region`), public IP (`--gce-public-ip`), opens the tunnel, records state for `cargo xtask smoke` and `cargo xtask down` |
-| **Other targets** | Compute Engine only | Also Cloud Run and GKE |
+| **Needs** | gcloud, OpenTofu, kubectl, gke-gcloud-auth-plugin | gcloud, Rust toolchain, kubectl, gke-gcloud-auth-plugin |
+| **Re-running** | Applies only infrastructure diffs, reuses built images, rolls out Deployment updates in place | Checks each resource before creating it |
+| **Network** | Its own VPC-native subnet with private nodes | The project's `default` VPC |
+| **Secret delivery** | Secret Manager + managed GKE CSI add-on (`secrets-store-gke.csi.k8s.io`), never in etcd or state | Generated Kubernetes `Secret` (`jj-cc-server-auth`) |
+| **Image build & pull** | Dedicated build SA, build bucket (`e2-highcpu-8`), and dedicated GKE node SA | Project's default Cloud Build and node service accounts |
+| **Extras** | `--replicas`, `--stop`, `--token-reader` | Opens `kubectl port-forward` automatically, records state for `cargo xtask smoke` and `cargo xtask down` |
+| **Other targets** | GKE Autopilot only | Also Cloud Run and Compute Engine |
 
-xtask stays the developer tool for every target, including the multi-region and public-IP setups this directory does not cover. This directory is the shortest path to a working server in your own project.
+xtask stays the developer tool for every target, including local Kubernetes (`kind` / `podman kube play`), Cloud Run, and multi-region setups this directory does not cover.

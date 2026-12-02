@@ -13,16 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Removes everything up.sh created, including the Spanner database and the blob bucket WITH
-# their data, also after an up.sh run that failed partway. Keeps the enabled APIs and the
-# OpenTofu state bucket. main() lists the steps; each step is a function below it.
+# Removes everything up.sh created, including the GKE Autopilot cluster, the Spanner database
+# and the blob bucket WITH their data, also after an up.sh run that failed partway. Keeps the
+# enabled APIs and the OpenTofu state bucket. main() lists the steps; each step is a function
+# below it.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 main() {
   read_options "$@"
   check_tools
-  read_current_setup          # the setup's region, VM image and zone, from its state
+  read_current_setup          # the setup's region and tracked resources, from its state
   confirm                     # type the prefix, unless --yes
   remove_deletion_protection  # on the database and the blob bucket
   destroy_setup
@@ -46,8 +47,9 @@ read_options() {
   [ -n "$PROJECT" ] || { usage >&2; die "--project is required"; }
 }
 
-# Reads the setup's region from its state bucket, and the VM's image and zone from its state.
-# They are passed back unchanged, so destroying needs no flags beyond --project and --prefix.
+# Reads the setup's region from its state bucket so destroying needs no flags beyond --project
+# and --prefix. Deleting the GKE cluster deletes all Kubernetes workloads inside it, so kubectl
+# is not needed for teardown.
 read_current_setup() {
   check_state_bucket
   [ -n "$STATE_BUCKET_REGION" ] \
@@ -56,13 +58,8 @@ read_current_setup() {
   tofu_init
   read_state
 
-  local deployed_image=""
-  if in_state 'google_compute_instance.server[0]'; then
-    deployed_image="$(tofu_run output -raw server_image)"
-    ZONE="$(tofu_run output -raw zone)"
-  fi
   set_tofu_vars
-  TOFU_VARS+=(-var "image=$deployed_image" -var "protect_data=false")
+  TOFU_VARS+=(-var "protect_data=false")
 }
 
 confirm() {
@@ -89,7 +86,7 @@ remove_deletion_protection() {
 }
 
 destroy_setup() {
-  step "Deleting the setup"
+  step "Deleting the setup (including the GKE Autopilot cluster)"
   tofu_run destroy -input=false -auto-approve "${TOFU_VARS[@]}"
 }
 

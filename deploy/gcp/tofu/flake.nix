@@ -12,12 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# A shell with everything README.md needs: Rust to build the jj client, OpenTofu, gcloud and a
-# current bash to run up.sh and down.sh, openssl for the token, and git. From the repository root:
+# A shell with everything README.md needs: Rust to build the jj client, OpenTofu, gcloud with
+# gke-gcloud-auth-plugin, kubectl, a current bash to run up.sh and down.sh, openssl for the
+# token, and git. From the repository root:
 #
 #   nix develop ./deploy/gcp/tofu
 {
-  description = "Tools to build the jj client and run the jj-commit-cloud Google Cloud setup";
+  description = "Tools to build the jj client and run the jj-commit-cloud GKE setup";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -34,7 +35,10 @@
             pkgs.cargo
             pkgs.rustc
             pkgs.git
-            pkgs.google-cloud-sdk
+            (pkgs.google-cloud-sdk.withExtraComponents [
+              pkgs.google-cloud-sdk.components.gke-gcloud-auth-plugin
+            ])
+            pkgs.kubectl
             pkgs.opentofu
             pkgs.openssl
           ];
