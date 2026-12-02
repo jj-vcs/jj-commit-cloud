@@ -30,6 +30,7 @@
 //! Extracts [`CallerIdentity`] exclusively from `tonic::Request` extensions populated by
 //! [`super::ServerAuthLayer`] and maps storage errors to deterministic `tonic::Status` codes.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::path::Path;
@@ -44,15 +45,15 @@ use tonic::Status;
 use tracing::info;
 
 use super::{
-    CallerIdentity, CallerKind, ServerAuthConfig, apply_commit_actor_attribution,
-    enforce_actor_repo_suffix,
+    CallerIdentity, CallerKind, ProjectAccessPolicy, ServerAuthConfig,
+    apply_commit_actor_attribution, enforce_actor_repo_suffix,
 };
 use crate::hash_utils::verify_or_compute_git_commit_hash;
 use crate::metrics::ServerMetrics;
 use crate::reconcile_op_heads::{
-    ReconcileKillSwitch, reconcile_repo_op_heads_proto_with_policy_and_metrics,
+    ReconcileKillSwitch, reconcile_repo_op_heads_proto_with_access_policy,
 };
-use crate::store::{CommitId, CompositeStore, IdPrefixResolution, OpId, StoreResult};
+use crate::store::{CommitId, CompositeStore, IdPrefixResolution, OpId, StoreError, StoreResult};
 
 /// Compile-time capability marker permitting only read-only store operations.
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +69,7 @@ pub struct WriteAccess;
 pub struct AuthorizedStoreFactory {
     store: Arc<CompositeStore>,
     enforce_actor_repo_suffix: bool,
+    project_access_policy: Option<Arc<ProjectAccessPolicy>>,
 }
 
 impl AuthorizedStoreFactory {
@@ -76,6 +78,7 @@ impl AuthorizedStoreFactory {
         Self {
             store,
             enforce_actor_repo_suffix: false,
+            project_access_policy: None,
         }
     }
 
@@ -84,7 +87,16 @@ impl AuthorizedStoreFactory {
         Self {
             store,
             enforce_actor_repo_suffix: auth_config.enforce_actor_repo_suffix(),
+            project_access_policy: None,
         }
+    }
+
+    /// Attaches an optional per-project Kubernetes ServiceAccount allowlist
+    /// (`JJ_SERVER_PROJECT_SA_ALLOWLIST`). When set, `K8sServiceAccount` callers must match a
+    /// wildcard (`*`) or per-project entry to access that project across all services.
+    pub fn with_project_access_policy(mut self, policy: Option<Arc<ProjectAccessPolicy>>) -> Self {
+        self.project_access_policy = policy;
+        self
     }
 
     /// Enables or disables OIDC actor `<alnum>_<atespace>_<actorName>` repository suffix
@@ -120,12 +132,14 @@ impl AuthorizedStoreFactory {
             store: &self.store,
             identity: identity.cloned(),
             enforce_actor_repo_suffix: self.enforce_actor_repo_suffix,
+            project_access_policy: self.project_access_policy.clone(),
             _mode: PhantomData,
         }
     }
 
     /// Mints a read-write [`AuthorizedStore`] handle bound to `request`'s verified caller
-    /// identity, rejecting `worker-for-actor` credentials with `PERMISSION_DENIED`.
+    /// identity, rejecting read-only credentials (`worker-for-actor` and commit-scoped tokens)
+    /// with `PERMISSION_DENIED`.
     pub fn authorize_write<T>(
         &self,
         request: &tonic::Request<T>,
@@ -134,20 +148,29 @@ impl AuthorizedStoreFactory {
     }
 
     /// Mints a read-write [`AuthorizedStore`] handle for an explicit caller identity, rejecting
-    /// `worker-for-actor` credentials with `PERMISSION_DENIED`.
+    /// read-only credentials (`worker-for-actor` and commit-scoped tokens) with
+    /// `PERMISSION_DENIED`.
     pub fn authorize_write_identity(
         &self,
         identity: Option<&CallerIdentity>,
     ) -> Result<AuthorizedStore<'_, WriteAccess>, Status> {
-        if identity.is_some_and(|caller| caller.is_worker_for_actor) {
-            return Err(Status::permission_denied(
-                "worker-for-actor credentials are restricted to read-only RPCs",
-            ));
+        if let Some(caller) = identity {
+            if caller.kind == CallerKind::CommitScoped {
+                return Err(Status::permission_denied(
+                    "commit-scoped tokens are restricted to read-only RPCs",
+                ));
+            }
+            if caller.is_worker_for_actor {
+                return Err(Status::permission_denied(
+                    "worker-for-actor credentials are restricted to read-only RPCs",
+                ));
+            }
         }
         Ok(AuthorizedStore {
             store: &self.store,
             identity: identity.cloned(),
             enforce_actor_repo_suffix: self.enforce_actor_repo_suffix,
+            project_access_policy: self.project_access_policy.clone(),
             _mode: PhantomData,
         })
     }
@@ -190,6 +213,7 @@ pub struct AuthorizedStore<'a, M = ReadAccess> {
     store: &'a Arc<CompositeStore>,
     identity: Option<CallerIdentity>,
     enforce_actor_repo_suffix: bool,
+    project_access_policy: Option<Arc<ProjectAccessPolicy>>,
     _mode: PhantomData<M>,
 }
 
@@ -199,8 +223,154 @@ impl<M> AuthorizedStore<'_, M> {
         self.identity.as_ref()
     }
 
+    fn project_access_check(&self) -> Option<(&ProjectAccessPolicy, &str)> {
+        let policy = self.project_access_policy.as_deref()?;
+        let caller = self.identity.as_ref()?;
+        (caller.kind == CallerKind::K8sServiceAccount).then_some((policy, caller.subject.as_str()))
+    }
+
+    fn enforces_project_access_policy(&self) -> bool {
+        self.project_access_check().is_some()
+    }
+
+    /// Checks per-project Kubernetes ServiceAccount ACLs when configured.
+    pub fn check_project_access(&self, project_id: &str) -> Result<(), Status> {
+        if let Some((policy, sa_sub)) = self.project_access_check() {
+            policy.check_service_account(project_id, sa_sub)?;
+        }
+        Ok(())
+    }
+
+    fn check_project_access_store(&self, project_id: &str) -> StoreResult<()> {
+        self.check_project_access(project_id)
+            .map_err(|status| StoreError::AccessDenied(status.message().to_string()))
+    }
+
+    fn deny_project_access_store(&self) -> StoreError {
+        let status = self
+            .check_project_access("")
+            .expect_err("empty project_id must fail closed under project ACL");
+        StoreError::AccessDenied(status.message().to_string())
+    }
+
+    async fn sanitize_repo_project_mismatch<T>(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        res: StoreResult<T>,
+    ) -> StoreResult<T> {
+        let Err(StoreError::FailedPrecondition(msg)) = res else {
+            return res;
+        };
+        if !self.enforces_project_access_policy() {
+            return Err(StoreError::FailedPrecondition(msg));
+        }
+        if let Some(actual_project_id) =
+            parse_repo_project_mismatch_actual(&msg, repo_id, expected_project_id)
+        {
+            self.check_project_access_store(actual_project_id)?;
+            return Err(StoreError::FailedPrecondition(msg));
+        }
+        if msg.contains("belongs to project '") {
+            return Err(self.deny_project_access_store());
+        }
+        if let Some(actual_project_id) = self.store.get_repo_project_id_uncached(repo_id).await? {
+            self.check_project_access_store(&actual_project_id)?;
+        }
+        Err(StoreError::FailedPrecondition(msg))
+    }
+
+    async fn resolve_checked_repo_project(
+        &self,
+        repo_id: &str,
+        action: &str,
+    ) -> StoreResult<String> {
+        let (project_id, from_cache) = self
+            .store
+            .resolve_repo_project_with_cache_status(repo_id, action)
+            .await?;
+        match self.check_project_access_store(&project_id) {
+            Ok(()) => Ok(project_id),
+            Err(denied) => {
+                if from_cache {
+                    // `get_repo_project_id_uncached` evicts the cached entry only when the live
+                    // binding is absent or differs from the cached value, so repeated denied
+                    // probes cannot thrash an owner's hot cache entry while rebinds still heal.
+                    let fresh = self
+                        .store
+                        .get_repo_project_id_uncached(repo_id)
+                        .await?
+                        .ok_or_else(|| StoreError::RepoNotFound {
+                            repo_id: repo_id.to_string(),
+                            action: action.to_string(),
+                        })?;
+                    if self.check_project_access_store(&fresh).is_err() {
+                        return Err(denied);
+                    }
+                    return Ok(fresh);
+                }
+                Err(denied)
+            }
+        }
+    }
+
+    async fn resolve_checked_project_namespace(
+        &self,
+        namespace_id: &str,
+        action: &str,
+    ) -> StoreResult<String> {
+        let (project_id, from_cache) = self
+            .store
+            .resolve_project_namespace_with_cache_status(namespace_id, action)
+            .await?;
+        match self.check_project_access_store(&project_id) {
+            Ok(()) => Ok(project_id),
+            Err(denied) => {
+                if from_cache {
+                    // `resolve_project_namespace_uncached` evicts the cached entry only when the
+                    // live binding is absent or differs from the cached value.
+                    let fresh = self
+                        .store
+                        .resolve_project_namespace_uncached(namespace_id, action)
+                        .await?;
+                    if self.check_project_access_store(&fresh).is_err() {
+                        return Err(denied);
+                    }
+                    return Ok(fresh);
+                }
+                Err(denied)
+            }
+        }
+    }
+
+    async fn resolve_authorized_namespace<'a>(
+        &self,
+        namespace_id: &'a str,
+        action: &str,
+    ) -> StoreResult<Cow<'a, str>> {
+        if !self.enforces_project_access_policy() {
+            return Ok(Cow::Borrowed(namespace_id));
+        }
+        let project_id = self
+            .resolve_checked_project_namespace(namespace_id, action)
+            .await?;
+        Ok(Cow::Owned(project_id))
+    }
+
+    async fn resolve_authorized_repo_project(
+        &self,
+        repo_id: &str,
+        action: &str,
+    ) -> StoreResult<Option<String>> {
+        if !self.enforces_project_access_policy() {
+            return Ok(None);
+        }
+        let project_id = self.resolve_checked_repo_project(repo_id, action).await?;
+        Ok(Some(project_id))
+    }
+
     pub async fn resolve_repo_project(&self, repo_id: &str, action: &str) -> StoreResult<String> {
-        self.store.resolve_repo_project(repo_id, action).await
+        self.resolve_checked_repo_project(repo_id, action).await
     }
 
     pub async fn resolve_project_namespace(
@@ -208,8 +378,7 @@ impl<M> AuthorizedStore<'_, M> {
         namespace_id: &str,
         action: &str,
     ) -> StoreResult<String> {
-        self.store
-            .resolve_project_namespace(namespace_id, action)
+        self.resolve_checked_project_namespace(namespace_id, action)
             .await
     }
 
@@ -219,13 +388,20 @@ impl<M> AuthorizedStore<'_, M> {
         expected_project_id: &str,
         action: &str,
     ) -> StoreResult<()> {
-        self.store
+        self.check_project_access_store(expected_project_id)?;
+        let res = self
+            .store
             .verify_repo_project(repo_id, expected_project_id, action)
+            .await;
+        self.sanitize_repo_project_mismatch(repo_id, expected_project_id, res)
             .await
     }
 
     pub async fn get_commit(&self, namespace_id: &str, commit_id: &[u8]) -> StoreResult<Commit> {
-        self.store.get_commit(namespace_id, commit_id).await
+        let target = self
+            .resolve_authorized_namespace(namespace_id, "reading commits")
+            .await?;
+        self.store.get_commit(&target, commit_id).await
     }
 
     pub(crate) async fn get_commit_in_project(
@@ -233,13 +409,17 @@ impl<M> AuthorizedStore<'_, M> {
         project_id: &str,
         commit_id: &[u8],
     ) -> StoreResult<Option<Commit>> {
+        self.check_project_access_store(project_id)?;
         self.store
             .get_commit_in_project(project_id, commit_id)
             .await
     }
 
     pub async fn has_commit(&self, namespace_id: &str, commit_id: &[u8]) -> StoreResult<bool> {
-        self.store.has_commit(namespace_id, commit_id).await
+        let target = self
+            .resolve_authorized_namespace(namespace_id, "checking commits")
+            .await?;
+        self.store.has_commit(&target, commit_id).await
     }
 
     pub async fn list_commits_with_sync(
@@ -249,8 +429,11 @@ impl<M> AuthorizedStore<'_, M> {
         page_size: u32,
         since_token: &[u8],
     ) -> StoreResult<(Vec<CommitId>, Vec<u8>, Vec<u8>)> {
+        let target = self
+            .resolve_authorized_namespace(namespace_id, "listing commits")
+            .await?;
         self.store
-            .list_commits_with_sync(namespace_id, page_token, page_size, since_token)
+            .list_commits_with_sync(&target, page_token, page_size, since_token)
             .await
     }
 
@@ -259,9 +442,10 @@ impl<M> AuthorizedStore<'_, M> {
         namespace_id: &str,
         hex_prefix: &str,
     ) -> StoreResult<IdPrefixResolution> {
-        self.store
-            .resolve_commit_prefix(namespace_id, hex_prefix)
-            .await
+        let target = self
+            .resolve_authorized_namespace(namespace_id, "resolving commit prefix")
+            .await?;
+        self.store.resolve_commit_prefix(&target, hex_prefix).await
     }
 
     pub async fn get_tree_page(
@@ -271,8 +455,11 @@ impl<M> AuthorizedStore<'_, M> {
         page_token: &str,
         page_size: u32,
     ) -> StoreResult<(Vec<TreeEntry>, String)> {
+        let target = self
+            .resolve_authorized_namespace(namespace_id, "reading trees")
+            .await?;
         self.store
-            .get_tree_page(namespace_id, tree_id, page_token, page_size)
+            .get_tree_page(&target, tree_id, page_token, page_size)
             .await
     }
 
@@ -281,7 +468,10 @@ impl<M> AuthorizedStore<'_, M> {
         namespace_id: &str,
         tree_ids: &[Vec<u8>],
     ) -> StoreResult<HashSet<Vec<u8>>> {
-        self.store.find_existing_trees(namespace_id, tree_ids).await
+        let target = self
+            .resolve_authorized_namespace(namespace_id, "checking trees")
+            .await?;
+        self.store.find_existing_trees(&target, tree_ids).await
     }
 
     pub async fn get_file_range_stream(
@@ -291,13 +481,19 @@ impl<M> AuthorizedStore<'_, M> {
         offset: u64,
         max_bytes: Option<u64>,
     ) -> StoreResult<mpsc::Receiver<StoreResult<Bytes>>> {
+        let target = self
+            .resolve_authorized_namespace(namespace_id, "reading files")
+            .await?;
         self.store
-            .get_file_range_stream(namespace_id, file_id, offset, max_bytes)
+            .get_file_range_stream(&target, file_id, offset, max_bytes)
             .await
     }
 
     pub async fn get_symlink(&self, namespace_id: &str, symlink_id: &[u8]) -> StoreResult<String> {
-        self.store.get_symlink(namespace_id, symlink_id).await
+        let target = self
+            .resolve_authorized_namespace(namespace_id, "reading symlinks")
+            .await?;
+        self.store.get_symlink(&target, symlink_id).await
     }
 
     pub async fn get_operation(
@@ -305,6 +501,18 @@ impl<M> AuthorizedStore<'_, M> {
         repo_id: &str,
         op_id: &[u8],
     ) -> StoreResult<Option<Operation>> {
+        if let Some(project_id) = self
+            .resolve_authorized_repo_project(repo_id, "reading operations")
+            .await?
+        {
+            let res = self
+                .store
+                .get_operation_for_project(repo_id, &project_id, op_id)
+                .await;
+            return self
+                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
+                .await;
+        }
         self.store.get_operation(repo_id, op_id).await
     }
 
@@ -314,8 +522,12 @@ impl<M> AuthorizedStore<'_, M> {
         expected_project_id: &str,
         op_id: &[u8],
     ) -> StoreResult<Option<Operation>> {
-        self.store
+        self.check_project_access_store(expected_project_id)?;
+        let res = self
+            .store
             .get_operation_for_project(repo_id, expected_project_id, op_id)
+            .await;
+        self.sanitize_repo_project_mismatch(repo_id, expected_project_id, res)
             .await
     }
 
@@ -324,6 +536,18 @@ impl<M> AuthorizedStore<'_, M> {
         repo_id: &str,
         op_id: &[u8],
     ) -> StoreResult<Option<Operation>> {
+        if let Some(project_id) = self
+            .resolve_authorized_repo_project(repo_id, "reading operations")
+            .await?
+        {
+            let res = self
+                .store
+                .get_operation_for_project(repo_id, &project_id, op_id)
+                .await;
+            return self
+                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
+                .await;
+        }
         self.store.get_operation_in_repo(repo_id, op_id).await
     }
 
@@ -332,12 +556,36 @@ impl<M> AuthorizedStore<'_, M> {
         repo_id: &str,
         hex_prefix: &str,
     ) -> StoreResult<IdPrefixResolution> {
+        if let Some(project_id) = self
+            .resolve_authorized_repo_project(repo_id, "resolving operation prefix")
+            .await?
+        {
+            let res = self
+                .store
+                .resolve_operation_prefix_for_project(repo_id, &project_id, hex_prefix)
+                .await;
+            return self
+                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
+                .await;
+        }
         self.store
             .resolve_operation_prefix(repo_id, hex_prefix)
             .await
     }
 
     pub async fn get_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<Option<View>> {
+        if let Some(project_id) = self
+            .resolve_authorized_repo_project(repo_id, "reading views")
+            .await?
+        {
+            let res = self
+                .store
+                .get_view_for_project(repo_id, &project_id, view_id)
+                .await;
+            return self
+                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
+                .await;
+        }
         self.store.get_view(repo_id, view_id).await
     }
 
@@ -347,8 +595,12 @@ impl<M> AuthorizedStore<'_, M> {
         expected_project_id: &str,
         view_id: &[u8],
     ) -> StoreResult<Option<View>> {
-        self.store
+        self.check_project_access_store(expected_project_id)?;
+        let res = self
+            .store
             .get_view_for_project(repo_id, expected_project_id, view_id)
+            .await;
+        self.sanitize_repo_project_mismatch(repo_id, expected_project_id, res)
             .await
     }
 
@@ -358,8 +610,12 @@ impl<M> AuthorizedStore<'_, M> {
         expected_project_id: &str,
         view_id: &[u8],
     ) -> StoreResult<bool> {
-        self.store
+        self.check_project_access_store(expected_project_id)?;
+        let res = self
+            .store
             .has_view_for_project(repo_id, expected_project_id, view_id)
+            .await;
+        self.sanitize_repo_project_mismatch(repo_id, expected_project_id, res)
             .await
     }
 
@@ -368,10 +624,27 @@ impl<M> AuthorizedStore<'_, M> {
         repo_id: &str,
         view_id: &[u8],
     ) -> StoreResult<Option<View>> {
+        if let Some(project_id) = self
+            .resolve_authorized_repo_project(repo_id, "reading views")
+            .await?
+        {
+            let res = self
+                .store
+                .get_view_for_project(repo_id, &project_id, view_id)
+                .await;
+            return self
+                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
+                .await;
+        }
         self.store.get_view_in_repo(repo_id, view_id).await
     }
 
     pub async fn get_op_heads(&self, repo_id: &str) -> StoreResult<Vec<OpId>> {
+        if self.enforces_project_access_policy() {
+            let (project_id, heads) = self.store.get_repo_project_and_op_heads(repo_id).await?;
+            self.check_project_access_store(&project_id)?;
+            return Ok(heads);
+        }
         self.store.get_op_heads(repo_id).await
     }
 
@@ -379,7 +652,9 @@ impl<M> AuthorizedStore<'_, M> {
         &self,
         repo_id: &str,
     ) -> StoreResult<(String, Vec<OpId>)> {
-        self.store.get_repo_project_and_op_heads(repo_id).await
+        let (project_id, heads) = self.store.get_repo_project_and_op_heads(repo_id).await?;
+        self.check_project_access_store(&project_id)?;
+        Ok((project_id, heads))
     }
 
     pub async fn get_workspace(
@@ -387,6 +662,14 @@ impl<M> AuthorizedStore<'_, M> {
         repo_id: &str,
         workspace_name: &str,
     ) -> StoreResult<Option<WorkspaceState>> {
+        if self.enforces_project_access_policy() {
+            let (project_id, ws) = self
+                .store
+                .get_workspace_with_project(repo_id, workspace_name)
+                .await?;
+            self.check_project_access_store(&project_id)?;
+            return Ok(ws);
+        }
         self.store.get_workspace(repo_id, workspace_name).await
     }
 
@@ -395,9 +678,12 @@ impl<M> AuthorizedStore<'_, M> {
         repo_id: &str,
         workspace_name: &str,
     ) -> StoreResult<(String, Option<WorkspaceState>)> {
-        self.store
+        let (project_id, ws) = self
+            .store
             .get_workspace_with_project(repo_id, workspace_name)
-            .await
+            .await?;
+        self.check_project_access_store(&project_id)?;
+        Ok((project_id, ws))
     }
 
     pub async fn list_workspaces_page(
@@ -407,6 +693,24 @@ impl<M> AuthorizedStore<'_, M> {
         limit: usize,
         max_bytes: Option<usize>,
     ) -> StoreResult<(Vec<WorkspaceState>, bool)> {
+        if let Some(project_id) = self
+            .resolve_authorized_repo_project(repo_id, "listing workspaces")
+            .await?
+        {
+            let res = self
+                .store
+                .list_workspaces_page_for_project(
+                    repo_id,
+                    &project_id,
+                    after_workspace_name,
+                    limit,
+                    max_bytes,
+                )
+                .await;
+            return self
+                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
+                .await;
+        }
         self.store
             .list_workspaces_page(repo_id, after_workspace_name, limit, max_bytes)
             .await
@@ -468,8 +772,30 @@ impl AuthorizedStore<'_, WriteAccess> {
         project_id: &str,
         name: Option<&str>,
     ) -> Result<(), Status> {
-        self.store.register_project(project_id, name).await?;
-        Ok(())
+        self.check_project_access(project_id)?;
+        match self.store.register_project(project_id, name).await {
+            Ok(()) => Ok(()),
+            Err(StoreError::ProjectAlreadyExists(msg)) if self.enforces_project_access_policy() => {
+                let mut verified_conflict_project = false;
+                if let Some(bound_proj) = parse_bound_to_project(&msg) {
+                    self.check_project_access(bound_proj)?;
+                    verified_conflict_project = true;
+                } else if let Some(bound_proj) =
+                    self.store.get_repo_project_id_uncached(project_id).await?
+                    && bound_proj != project_id
+                {
+                    self.check_project_access(&bound_proj)?;
+                    verified_conflict_project = true;
+                }
+                if !verified_conflict_project && msg.contains("bound to project '") {
+                    return Err(self
+                        .check_project_access("")
+                        .expect_err("empty project_id must fail closed under project ACL"));
+                }
+                Err(StoreError::ProjectAlreadyExists(msg).into())
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     pub async fn register_repo_in_project(
@@ -479,10 +805,68 @@ impl AuthorizedStore<'_, WriteAccess> {
         name: Option<&str>,
     ) -> Result<String, Status> {
         self.ensure_repo_write_authorized(repo_id)?;
-        let bound_project = self
+        let target_project = project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(repo_id);
+        self.check_project_access(target_project)?;
+        if self.enforces_project_access_policy()
+            && let Some(existing_project) = self.store.get_repo_project_id_uncached(repo_id).await?
+        {
+            self.check_project_access(&existing_project)?;
+        }
+        let bound_project = match self
             .store
-            .register_repo_in_project(repo_id, project_id, name)
-            .await?;
+            .register_repo_in_project(repo_id, Some(target_project), name)
+            .await
+        {
+            Ok(bound) => bound,
+            Err(StoreError::RepoAlreadyExists(msg)) if self.enforces_project_access_policy() => {
+                let mut verified_conflict_project = false;
+                if let Some(bound_proj) = parse_bound_to_project(&msg) {
+                    self.check_project_access(bound_proj)?;
+                    verified_conflict_project = true;
+                }
+                if !verified_conflict_project
+                    && let Some(existing_project) =
+                        self.store.get_repo_project_id_uncached(repo_id).await?
+                    && existing_project != target_project
+                {
+                    self.check_project_access(&existing_project)?;
+                    verified_conflict_project = true;
+                }
+                if repo_id != target_project {
+                    if !verified_conflict_project
+                        && let Some(shadow_project) = self
+                            .store
+                            .get_repo_project_id_uncached(target_project)
+                            .await?
+                        && shadow_project != target_project
+                    {
+                        self.check_project_access(&shadow_project)?;
+                        verified_conflict_project = true;
+                    }
+                    if msg.contains("conflicts with existing project") {
+                        self.check_project_access(repo_id)?;
+                    }
+                }
+                if !verified_conflict_project && msg.contains("bound to project '") {
+                    return Err(self
+                        .check_project_access("")
+                        .expect_err("empty project_id must fail closed under project ACL"));
+                }
+                return Err(StoreError::RepoAlreadyExists(msg).into());
+            }
+            Err(StoreError::FailedPrecondition(msg)) if self.enforces_project_access_policy() => {
+                let res: StoreResult<String> = Err(StoreError::FailedPrecondition(msg));
+                return self
+                    .sanitize_repo_project_mismatch(repo_id, target_project, res)
+                    .await
+                    .map_err(Into::into);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        self.check_project_access(&bound_project)?;
         Ok(bound_project)
     }
 
@@ -492,10 +876,32 @@ impl AuthorizedStore<'_, WriteAccess> {
         expected_project_id: Option<&str>,
     ) -> Result<bool, Status> {
         self.ensure_repo_write_authorized(repo_id)?;
-        let existed = self
+        let pinned_project: Option<String> = if let Some(pid) = expected_project_id {
+            self.check_project_access(pid)?;
+            Some(pid.to_string())
+        } else if self.enforces_project_access_policy() {
+            match self
+                .resolve_checked_repo_project(repo_id, "deleting repository")
+                .await
+            {
+                Ok(pid) => Some(pid),
+                Err(StoreError::RepoNotFound { .. }) => return Ok(false),
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            None
+        };
+        let res = self
             .store
-            .delete_repository(repo_id, expected_project_id)
-            .await?;
+            .delete_repository(repo_id, pinned_project.as_deref())
+            .await;
+        let existed = match pinned_project.as_deref() {
+            Some(expected) => {
+                self.sanitize_repo_project_mismatch(repo_id, expected, res)
+                    .await?
+            }
+            None => res?,
+        };
         Ok(existed)
     }
 
@@ -522,15 +928,16 @@ impl AuthorizedStore<'_, WriteAccess> {
         namespace_id: &str,
         commit: &mut Commit,
     ) -> Result<Vec<u8>, Status> {
+        let target = self
+            .resolve_authorized_namespace(namespace_id, "writing commits")
+            .await?;
         let commit_id = self.prepare_commit(commit)?;
         info!(
             "Writing commit {} for project {}",
             hex::encode(&commit_id),
-            namespace_id
+            target
         );
-        self.store
-            .put_commit(namespace_id, &commit_id, commit)
-            .await?;
+        self.store.put_commit(&target, &commit_id, commit).await?;
         Ok(commit_id)
     }
 
@@ -540,7 +947,10 @@ impl AuthorizedStore<'_, WriteAccess> {
         tree_id: &[u8],
         entries: &[TreeEntry],
     ) -> Result<(), Status> {
-        self.store.put_tree(namespace_id, tree_id, entries).await?;
+        let target = self
+            .resolve_authorized_namespace(namespace_id, "writing trees")
+            .await?;
+        self.store.put_tree(&target, tree_id, entries).await?;
         Ok(())
     }
 
@@ -550,7 +960,10 @@ impl AuthorizedStore<'_, WriteAccess> {
         file_id: &[u8],
         content: Bytes,
     ) -> Result<(), Status> {
-        self.store.put_file(namespace_id, file_id, content).await?;
+        let target = self
+            .resolve_authorized_namespace(namespace_id, "writing files")
+            .await?;
+        self.store.put_file(&target, file_id, content).await?;
         Ok(())
     }
 
@@ -561,8 +974,11 @@ impl AuthorizedStore<'_, WriteAccess> {
         temp_path: &Path,
         content_size: u64,
     ) -> Result<(), Status> {
+        let target = self
+            .resolve_authorized_namespace(namespace_id, "writing files")
+            .await?;
         self.store
-            .put_file_from_temp_file(namespace_id, file_id, temp_path, content_size)
+            .put_file_from_temp_file(&target, file_id, temp_path, content_size)
             .await?;
         Ok(())
     }
@@ -573,8 +989,11 @@ impl AuthorizedStore<'_, WriteAccess> {
         symlink_id: &[u8],
         target: &str,
     ) -> Result<(), Status> {
+        let namespace = self
+            .resolve_authorized_namespace(namespace_id, "writing symlinks")
+            .await?;
         self.store
-            .put_symlink(namespace_id, symlink_id, target)
+            .put_symlink(&namespace, symlink_id, target)
             .await?;
         Ok(())
     }
@@ -586,13 +1005,37 @@ impl AuthorizedStore<'_, WriteAccess> {
         op: &Operation,
     ) -> Result<(), Status> {
         self.ensure_repo_write_authorized(repo_id)?;
-        self.store.put_operation(repo_id, op_id, op).await?;
+        if let Some(project_id) = self
+            .resolve_authorized_repo_project(repo_id, "writing operations")
+            .await?
+        {
+            let res = self
+                .store
+                .put_operation_for_project(repo_id, &project_id, op_id, op)
+                .await;
+            self.sanitize_repo_project_mismatch(repo_id, &project_id, res)
+                .await?;
+        } else {
+            self.store.put_operation(repo_id, op_id, op).await?;
+        }
         Ok(())
     }
 
     pub async fn put_view(&self, repo_id: &str, view_id: &[u8], view: &View) -> Result<(), Status> {
         self.ensure_repo_write_authorized(repo_id)?;
-        self.store.put_view(repo_id, view_id, view).await?;
+        if let Some(project_id) = self
+            .resolve_authorized_repo_project(repo_id, "writing views")
+            .await?
+        {
+            let res = self
+                .store
+                .put_view_for_project(repo_id, &project_id, view_id, view)
+                .await;
+            self.sanitize_repo_project_mismatch(repo_id, &project_id, res)
+                .await?;
+        } else {
+            self.store.put_view(repo_id, view_id, view).await?;
+        }
         Ok(())
     }
 
@@ -603,7 +1046,19 @@ impl AuthorizedStore<'_, WriteAccess> {
         new_id: &[u8],
     ) -> Result<Vec<OpId>, Status> {
         self.ensure_repo_write_authorized(repo_id)?;
-        let heads = self.store.update_op_heads(repo_id, old_ids, new_id).await?;
+        let heads = if let Some(project_id) = self
+            .resolve_authorized_repo_project(repo_id, "updating op heads")
+            .await?
+        {
+            let res = self
+                .store
+                .update_op_heads_for_project(repo_id, &project_id, old_ids, new_id)
+                .await;
+            self.sanitize_repo_project_mismatch(repo_id, &project_id, res)
+                .await?
+        } else {
+            self.store.update_op_heads(repo_id, old_ids, new_id).await?
+        };
         Ok(heads)
     }
 
@@ -617,10 +1072,29 @@ impl AuthorizedStore<'_, WriteAccess> {
         old_ids: &[Vec<u8>],
     ) -> Result<Vec<OpId>, Status> {
         self.ensure_repo_write_authorized(repo_id)?;
-        let heads = self
-            .store
-            .publish_operation(repo_id, view_id, view, op_id, op, old_ids)
-            .await?;
+        let heads = if let Some(project_id) = self
+            .resolve_authorized_repo_project(repo_id, "publishing operations")
+            .await?
+        {
+            let res = self
+                .store
+                .publish_operation_for_project(
+                    repo_id,
+                    &project_id,
+                    view_id,
+                    view,
+                    op_id,
+                    op,
+                    old_ids,
+                )
+                .await;
+            self.sanitize_repo_project_mismatch(repo_id, &project_id, res)
+                .await?
+        } else {
+            self.store
+                .publish_operation(repo_id, view_id, view, op_id, op, old_ids)
+                .await?
+        };
         Ok(heads)
     }
 
@@ -636,7 +1110,8 @@ impl AuthorizedStore<'_, WriteAccess> {
         old_ids: &[Vec<u8>],
     ) -> Result<Vec<OpId>, Status> {
         self.ensure_repo_write_authorized(repo_id)?;
-        let heads = self
+        self.check_project_access(expected_project_id)?;
+        let res = self
             .store
             .publish_operation_for_project(
                 repo_id,
@@ -647,6 +1122,9 @@ impl AuthorizedStore<'_, WriteAccess> {
                 op,
                 old_ids,
             )
+            .await;
+        let heads = self
+            .sanitize_repo_project_mismatch(repo_id, expected_project_id, res)
             .await?;
         Ok(heads)
     }
@@ -658,11 +1136,12 @@ impl AuthorizedStore<'_, WriteAccess> {
         metrics: Option<&ServerMetrics>,
     ) -> Result<ReconcileOpHeadsResponse, Status> {
         self.ensure_repo_write_authorized(repo_id)?;
-        reconcile_repo_op_heads_proto_with_policy_and_metrics(
+        reconcile_repo_op_heads_proto_with_access_policy(
             Arc::clone(self.store),
             repo_id,
             kill_switch,
             metrics,
+            self.project_access_check(),
         )
         .await
     }
@@ -674,8 +1153,12 @@ impl AuthorizedStore<'_, WriteAccess> {
         expected_operation_id: Option<&[u8]>,
     ) -> Result<(), Status> {
         self.ensure_repo_write_authorized(&workspace.repo_id)?;
-        self.store
+        self.check_project_access(expected_project_id)?;
+        let res = self
+            .store
             .put_workspace_cas_for_project(expected_project_id, workspace, expected_operation_id)
+            .await;
+        self.sanitize_repo_project_mismatch(&workspace.repo_id, expected_project_id, res)
             .await?;
         Ok(())
     }
@@ -686,7 +1169,53 @@ impl AuthorizedStore<'_, WriteAccess> {
         workspace_name: &str,
     ) -> Result<bool, Status> {
         self.ensure_repo_write_authorized(repo_id)?;
+        if self.enforces_project_access_policy() {
+            let project_id = match self
+                .resolve_checked_repo_project(repo_id, "deleting workspaces")
+                .await
+            {
+                Ok(pid) => pid,
+                Err(StoreError::RepoNotFound { .. }) => return Ok(false),
+                Err(err) => return Err(err.into()),
+            };
+            let res = self
+                .store
+                .delete_workspace_for_project(repo_id, &project_id, workspace_name)
+                .await;
+            let existed = self
+                .sanitize_repo_project_mismatch(repo_id, &project_id, res)
+                .await?;
+            return Ok(existed);
+        }
         let existed = self.store.delete_workspace(repo_id, workspace_name).await?;
         Ok(existed)
     }
+}
+
+pub(crate) fn parse_repo_project_mismatch_actual<'a>(
+    msg: &'a str,
+    repo_id: &str,
+    expected_project_id: &str,
+) -> Option<&'a str> {
+    let prefix = format!("repository '{repo_id}' belongs to project '");
+    let rest = msg.strip_prefix(&prefix)?;
+    let suffix_expected = format!("', expected '{expected_project_id}'");
+    if let Some(actual) = rest.strip_suffix(&suffix_expected)
+        && !actual.is_empty()
+    {
+        return Some(actual);
+    }
+    let suffix_not = format!("', not '{expected_project_id}'");
+    if let Some(actual) = rest.strip_suffix(&suffix_not)
+        && !actual.is_empty()
+    {
+        return Some(actual);
+    }
+    None
+}
+
+fn parse_bound_to_project(msg: &str) -> Option<&str> {
+    let (_, rest) = msg.split_once("bound to project '")?;
+    let (project, _) = rest.split_once('\'')?;
+    (!project.is_empty()).then_some(project)
 }

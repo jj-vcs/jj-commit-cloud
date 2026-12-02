@@ -560,6 +560,50 @@ impl SqliteMetadataStore {
         .await
     }
 
+    pub(super) async fn get_operation_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        op_id: &[u8],
+    ) -> StoreResult<Option<Operation>> {
+        let repo_id = repo_id.to_string();
+        let expected_project_id = expected_project_id.to_string();
+        let op_id = op_id.to_vec();
+        self.with_read_conn(move |conn| {
+            let row: Option<(String, Option<Vec<u8>>)> = conn
+                .query_row(
+                    "SELECT r.project_id, o.proto_bytes
+                     FROM repositories r
+                     LEFT JOIN operations o
+                       ON o.repo_id = r.repo_id AND r.project_id = ?3 AND o.op_id = ?2
+                     WHERE r.repo_id = ?1",
+                    params![repo_id, op_id, expected_project_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    StoreError::Backend(format!("SQLite get_operation_for_project failed: {e}"))
+                })?;
+            let (actual_project, raw) = match row {
+                Some((proj, raw)) => (Some(proj), raw),
+                None => (None, None),
+            };
+            verify_optional_repo_project(
+                &repo_id,
+                actual_project.as_deref(),
+                Some(expected_project_id.as_str()),
+                "reading operations",
+            )?;
+            raw.map(|bytes| {
+                Operation::decode(bytes.as_slice()).map_err(|e| {
+                    StoreError::Corruption(format!("failed to decode Operation protobuf: {e}"))
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
     pub(super) async fn put_operation_impl(
         &self,
         repo_id: &str,
@@ -628,6 +672,72 @@ impl SqliteMetadataStore {
         .await
     }
 
+    pub(super) async fn resolve_operation_id_prefix_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        let repo_id = repo_id.to_string();
+        let expected_project_id = expected_project_id.to_string();
+        let min_id = min_id.to_vec();
+        let max_id = max_id.to_vec();
+        self.with_read_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "SQLite begin resolve_operation_id_prefix_for_project tx failed: {e}"
+                    ))
+                })?;
+            let actual_project: Option<String> = tx
+                .query_row(
+                    "SELECT project_id FROM repositories WHERE repo_id = ?1",
+                    params![repo_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "SQLite resolve_operation_id_prefix_for_project repo lookup failed: {e}"
+                    ))
+                })?;
+            verify_optional_repo_project(
+                &repo_id,
+                actual_project.as_deref(),
+                Some(expected_project_id.as_str()),
+                "resolving operation prefixes",
+            )?;
+
+            let mut stmt = tx
+                .prepare(
+                    "SELECT op_id FROM operations
+                     WHERE repo_id = ?1 AND op_id >= ?2 AND op_id <= ?3
+                     ORDER BY op_id ASC
+                     LIMIT 2",
+                )
+                .map_err(|e| {
+                    StoreError::Backend(format!("SQLite prepare prefix query failed: {e}"))
+                })?;
+            let rows = stmt
+                .query_map(params![repo_id, min_id, max_id], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })
+                .map_err(|e| {
+                    StoreError::Backend(format!("SQLite execute prefix query failed: {e}"))
+                })?;
+            let mut matches = Vec::new();
+            for row in rows {
+                matches.push(row.map_err(|e| {
+                    StoreError::Backend(format!("SQLite read prefix match failed: {e}"))
+                })?);
+            }
+            Ok(matches)
+        })
+        .await
+    }
+
     pub(super) async fn get_view_impl(
         &self,
         repo_id: &str,
@@ -655,6 +765,50 @@ impl SqliteMetadataStore {
         .await
     }
 
+    pub(super) async fn get_view_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<Option<View>> {
+        let repo_id = repo_id.to_string();
+        let expected_project_id = expected_project_id.to_string();
+        let view_id = view_id.to_vec();
+        self.with_read_conn(move |conn| {
+            let row: Option<(String, Option<Vec<u8>>)> = conn
+                .query_row(
+                    "SELECT r.project_id, v.proto_bytes
+                     FROM repositories r
+                     LEFT JOIN views v
+                       ON v.repo_id = r.repo_id AND r.project_id = ?3 AND v.view_id = ?2
+                     WHERE r.repo_id = ?1",
+                    params![repo_id, view_id, expected_project_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    StoreError::Backend(format!("SQLite get_view_for_project failed: {e}"))
+                })?;
+            let (actual_project, raw) = match row {
+                Some((proj, raw)) => (Some(proj), raw),
+                None => (None, None),
+            };
+            verify_optional_repo_project(
+                &repo_id,
+                actual_project.as_deref(),
+                Some(expected_project_id.as_str()),
+                "reading views",
+            )?;
+            raw.map(|bytes| {
+                View::decode(bytes.as_slice()).map_err(|e| {
+                    StoreError::Corruption(format!("failed to decode View protobuf: {e}"))
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
     pub(super) async fn has_view_impl(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<bool> {
         let repo_id = repo_id.to_string();
         let view_id = view_id.to_vec();
@@ -668,6 +822,47 @@ impl SqliteMetadataStore {
                 .optional()
                 .map_err(|e| StoreError::Backend(format!("SQLite has_view failed: {e}")))?;
             Ok(exists.is_some())
+        })
+        .await
+    }
+
+    pub(super) async fn has_view_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<bool> {
+        let repo_id = repo_id.to_string();
+        let expected_project_id = expected_project_id.to_string();
+        let view_id = view_id.to_vec();
+        self.with_read_conn(move |conn| {
+            let row: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT r.project_id,
+                            EXISTS(
+                              SELECT 1 FROM views v
+                              WHERE v.repo_id = r.repo_id AND r.project_id = ?3 AND v.view_id = ?2
+                            )
+                     FROM repositories r
+                     WHERE r.repo_id = ?1",
+                    params![repo_id, view_id, expected_project_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| {
+                    StoreError::Backend(format!("SQLite has_view_for_project failed: {e}"))
+                })?;
+            let (actual_project, exists) = match row {
+                Some((proj, ex)) => (Some(proj), ex != 0),
+                None => (None, false),
+            };
+            verify_optional_repo_project(
+                &repo_id,
+                actual_project.as_deref(),
+                Some(expected_project_id.as_str()),
+                "checking views",
+            )?;
+            Ok(exists)
         })
         .await
     }

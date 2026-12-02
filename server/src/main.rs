@@ -43,8 +43,10 @@ use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use jj_server::auth::{
-    AuthorizedStoreFactory, BearerAuthInterceptor, K8sTokenReviewConfig, OidcAuthConfig,
-    ServerAuthConfig, ServerAuthLayer, load_tokens_from_file, resolve_listen_addrs, scrub_tokens,
+    AuthorizedStoreFactory, BearerAuthInterceptor, CommitTokenAuthority,
+    DEFAULT_COMMIT_TOKEN_TTL_SECONDS, K8sTokenReviewConfig, MAX_COMMIT_TOKEN_TTL_SECONDS,
+    OidcAuthConfig, ProjectAccessPolicy, ServerAuthConfig, ServerAuthLayer, load_tokens_from_file,
+    resolve_listen_addrs, scrub_tokens,
 };
 use jj_server::backend::{
     DEFAULT_STREAM_SPILL_BUDGET_BYTES, DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
@@ -160,7 +162,7 @@ fn prepare_spill_dir(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-// No Debug derive: `auth_tokens` holds secrets.
+// No Debug derive: `auth_tokens` and `commit_token_secret` hold secrets.
 #[derive(Parser)]
 #[command(name = "jj-server", about = "JJ Server")]
 struct Args {
@@ -483,6 +485,38 @@ struct Args {
     )]
     auth_k8s_allowed_service_accounts: Option<Vec<String>>,
 
+    /// Optional shared HMAC-SHA256 secret (>= 16 bytes) for verifying `jjscs1.*` commit-scoped
+    /// read-only tokens presented via `x-jj-server-commit-token` or `Authorization: Bearer`
+    #[arg(
+        long = "commit-token-secret",
+        env = "JJ_SERVER_COMMIT_TOKEN_SECRET",
+        hide_env_values = true
+    )]
+    commit_token_secret: Option<String>,
+
+    /// Optional file containing the HMAC-SHA256 secret for `jjscs1.*` commit-scoped read-only
+    /// tokens (used when `--commit-token-secret` is unset)
+    #[arg(
+        long = "commit-token-secret-file",
+        env = "JJ_SERVER_COMMIT_TOKEN_SECRET_FILE"
+    )]
+    commit_token_secret_file: Option<PathBuf>,
+
+    /// Default TTL in seconds for minted `jjscs1.*` commit-scoped tokens (1..=86400)
+    #[arg(
+        long = "commit-token-ttl-secs",
+        env = "JJ_SERVER_COMMIT_TOKEN_TTL_SECONDS",
+        default_value_t = DEFAULT_COMMIT_TOKEN_TTL_SECONDS,
+        value_parser = parse_commit_token_ttl_secs
+    )]
+    commit_token_ttl_secs: u64,
+
+    /// Optional per-project Kubernetes ServiceAccount allowlist (`<project>=<sa1>,<sa2>;...`,
+    /// where `<project>` may be `*` and `<sa>` is `system:serviceaccount:<ns>:<name>` or
+    /// `<ns>/<name>`). When unset, per-project SA filtering is disabled.
+    #[arg(long = "project-sa-allowlist", env = "JJ_SERVER_PROJECT_SA_ALLOWLIST")]
+    project_sa_allowlist: Option<String>,
+
     /// Optional HTTP listen address for unauthenticated observability endpoints
     /// (`/healthz`, `/statz`, `/perfz`, `/metrics`, plus loopback-only `POST /perfz/reset`),
     /// e.g. `127.0.0.1:9090` (disabled when unset or blank)
@@ -648,6 +682,74 @@ fn validate_grpc_max_message_bytes(bytes: usize) -> Result<usize, String> {
         ));
     }
     Ok(bytes)
+}
+
+fn parse_commit_token_ttl_secs(raw: &str) -> Result<u64, String> {
+    let secs: u64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --commit-token-ttl-secs value {raw:?}"))?;
+    validate_commit_token_ttl_secs(secs)
+}
+
+fn validate_commit_token_ttl_secs(secs: u64) -> Result<u64, String> {
+    if secs == 0 || secs > MAX_COMMIT_TOKEN_TTL_SECONDS as u64 {
+        return Err(format!(
+            "--commit-token-ttl-secs ({secs}) must be in 1..={MAX_COMMIT_TOKEN_TTL_SECONDS}"
+        ));
+    }
+    Ok(secs)
+}
+
+struct ScrubOnDrop(Option<String>);
+
+impl Drop for ScrubOnDrop {
+    fn drop(&mut self) {
+        if let Some(raw) = self.0.take() {
+            let mut secrets = vec![raw];
+            scrub_tokens(&mut secrets);
+        }
+    }
+}
+
+fn build_commit_token_authority(
+    secret: ScrubOnDrop,
+    secret_file: Option<PathBuf>,
+    default_ttl_secs: u64,
+) -> Result<CommitTokenAuthority, String> {
+    validate_commit_token_ttl_secs(default_ttl_secs).and_then(|ttl_secs| {
+        require_non_blank_path(
+            secret_file,
+            "--commit-token-secret-file",
+            "JJ_SERVER_COMMIT_TOKEN_SECRET_FILE",
+        )
+        .and_then(|path| {
+            CommitTokenAuthority::from_secret_or_file(
+                secret.0.as_deref(),
+                path.as_deref(),
+                ttl_secs,
+            )
+        })
+    })
+}
+
+fn resolve_project_access_policy(
+    raw_allowlist: Option<String>,
+    k8s_tokenreview_enabled: bool,
+) -> Result<Option<ProjectAccessPolicy>, String> {
+    match raw_allowlist {
+        Some(raw) => {
+            if !k8s_tokenreview_enabled {
+                return Err(
+                    "--project-sa-allowlist (JJ_SERVER_PROJECT_SA_ALLOWLIST) requires \
+                     --auth-k8s-tokenreview-url to be configured"
+                        .to_string(),
+                );
+            }
+            Ok(Some(ProjectAccessPolicy::parse(&raw)?))
+        }
+        None => Ok(None),
+    }
 }
 
 fn default_server_data_dir() -> PathBuf {
@@ -1107,6 +1209,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let mut args = Args::parse();
+    let commit_token_secret = ScrubOnDrop(args.commit_token_secret.take());
     if cli_postgres_url_has_embedded_password(std::env::args_os()) {
         warn!(
             "--postgres-url was supplied on the command line with an embedded password, which is \
@@ -1316,14 +1419,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let commit_tokens = Arc::new(build_commit_token_authority(
+        commit_token_secret,
+        args.commit_token_secret_file.take(),
+        args.commit_token_ttl_secs,
+    )?);
+    let commit_tokens_enabled = commit_tokens.is_configured();
+    let project_access_policy =
+        resolve_project_access_policy(args.project_sa_allowlist.take(), k8s_config.is_some())?
+            .map(Arc::new);
+    if commit_tokens_enabled {
+        info!(
+            "Commit-scoped read-only tokens enabled (default TTL: {}s)",
+            commit_tokens.default_ttl_secs()
+        );
+    }
+    if project_access_policy.is_some() {
+        info!("Per-project Kubernetes ServiceAccount allowlist enabled");
+    }
+
     let static_auth_enabled = auth.is_enabled();
     let oidc_enabled = oidc_config.is_some();
     let k8s_enabled = k8s_config.is_some();
-    let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
-        static_tokens: auth,
-        oidc: oidc_config,
-        k8s_tokenreview: k8s_config,
-    })?;
+    let auth_layer = ServerAuthLayer::new_with_commit_tokens(
+        ServerAuthConfig {
+            static_tokens: auth,
+            oidc: oidc_config,
+            k8s_tokenreview: k8s_config,
+        },
+        commit_tokens,
+    )?;
     let enforce_actor_repo_suffix = auth_layer.enforce_actor_repo_suffix();
 
     let listen_addrs = resolve_listen_addrs(
@@ -1343,6 +1468,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if k8s_enabled {
             modes.push("k8s-tokenreview");
+        }
+        if commit_tokens_enabled {
+            modes.push("commit-token");
         }
         info!(
             "gRPC authentication enabled (modes: {}, enforce_actor_repo_suffix={})",
@@ -1902,7 +2030,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     let authorizer = AuthorizedStoreFactory::new(store)
-        .with_actor_repo_suffix_enforcement(enforce_actor_repo_suffix);
+        .with_actor_repo_suffix_enforcement(enforce_actor_repo_suffix)
+        .with_project_access_policy(project_access_policy);
     let mut backend_service =
         JjServerBackendService::with_authorized_store(authorizer.clone(), metrics.clone())
             .with_stream_spill_budget_bytes(stream_spill_budget_bytes)
@@ -3469,5 +3598,141 @@ mod tests {
                 "expected --grpc-max-message-bytes {bad:?} to fail"
             );
         }
+    }
+
+    #[test]
+    fn test_cli_commit_token_and_project_sa_allowlist_validation_and_help_hides_secret() {
+        use clap::CommandFactory as _;
+
+        // Verify `--commit-token-secret` sets `hide_env_values = true` and long help never prints
+        // an inline `JJ_SERVER_COMMIT_TOKEN_SECRET=<value>` assignment.
+        let cmd = Args::command();
+        let secret_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "commit_token_secret")
+            .expect("commit_token_secret argument must exist");
+        assert!(
+            secret_arg.is_hide_env_values_set(),
+            "--commit-token-secret must set hide_env_values = true"
+        );
+        let help = Args::command().render_long_help().to_string();
+        assert!(
+            help.contains("JJ_SERVER_COMMIT_TOKEN_SECRET"),
+            "--help should document JJ_SERVER_COMMIT_TOKEN_SECRET:\n{help}"
+        );
+        assert!(
+            !help.contains("JJ_SERVER_COMMIT_TOKEN_SECRET="),
+            "--help must not render JJ_SERVER_COMMIT_TOKEN_SECRET env values:\n{help}"
+        );
+
+        // `--commit-token-ttl-secs` default, valid bounds, and out-of-range rejection even when
+        // commit tokens are disabled.
+        let default_args = Args::try_parse_from(["jj-server"]).unwrap();
+        assert_eq!(
+            default_args.commit_token_ttl_secs,
+            DEFAULT_COMMIT_TOKEN_TTL_SECONDS
+        );
+        assert_eq!(
+            Args::try_parse_from(["jj-server", "--commit-token-ttl-secs=1"])
+                .unwrap()
+                .commit_token_ttl_secs,
+            1
+        );
+        assert_eq!(
+            Args::try_parse_from([
+                "jj-server",
+                &format!("--commit-token-ttl-secs={MAX_COMMIT_TOKEN_TTL_SECONDS}")
+            ])
+            .unwrap()
+            .commit_token_ttl_secs,
+            MAX_COMMIT_TOKEN_TTL_SECONDS as u64
+        );
+        let over_max = (MAX_COMMIT_TOKEN_TTL_SECONDS as u64 + 1).to_string();
+        for bad_ttl in ["0", over_max.as_str(), "", "   ", "abc", "-1"] {
+            assert!(
+                Args::try_parse_from(["jj-server", "--commit-token-ttl-secs", bad_ttl]).is_err(),
+                "expected --commit-token-ttl-secs {bad_ttl:?} to be rejected"
+            );
+        }
+
+        // `build_commit_token_authority` startup validation.
+        assert!(
+            !build_commit_token_authority(
+                ScrubOnDrop(None),
+                None,
+                DEFAULT_COMMIT_TOKEN_TTL_SECONDS
+            )
+            .unwrap()
+            .is_configured()
+        );
+        assert!(build_commit_token_authority(ScrubOnDrop(None), None, 0).is_err());
+        assert!(
+            build_commit_token_authority(
+                ScrubOnDrop(None),
+                None,
+                MAX_COMMIT_TOKEN_TTL_SECONDS as u64 + 1
+            )
+            .is_err()
+        );
+        assert!(
+            build_commit_token_authority(ScrubOnDrop(Some("short".into())), None, 600).is_err(),
+            "short secret must fail"
+        );
+        assert!(
+            build_commit_token_authority(
+                ScrubOnDrop(Some("0123456789abcdef0123456789abcdef".into())),
+                Some(PathBuf::from("   ")),
+                600,
+            )
+            .is_err(),
+            "blank --commit-token-secret-file must fail"
+        );
+        let configured = build_commit_token_authority(
+            ScrubOnDrop(Some("0123456789abcdef0123456789abcdef".into())),
+            None,
+            600,
+        )
+        .unwrap();
+        assert!(configured.is_configured());
+        let commit_only_layer = ServerAuthLayer::new_with_commit_tokens(
+            ServerAuthConfig::default(),
+            Arc::new(configured),
+        )
+        .unwrap();
+        assert!(
+            commit_only_layer.is_enabled(),
+            "commit-token-only ServerAuthLayer must report auth enabled"
+        );
+        assert!(
+            jj_server::auth::enforce_bind_auth_policy(
+                "0.0.0.0",
+                commit_only_layer.is_enabled(),
+                false,
+            )
+            .is_ok()
+        );
+
+        // `--project-sa-allowlist` CLI parsing and startup gating.
+        let acl_args = Args::try_parse_from([
+            "jj-server",
+            "--project-sa-allowlist=proj-a=ns1/sa1;*=sys/admin",
+        ])
+        .unwrap();
+        assert_eq!(
+            acl_args.project_sa_allowlist.as_deref(),
+            Some("proj-a=ns1/sa1;*=sys/admin")
+        );
+        assert!(
+            resolve_project_access_policy(acl_args.project_sa_allowlist.clone(), false)
+                .unwrap_err()
+                .contains("--auth-k8s-tokenreview-url")
+        );
+        assert!(resolve_project_access_policy(Some("proj-a=ns1/sa1,".into()), true).is_err());
+        let policy = resolve_project_access_policy(acl_args.project_sa_allowlist, true)
+            .unwrap()
+            .expect("policy should be parsed");
+        assert!(policy.is_service_account_allowed("proj-a", "system:serviceaccount:ns1:sa1"));
+        assert!(!policy.is_service_account_allowed("proj-b", "system:serviceaccount:ns1:sa1"));
+        assert!(policy.is_service_account_allowed("proj-b", "system:serviceaccount:sys:admin"));
     }
 }

@@ -25,7 +25,7 @@
 use jj_server_common::workspace::WorkspaceState;
 
 use super::CompositeStore;
-use crate::store::{StoreError, StoreResult, verify_optional_repo_project};
+use crate::store::{StoreError, StoreResult};
 
 impl CompositeStore {
     pub async fn get_workspace(
@@ -40,27 +40,26 @@ impl CompositeStore {
         res
     }
 
-    /// Reads a workspace together with its verified owning `project_id`, failing with
-    /// [`StoreError::RepoNotFound`] or [`StoreError::FailedPrecondition`] if `repo_id` is
-    /// deleted or re-bound to a different project while reading.
+    /// Atomically reads a workspace together with its live owning `project_id`, failing with
+    /// [`StoreError::RepoNotFound`] if `repo_id` is not registered.
     pub async fn get_workspace_with_project(
         &self,
         repo_id: &str,
         workspace_name: &str,
     ) -> StoreResult<(String, Option<WorkspaceState>)> {
-        let project_id = self
-            .resolve_repo_project(repo_id, "reading workspaces")
-            .await?;
-        let ws = self.metadata.get_workspace(repo_id, workspace_name).await?;
-        let actual = self.metadata.get_repo_project_id(repo_id).await?;
-        let res = verify_optional_repo_project(
-            repo_id,
-            actual.as_deref(),
-            Some(&project_id),
-            "reading workspaces",
-        );
-        self.evict_repo_project_on_error(repo_id, Some(&project_id), &res);
-        res?;
+        let res = self
+            .metadata
+            .get_repo_project_and_workspace(repo_id, workspace_name)
+            .await;
+        self.evict_repo_project_on_error(repo_id, None, &res);
+        let Some((project_id, ws)) = res? else {
+            self.evict_repo_project(repo_id);
+            return Err(StoreError::RepoNotFound {
+                repo_id: repo_id.to_string(),
+                action: "reading workspaces".to_string(),
+            });
+        };
+        self.evict_repo_project_if_cached_differs(repo_id, &project_id);
         Ok((project_id, ws))
     }
 
@@ -138,6 +137,28 @@ impl CompositeStore {
         res
     }
 
+    pub async fn list_workspaces_page_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        after_workspace_name: Option<&str>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> StoreResult<(Vec<WorkspaceState>, bool)> {
+        let res = self
+            .metadata
+            .list_workspaces_page_for_project(
+                repo_id,
+                expected_project_id,
+                after_workspace_name,
+                limit,
+                max_bytes,
+            )
+            .await;
+        self.evict_repo_project_on_error(repo_id, Some(expected_project_id), &res);
+        res
+    }
+
     pub async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool> {
         match self
             .ensure_repo_registered(repo_id, "deleting workspaces")
@@ -153,6 +174,24 @@ impl CompositeStore {
             .await;
         self.evict_repo_project_on_error(repo_id, None, &res);
         res
+    }
+
+    pub async fn delete_workspace_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<bool> {
+        let res = self
+            .metadata
+            .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+            .await;
+        self.evict_repo_project_on_error(repo_id, Some(expected_project_id), &res);
+        match res {
+            Ok(existed) => Ok(existed),
+            Err(StoreError::RepoNotFound { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 }
 

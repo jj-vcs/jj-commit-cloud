@@ -542,15 +542,217 @@ pub(crate) async fn run_op_and_workspace_metadata_contract_tests(meta: &dyn Meta
         .await
         .unwrap();
     assert!(more1);
-    assert_eq!(p1, vec![ws1_v2]);
+    assert_eq!(p1, vec![ws1_v2.clone()]);
     let (p2, more2) = meta
         .list_workspaces_page(&repo_id, Some("ws-1"), 10, None)
         .await
         .unwrap();
     assert!(!more2);
-    assert_eq!(p2, vec![ws2]);
+    assert_eq!(p2, vec![ws2.clone()]);
+
+    // Atomic `*_for_project` reads and workspace deletion enforce project binding in-store.
+    let other_proj = format!("ct-ops-other-{}", &tag[..8]);
+    let absent_view = vec![0xef; jj_server_common::VIEW_ID_LENGTH];
+    let absent_op = vec![0xef; jj_server_common::OPERATION_ID_LENGTH];
+
+    assert_eq!(
+        meta.get_view_for_project(&repo_id, &proj_id, &view_id)
+            .await
+            .unwrap(),
+        Some(view.clone())
+    );
+    assert_eq!(
+        meta.get_view_for_project(&repo_id, &proj_id, &absent_view)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        meta.has_view_for_project(&repo_id, &proj_id, &view_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !meta
+            .has_view_for_project(&repo_id, &proj_id, &absent_view)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        meta.get_operation_for_project(&repo_id, &proj_id, &op_a)
+            .await
+            .unwrap(),
+        Some(op_a_msg.clone())
+    );
+    assert_eq!(
+        meta.get_operation_for_project(&repo_id, &proj_id, &absent_op)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        meta.resolve_operation_id_prefix_for_project(&repo_id, &proj_id, &min_1122, &max_1122)
+            .await
+            .unwrap(),
+        vec![op_b.clone()]
+    );
+    let (fp1, fmore1) = meta
+        .list_workspaces_page_for_project(&repo_id, &proj_id, None, 1, None)
+        .await
+        .unwrap();
+    assert!(fmore1);
+    assert_eq!(fp1, vec![ws1_v2.clone()]);
+    let (fp2, fmore2) = meta
+        .list_workspaces_page_for_project(&repo_id, &proj_id, Some("ws-1"), 10, None)
+        .await
+        .unwrap();
+    assert!(!fmore2);
+    assert_eq!(fp2, vec![ws2.clone()]);
+    let (fp0, fmore0) = meta
+        .list_workspaces_page_for_project(&repo_id, &proj_id, None, 0, None)
+        .await
+        .unwrap();
+    assert!(fp0.is_empty() && !fmore0);
+
+    // Wrong project must fail with FailedPrecondition and never mutate workspaces.
+    assert!(matches!(
+        meta.get_view_for_project(&repo_id, &other_proj, &view_id)
+            .await,
+        Err(StoreError::FailedPrecondition(_))
+    ));
+    assert!(matches!(
+        meta.has_view_for_project(&repo_id, &other_proj, &view_id)
+            .await,
+        Err(StoreError::FailedPrecondition(_))
+    ));
+    assert!(matches!(
+        meta.get_operation_for_project(&repo_id, &other_proj, &op_a)
+            .await,
+        Err(StoreError::FailedPrecondition(_))
+    ));
+    assert!(matches!(
+        meta.resolve_operation_id_prefix_for_project(&repo_id, &other_proj, &min_1122, &max_1122)
+            .await,
+        Err(StoreError::FailedPrecondition(_))
+    ));
+    assert!(matches!(
+        meta.list_workspaces_page_for_project(&repo_id, &other_proj, None, 10, None)
+            .await,
+        Err(StoreError::FailedPrecondition(_))
+    ));
+    assert!(matches!(
+        meta.list_workspaces_page_for_project(&repo_id, &other_proj, None, 0, None)
+            .await,
+        Err(StoreError::FailedPrecondition(_))
+    ));
+    assert!(matches!(
+        meta.delete_workspace_for_project(&repo_id, &other_proj, "ws-2")
+            .await,
+        Err(StoreError::FailedPrecondition(_))
+    ));
+    assert_eq!(
+        meta.get_workspace(&repo_id, "ws-2").await.unwrap(),
+        Some(ws2)
+    );
+
+    // Missing repo must fail with RepoNotFound on all `*_for_project` methods.
+    assert!(matches!(
+        meta.get_view_for_project(&missing_repo, &proj_id, &view_id)
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    assert!(matches!(
+        meta.has_view_for_project(&missing_repo, &proj_id, &view_id)
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    assert!(matches!(
+        meta.get_operation_for_project(&missing_repo, &proj_id, &op_a)
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    assert!(matches!(
+        meta.resolve_operation_id_prefix_for_project(&missing_repo, &proj_id, &min_1122, &max_1122)
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    assert!(matches!(
+        meta.list_workspaces_page_for_project(&missing_repo, &proj_id, None, 10, None)
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    assert!(matches!(
+        meta.list_workspaces_page_for_project(&missing_repo, &proj_id, None, 0, None)
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+    assert!(matches!(
+        meta.delete_workspace_for_project(&missing_repo, &proj_id, "ws-2")
+            .await,
+        Err(StoreError::RepoNotFound { .. })
+    ));
+
+    // Atomic `get_repo_project_and_workspace` contract: returns `Some((proj_id, Some(ws)))`
+    // for existing workspace, `Some((proj_id, None))` for absent workspace on live repo, and
+    // `None` for unregistered repo.
+    assert_eq!(
+        meta.get_repo_project_and_workspace(&repo_id, "ws-1")
+            .await
+            .unwrap(),
+        Some((proj_id.clone(), Some(ws1_v2.clone())))
+    );
+    assert_eq!(
+        meta.get_repo_project_and_workspace(&repo_id, "absent-ws")
+            .await
+            .unwrap(),
+        Some((proj_id.clone(), None))
+    );
+    assert_eq!(
+        meta.get_repo_project_and_workspace(&missing_repo, "ws-1")
+            .await
+            .unwrap(),
+        None
+    );
+
+    assert!(
+        meta.delete_workspace_for_project(&repo_id, &proj_id, "ws-2")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !meta
+            .delete_workspace_for_project(&repo_id, &proj_id, "ws-2")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        meta.get_repo_project_and_workspace(&repo_id, "ws-2")
+            .await
+            .unwrap(),
+        Some((proj_id.clone(), None))
+    );
     assert!(meta.delete_workspace(&repo_id, "ws-1").await.unwrap());
     assert!(!meta.delete_workspace(&repo_id, "ws-1").await.unwrap());
+    assert!(
+        meta.delete_repository(&repo_id, Some(&proj_id))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        meta.get_repo_project_and_workspace(&repo_id, "ws-1")
+            .await
+            .unwrap(),
+        None
+    );
+    meta.register_repo_in_project(&repo_id, &other_proj, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        meta.get_repo_project_and_workspace(&repo_id, "ws-1")
+            .await
+            .unwrap(),
+        Some((other_proj, None))
+    );
 }
 
 #[tokio::test]
@@ -560,8 +762,9 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
     /// Intercepts `put_operation_for_project`, `update_op_heads_for_project`,
     /// `update_op_heads_cas_for_project`, `publish_operation_for_project`, and
     /// `put_workspace_cas_for_project` right before the serializable write transaction runs
-    /// (and optionally `get_operation` / `get_view` during validation) to simulate concurrent
-    /// `DeleteRepository` (+ optional same- or cross-project re-registration).
+    /// (and optionally `get_operation*` / `get_view*` / `has_view_for_project` during validation)
+    /// to simulate concurrent `DeleteRepository` (+ optional same- or cross-project
+    /// re-registration).
     struct RecreateSameProjectBeforeHeadTx {
         inner: Arc<dyn MetadataStore>,
         repo_id: String,
@@ -781,6 +984,17 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
             self.maybe_trigger_validation_race().await?;
             self.inner.get_operation(repo_id, op_id).await
         }
+        async fn get_operation_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            op_id: &[u8],
+        ) -> StoreResult<Option<Operation>> {
+            self.maybe_trigger_validation_race().await?;
+            self.inner
+                .get_operation_for_project(repo_id, expected_project_id, op_id)
+                .await
+        }
         async fn put_operation(
             &self,
             repo_id: &str,
@@ -818,9 +1032,47 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
                 .resolve_operation_id_prefix(repo_id, min_id, max_id)
                 .await
         }
+        async fn resolve_operation_id_prefix_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            min_id: &[u8],
+            max_id: &[u8],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .resolve_operation_id_prefix_for_project(
+                    repo_id,
+                    expected_project_id,
+                    min_id,
+                    max_id,
+                )
+                .await
+        }
         async fn get_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<Option<View>> {
             self.maybe_trigger_validation_race().await?;
             self.inner.get_view(repo_id, view_id).await
+        }
+        async fn get_view_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+        ) -> StoreResult<Option<View>> {
+            self.maybe_trigger_validation_race().await?;
+            self.inner
+                .get_view_for_project(repo_id, expected_project_id, view_id)
+                .await
+        }
+        async fn has_view_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+        ) -> StoreResult<bool> {
+            self.maybe_trigger_validation_race().await?;
+            self.inner
+                .has_view_for_project(repo_id, expected_project_id, view_id)
+                .await
         }
         async fn put_view(&self, repo_id: &str, view_id: &[u8], view: &View) -> StoreResult<()> {
             self.inner.put_view(repo_id, view_id, view).await
@@ -941,6 +1193,15 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
         ) -> StoreResult<Option<WorkspaceState>> {
             self.inner.get_workspace(repo_id, workspace_name).await
         }
+        async fn get_repo_project_and_workspace(
+            &self,
+            repo_id: &str,
+            workspace_name: &str,
+        ) -> StoreResult<Option<(String, Option<WorkspaceState>)>> {
+            self.inner
+                .get_repo_project_and_workspace(repo_id, workspace_name)
+                .await
+        }
         async fn put_workspace_cas(
             &self,
             workspace: &WorkspaceState,
@@ -970,8 +1231,36 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
         async fn list_workspaces(&self, repo_id: &str) -> StoreResult<Vec<WorkspaceState>> {
             self.inner.list_workspaces(repo_id).await
         }
+        async fn list_workspaces_page_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            after_workspace_name: Option<&str>,
+            limit: usize,
+            max_bytes: Option<usize>,
+        ) -> StoreResult<(Vec<WorkspaceState>, bool)> {
+            self.inner
+                .list_workspaces_page_for_project(
+                    repo_id,
+                    expected_project_id,
+                    after_workspace_name,
+                    limit,
+                    max_bytes,
+                )
+                .await
+        }
         async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool> {
             self.inner.delete_workspace(repo_id, workspace_name).await
+        }
+        async fn delete_workspace_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            workspace_name: &str,
+        ) -> StoreResult<bool> {
+            self.inner
+                .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+                .await
         }
     }
 

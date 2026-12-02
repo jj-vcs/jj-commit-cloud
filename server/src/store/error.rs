@@ -70,6 +70,9 @@ pub enum StoreError {
     #[error("storage backend resource exhausted: {0}")]
     ResourceExhausted(String),
 
+    #[error("{0}")]
+    AccessDenied(String),
+
     #[error("storage backend permission denied: {0}")]
     PermissionDenied(String),
 
@@ -106,6 +109,9 @@ impl From<StoreError> for tonic::Status {
                 crate::resilience::sanitize_grpc_error_message(&err.to_string()),
             ),
             err @ StoreError::OutOfRange(_) => tonic::Status::out_of_range(
+                crate::resilience::sanitize_grpc_error_message(&err.to_string()),
+            ),
+            err @ StoreError::AccessDenied(_) => tonic::Status::permission_denied(
                 crate::resilience::sanitize_grpc_error_message(&err.to_string()),
             ),
             // Infrastructure/backend errors log full details server-side and return generic
@@ -167,6 +173,7 @@ mod tests {
                 StoreError::PermissionDenied("x".into()),
                 Code::PermissionDenied,
             ),
+            (StoreError::AccessDenied("x".into()), Code::PermissionDenied),
             // Backend auth errors map to INTERNAL so clients do not misread them as caller
             // token rejections and `MetricsLayer` still records RPC latency.
             (StoreError::Unauthenticated("x".into()), Code::Internal),
@@ -185,7 +192,7 @@ mod tests {
     #[test]
     fn status_conversion_sanitizes_client_errors_and_redacts_internal_storage_errors() {
         let raw = format!("bad input\r\nwith\0controls {}", "x".repeat(4000));
-        let client_status = tonic::Status::from(StoreError::InvalidArgument(raw));
+        let client_status = tonic::Status::from(StoreError::InvalidArgument(raw.clone()));
         assert_eq!(client_status.code(), Code::InvalidArgument);
         assert!(client_status.message().len() <= MAX_GRPC_ERROR_MESSAGE_BYTES);
         assert!(
@@ -195,6 +202,25 @@ mod tests {
                 .any(|b| b.is_ascii_control())
         );
         assert!(client_status.message().ends_with("..."));
+
+        let access_status = tonic::Status::from(StoreError::AccessDenied(
+            "service account \"sa\" is not authorized for this project".into(),
+        ));
+        assert_eq!(access_status.code(), Code::PermissionDenied);
+        assert_eq!(
+            access_status.message(),
+            "service account \"sa\" is not authorized for this project"
+        );
+        let sanitized_access = tonic::Status::from(StoreError::AccessDenied(raw));
+        assert_eq!(sanitized_access.code(), Code::PermissionDenied);
+        assert!(sanitized_access.message().len() <= MAX_GRPC_ERROR_MESSAGE_BYTES);
+        assert!(
+            !sanitized_access
+                .message()
+                .bytes()
+                .any(|b| b.is_ascii_control())
+        );
+        assert!(sanitized_access.message().ends_with("..."));
 
         let secret_detail = "SQLSTATE 42P01 relation \"secret_tbl\" at /var/lib/pg/data https://internal.bucket/xml";
         for (err, expected_code) in [

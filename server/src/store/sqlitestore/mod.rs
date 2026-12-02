@@ -686,6 +686,16 @@ impl MetadataStore for SqliteMetadataStore {
         self.get_operation_impl(repo_id, op_id).await
     }
 
+    async fn get_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        op_id: &[u8],
+    ) -> StoreResult<Option<Operation>> {
+        self.get_operation_for_project_impl(repo_id, expected_project_id, op_id)
+            .await
+    }
+
     async fn put_operation(&self, repo_id: &str, op_id: &[u8], op: &Operation) -> StoreResult<()> {
         self.put_operation_impl(repo_id, op_id, op).await
     }
@@ -718,12 +728,48 @@ impl MetadataStore for SqliteMetadataStore {
             .await
     }
 
+    async fn resolve_operation_id_prefix_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        self.resolve_operation_id_prefix_for_project_impl(
+            repo_id,
+            expected_project_id,
+            min_id,
+            max_id,
+        )
+        .await
+    }
+
     async fn get_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<Option<View>> {
         self.get_view_impl(repo_id, view_id).await
     }
 
+    async fn get_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<Option<View>> {
+        self.get_view_for_project_impl(repo_id, expected_project_id, view_id)
+            .await
+    }
+
     async fn has_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<bool> {
         self.has_view_impl(repo_id, view_id).await
+    }
+
+    async fn has_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<bool> {
+        self.has_view_for_project_impl(repo_id, expected_project_id, view_id)
+            .await
     }
 
     async fn put_view(&self, repo_id: &str, view_id: &[u8], view: &View) -> StoreResult<()> {
@@ -846,6 +892,15 @@ impl MetadataStore for SqliteMetadataStore {
         self.get_workspace_impl(repo_id, workspace_name).await
     }
 
+    async fn get_repo_project_and_workspace(
+        &self,
+        repo_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<Option<(String, Option<WorkspaceState>)>> {
+        self.get_repo_project_and_workspace_impl(repo_id, workspace_name)
+            .await
+    }
+
     async fn put_workspace_cas(
         &self,
         workspace: &WorkspaceState,
@@ -888,7 +943,36 @@ impl MetadataStore for SqliteMetadataStore {
             .await
     }
 
+    #[allow(deprecated)]
+    async fn list_workspaces_page_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        after_workspace_name: Option<&str>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> StoreResult<(Vec<WorkspaceState>, bool)> {
+        self.list_workspaces_page_for_project_impl(
+            repo_id,
+            expected_project_id,
+            after_workspace_name,
+            limit,
+            max_bytes,
+        )
+        .await
+    }
+
     async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool> {
         self.delete_workspace_impl(repo_id, workspace_name).await
+    }
+
+    async fn delete_workspace_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<bool> {
+        self.delete_workspace_for_project_impl(repo_id, expected_project_id, workspace_name)
+            .await
     }
 }

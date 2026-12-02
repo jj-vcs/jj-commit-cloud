@@ -2067,6 +2067,13 @@ async fn test_postgres_project_checked_writes_prevent_cross_project_toctou() {
             .is_none()
     );
 
+    assert_eq!(
+        meta.get_repo_project_and_workspace(&repo_id, "default")
+            .await
+            .unwrap(),
+        Some((proj_a.clone(), None))
+    );
+
     meta.put_workspace_cas_for_project(&proj_a, &ws, Some(&[]), true)
         .await
         .unwrap();
@@ -2074,12 +2081,30 @@ async fn test_postgres_project_checked_writes_prevent_cross_project_toctou() {
         meta.get_workspace(&repo_id, "default").await.unwrap(),
         Some(ws.clone())
     );
+    assert_eq!(
+        meta.get_repo_project_and_workspace(&repo_id, "default")
+            .await
+            .unwrap(),
+        Some((proj_a.clone(), Some(ws.clone())))
+    );
+    assert_eq!(
+        meta.get_repo_project_and_workspace(&repo_id, "absent")
+            .await
+            .unwrap(),
+        Some((proj_a.clone(), None))
+    );
 
-    // After repo deletion, project-checked writes return RepoNotFound.
+    // After repo deletion, project-checked writes return RepoNotFound and atomic lookup returns None.
     assert!(
         meta.delete_repository(&repo_id, Some(&proj_a))
             .await
             .unwrap()
+    );
+    assert_eq!(
+        meta.get_repo_project_and_workspace(&repo_id, "default")
+            .await
+            .unwrap(),
+        None
     );
     assert!(matches!(
         meta.put_workspace_cas_for_project(&proj_a, &ws, Some(&op3_id), true)
