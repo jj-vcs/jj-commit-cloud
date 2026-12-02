@@ -1715,3 +1715,154 @@ async fn test_server_index_checks_rpc_deadline_before_commit_cache_hit() {
         "expired deadline checks must run before consuming IndexWalkBudget visits"
     );
 }
+
+#[tokio::test]
+async fn test_server_op_store_view_cache_hits_and_enforces_deadline() {
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("view-cache-repo", Some("view-cache-proj"), None)
+        .await
+        .unwrap();
+
+    let op_store = ServerOpStore::with_project_id(
+        store.clone(),
+        "view-cache-repo".to_string(),
+        "view-cache-proj".to_string(),
+    );
+
+    let root_view_id = ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
+    let root_view = op_store.read_view(&root_view_id).await.unwrap();
+    let written_id = op_store.write_view(&root_view).await.unwrap();
+
+    // Deleting the repository removes the backing store entry, proving the subsequent read is
+    // served from `op_store`'s per-request `view_cache`.
+    assert!(
+        store
+            .delete_repository("view-cache-repo", Some("view-cache-proj"))
+            .await
+            .unwrap()
+    );
+    let cached_view = op_store.read_view(&written_id).await.unwrap();
+    assert_eq!(cached_view, root_view);
+
+    // Even when a view is cached, an expired RPC deadline must fail fast with DeadlineExceeded.
+    let expired = std::time::Instant::now() - std::time::Duration::from_millis(1);
+    let err = crate::resilience::with_rpc_deadline(Some(expired), op_store.read_view(&written_id))
+        .await
+        .unwrap_err();
+    match err {
+        OpStoreError::Other(inner) => {
+            let store_err = inner
+                .downcast_ref::<StoreError>()
+                .expect("expected StoreError::DeadlineExceeded");
+            assert!(matches!(store_err, StoreError::DeadlineExceeded(_)));
+        }
+        other => panic!("expected OpStoreError::Other(DeadlineExceeded), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_server_op_store_view_cache_fills_on_read_and_is_per_request() {
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("view-read-cache-repo", Some("view-read-cache-proj"), None)
+        .await
+        .unwrap();
+
+    let writer = ServerOpStore::with_project_id(
+        store.clone(),
+        "view-read-cache-repo".to_string(),
+        "view-read-cache-proj".to_string(),
+    );
+    let root_view_id = ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
+    let view = writer.read_view(&root_view_id).await.unwrap();
+    let view_id = writer.write_view(&view).await.unwrap();
+    assert_ne!(view_id, root_view_id);
+
+    // Warm the cache on a separate ServerOpStore via read_view.
+    let reader = ServerOpStore::with_project_id(
+        store.clone(),
+        "view-read-cache-repo".to_string(),
+        "view-read-cache-proj".to_string(),
+    );
+    assert_eq!(reader.read_view(&view_id).await.unwrap(), view);
+
+    // Delete the repo so backing-store reads fail.
+    assert!(
+        store
+            .delete_repository("view-read-cache-repo", Some("view-read-cache-proj"))
+            .await
+            .unwrap()
+    );
+
+    // The warmed instance still serves the view from its cache.
+    assert_eq!(reader.read_view(&view_id).await.unwrap(), view);
+
+    // A fresh ServerOpStore has an empty cache and fails with RepoNotFound.
+    let fresh = ServerOpStore::with_project_id(
+        store.clone(),
+        "view-read-cache-repo".to_string(),
+        "view-read-cache-proj".to_string(),
+    );
+    let err = fresh.read_view(&view_id).await.unwrap_err();
+    match err {
+        OpStoreError::Other(inner) => {
+            let store_err = inner
+                .downcast_ref::<StoreError>()
+                .expect("expected StoreError::RepoNotFound");
+            assert!(matches!(store_err, StoreError::RepoNotFound { .. }));
+        }
+        other => panic!("expected OpStoreError::Other(RepoNotFound), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_server_op_store_write_view_caches_canonical_view() {
+    use jj_lib::op_store::{RefTarget, RemoteView};
+    use jj_lib::ref_name::{RefNameBuf, RemoteNameBuf};
+
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("view-canon-repo", Some("view-canon-proj"), None)
+        .await
+        .unwrap();
+
+    let writer = ServerOpStore::with_project_id(
+        store.clone(),
+        "view-canon-repo".to_string(),
+        "view-canon-proj".to_string(),
+    );
+    let root_view_id = ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
+    let mut view = writer.read_view(&root_view_id).await.unwrap();
+    let root_commit_id = view.head_ids.iter().next().unwrap().clone();
+    // Add an empty RemoteView and a redundant conflict RefTarget, both of which
+    // `view_from_proto` drops/simplifies on read.
+    view.remote_views
+        .insert(RemoteNameBuf::from("origin"), RemoteView::default());
+    view.local_bookmarks.insert(
+        RefNameBuf::from("main"),
+        RefTarget::from_legacy_form(
+            [root_commit_id.clone()],
+            [root_commit_id.clone(), root_commit_id],
+        ),
+    );
+
+    let view_id = writer.write_view(&view).await.unwrap();
+    let cached = writer.read_view(&view_id).await.unwrap();
+
+    let fresh_reader = ServerOpStore::with_project_id(
+        store.clone(),
+        "view-canon-repo".to_string(),
+        "view-canon-proj".to_string(),
+    );
+    let uncached = fresh_reader.read_view(&view_id).await.unwrap();
+
+    assert_ne!(
+        view, uncached,
+        "test input must differ from canonicalized view_from_proto output"
+    );
+    assert_eq!(
+        cached, uncached,
+        "write_view cache hit must match uncached read_view output"
+    );
+}

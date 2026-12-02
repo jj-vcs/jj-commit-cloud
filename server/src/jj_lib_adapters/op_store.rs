@@ -16,8 +16,8 @@
 //!
 //! # Authority and Crash-Safety Ordering
 //! Validates persisted operation and view digests on read, persists new views and
-//! operations through [`CompositeStore`], enforces [`OpWalkBudget`] on every read
-//! (including cache hits), and caches decoded operations strictly per request.
+//! operations through [`CompositeStore`], enforces [`OpWalkBudget`] on every operation read
+//! (including cache hits), and caches decoded operations and views strictly per request.
 
 use std::collections::HashMap;
 use std::fmt::{self, Debug};
@@ -43,6 +43,8 @@ use crate::store::{CompositeStore, IdPrefixResolution, StoreError};
 pub const MAX_OP_WALK_VISITED: usize = 10_000;
 
 const OPERATION_CACHE_CAPACITY: usize = 16_384;
+
+const VIEW_CACHE_CAPACITY: usize = 1_024;
 
 /// Typed error returned inside `OpStoreError::Other` when operation reads exceed
 /// [`OpWalkBudget`].
@@ -205,6 +207,7 @@ pub struct ServerOpStore {
     budget: OpWalkBudget,
     repo_verified: OnceLock<()>,
     operation_cache: Mutex<BoundedCache<OperationId, Operation>>,
+    view_cache: Mutex<BoundedCache<ViewId, Arc<View>>>,
 }
 
 impl Debug for ServerOpStore {
@@ -231,6 +234,7 @@ impl ServerOpStore {
             budget,
             repo_verified: OnceLock::new(),
             operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
+            view_cache: Mutex::new(BoundedCache::with_capacity(VIEW_CACHE_CAPACITY)),
         }
     }
 
@@ -256,6 +260,7 @@ impl ServerOpStore {
             budget,
             repo_verified: OnceLock::new(),
             operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
+            view_cache: Mutex::new(BoundedCache::with_capacity(VIEW_CACHE_CAPACITY)),
         }
     }
 
@@ -275,6 +280,7 @@ impl ServerOpStore {
             budget,
             repo_verified: verified,
             operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
+            view_cache: Mutex::new(BoundedCache::with_capacity(VIEW_CACHE_CAPACITY)),
         }
     }
 
@@ -416,6 +422,15 @@ impl OpStore for ServerOpStore {
 
     async fn read_view(&self, id: &ViewId) -> OpStoreResult<View> {
         Self::check_rpc_deadline()?;
+        let cached = self
+            .view_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned();
+        if let Some(view) = cached {
+            return Ok((*view).clone());
+        }
         self.ensure_repo_verified("reading views").await?;
         if let Some(view) = self
             .store
@@ -424,7 +439,12 @@ impl OpStore for ServerOpStore {
             .map_err(|e| OpStoreError::Other(e.into()))?
         {
             validate_stored_view(id, &view).map_err(|e| OpStoreError::Other(e.into()))?;
-            return view_from_proto(view);
+            let converted = Arc::new(view_from_proto(view)?);
+            self.view_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), Arc::clone(&converted));
+            return Ok((*converted).clone());
         }
 
         if id.as_bytes() == cc_common::ROOT_VIEW_ID_BYTES {
@@ -434,7 +454,12 @@ impl OpStore for ServerOpStore {
                 local_bookmarks: HashMap::new(),
                 remote_bookmarks: HashMap::new(),
             };
-            return view_from_proto(root_view);
+            let converted = Arc::new(view_from_proto(root_view)?);
+            self.view_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), Arc::clone(&converted));
+            return Ok((*converted).clone());
         }
 
         Err(OpStoreError::ObjectNotFound {
@@ -447,6 +472,9 @@ impl OpStore for ServerOpStore {
     async fn write_view(&self, view: &View) -> OpStoreResult<ViewId> {
         Self::check_rpc_deadline()?;
         let view_proto = view_to_proto(view)?;
+        // Canonicalize via view_from_proto so cached reads match uncached reads (which
+        // simplify RefTargets and drop empty RemoteViews).
+        let canonical = Arc::new(view_from_proto(view_proto.clone())?);
         let view_id_bytes = hash_view(&view_proto).map_err(|e| OpStoreError::Other(e.into()))?;
         match &self.pinned_project_id {
             Some(pid) => {
@@ -462,7 +490,12 @@ impl OpStore for ServerOpStore {
                     .map_err(|e| OpStoreError::Other(e.into()))?;
             }
         }
-        Ok(ViewId::from_bytes(&view_id_bytes))
+        let view_id = ViewId::from_bytes(&view_id_bytes);
+        self.view_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(view_id.clone(), canonical);
+        Ok(view_id)
     }
 
     async fn resolve_operation_id_prefix(

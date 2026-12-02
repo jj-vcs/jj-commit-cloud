@@ -28,7 +28,8 @@
 //! generation numbers, enforces per-walk and aggregate visit budgets, caches commit graph
 //! nodes per request, and surfaces missing or malformed rows as [`StoreError::Corruption`].
 //! [`ServerOpStore`] validates persisted digests, pins writes to `project_id`, enforces
-//! [`OpWalkBudget`] on every read (including cache hits), and caches operations per request.
+//! [`OpWalkBudget`] on every operation read (including cache hits), and caches operations and views
+//! per request.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Executes in-process inside jj-cc-server with zero loopback gRPC serialization.

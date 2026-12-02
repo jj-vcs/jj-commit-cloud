@@ -3119,6 +3119,7 @@ async fn k8s_tokenreview_positive_cache_caps_ttl_by_jwt_exp_and_skips_expired_ex
         .verify_detailed(&short_exp_tok)
         .await
         .expect("short_exp_tok should initially verify");
+    assert!(first.stable_caller_key.is_some());
     let valid_until = first
         .valid_until
         .expect("unexpired JWT should populate positive cache");
@@ -3135,6 +3136,7 @@ async fn k8s_tokenreview_positive_cache_caps_ttl_by_jwt_exp_and_skips_expired_ex
         .await
         .expect("call before exp should hit positive cache");
     assert_eq!(cached.identity.subject, first.identity.subject);
+    assert_eq!(cached.stable_caller_key, first.stable_caller_key);
     assert_eq!(state.requests.load(Ordering::SeqCst), 1);
 
     // Wait past `valid_until` (JWT `exp`), reject upstream, and verify TokenReview is re-queried
