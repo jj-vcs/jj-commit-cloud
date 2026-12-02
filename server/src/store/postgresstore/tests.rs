@@ -1372,6 +1372,37 @@ fn retryable_sqlstate_detects_serialization_and_deadlock_only() {
 }
 
 #[test]
+fn is_healthy_pg_sqlstate_evicts_stale_statement_and_connection_errors() {
+    for evict in [
+        SqlState::INVALID_SQL_STATEMENT_NAME,
+        SqlState::FEATURE_NOT_SUPPORTED,
+        SqlState::DUPLICATE_PSTATEMENT,
+        SqlState::INVALID_BINARY_REPRESENTATION,
+        SqlState::PROTOCOL_VIOLATION,
+        SqlState::CONNECTION_EXCEPTION,
+        SqlState::CONNECTION_FAILURE,
+    ] {
+        assert!(
+            !is_healthy_pg_sqlstate(&evict),
+            "expected SQLSTATE {} to trigger pool eviction",
+            evict.code()
+        );
+    }
+    for healthy in [
+        SqlState::UNIQUE_VIOLATION,
+        SqlState::FOREIGN_KEY_VIOLATION,
+        SqlState::T_R_SERIALIZATION_FAILURE,
+        SqlState::T_R_DEADLOCK_DETECTED,
+    ] {
+        assert!(
+            is_healthy_pg_sqlstate(&healthy),
+            "expected SQLSTATE {} to keep pooled connection",
+            healthy.code()
+        );
+    }
+}
+
+#[test]
 fn pg_statement_timeout_ms_clamps_submillisecond_and_upper_bounds() {
     assert_eq!(pg_statement_timeout_ms(Duration::from_nanos(1)), 1);
     assert_eq!(pg_statement_timeout_ms(Duration::from_micros(999)), 1);
@@ -2986,4 +3017,310 @@ async fn evict_on_incomplete_bounds_cancel_requests_on_drop_and_evicts_all_clien
     }
 
     mock_pg.abort();
+}
+
+#[tokio::test]
+async fn prepare_cached_fails_fast_on_expired_deadline_and_evicts_on_timeout() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::sync::Semaphore;
+
+    const CANCEL_REQUEST_CODE: [u8; 4] = [0x04, 0xd2, 0x16, 0x2e];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel_requests = Arc::new(AtomicUsize::new(0));
+    let cancel_count_srv = Arc::clone(&cancel_requests);
+
+    let mock_pg = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let cancel_count = Arc::clone(&cancel_count_srv);
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 8];
+                if stream.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let msg_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                let code = [hdr[4], hdr[5], hdr[6], hdr[7]];
+                let remaining = msg_len.saturating_sub(8);
+                let mut rest = vec![0u8; remaining];
+                if remaining > 0 && stream.read_exact(&mut rest).await.is_err() {
+                    return;
+                }
+                if code == CANCEL_REQUEST_CODE {
+                    cancel_count.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                // Minimal PostgreSQL v3 startup handshake: AuthenticationOk + BackendKeyData +
+                // ReadyForQuery ('I'), then stall on subsequent messages (such as Parse) until
+                // the client evicts the connection.
+                let mut handshake = Vec::new();
+                handshake.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+                handshake.push(b'K');
+                handshake.extend_from_slice(&12u32.to_be_bytes());
+                handshake.extend_from_slice(&1000i32.to_be_bytes());
+                handshake.extend_from_slice(&42i32.to_be_bytes());
+                handshake.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                if stream.write_all(&handshake).await.is_err() {
+                    return;
+                }
+                let mut buf = [0u8; 64];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut pg_cfg = tokio_postgres::Config::new();
+    pg_cfg
+        .host("127.0.0.1")
+        .port(addr.port())
+        .user("jj")
+        .dbname("jj")
+        .ssl_mode(PgSslMode::Disable);
+    let mgr = Manager::from_config(
+        pg_cfg,
+        NoTls,
+        ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        },
+    );
+    let pool = Pool::builder(mgr)
+        .max_size(1)
+        .runtime(Runtime::Tokio1)
+        .build()
+        .unwrap();
+
+    let limiter = Arc::new(Semaphore::new(2));
+
+    // Already-expired deadline fails fast without touching the wire and returns the connection.
+    {
+        let mut guard = EvictOnIncomplete::new(
+            pool.get().await.unwrap(),
+            PgCancelTls::NoTls,
+            Arc::clone(&limiter),
+        );
+        let expired = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let err =
+            crate::resilience::with_rpc_deadline(Some(expired), guard.prepare_cached("SELECT 1"))
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(err, StoreError::DeadlineExceeded(_)),
+            "expected DeadlineExceeded on expired deadline, got {err:?}"
+        );
+    }
+    let status = pool.status();
+    assert_eq!(status.size, 1, "untouched connection must remain in pool");
+    assert_eq!(
+        status.available, 1,
+        "untouched connection must be returned to pool"
+    );
+    assert_eq!(cancel_requests.load(Ordering::SeqCst), 0);
+
+    // Mid-prepare timeout evicts the connection and sends a best-effort CancelRequest.
+    {
+        let mut guard = EvictOnIncomplete::new(
+            pool.get().await.unwrap(),
+            PgCancelTls::NoTls,
+            Arc::clone(&limiter),
+        );
+        let short_deadline = std::time::Instant::now() + Duration::from_millis(30);
+        let err = crate::resilience::with_rpc_deadline(
+            Some(short_deadline),
+            guard.prepare_cached("SELECT 1"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, StoreError::DeadlineExceeded(_)),
+            "expected DeadlineExceeded on stalled prepare, got {err:?}"
+        );
+    }
+    assert_eq!(
+        pool.status().size,
+        0,
+        "timed-out prepare must evict the connection"
+    );
+    let wait_until = tokio::time::Instant::now() + Duration::from_secs(2);
+    while cancel_requests.load(Ordering::SeqCst) < 1 {
+        assert!(tokio::time::Instant::now() < wait_until);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    mock_pg.abort();
+}
+
+#[tokio::test]
+async fn stale_prepared_statement_evicts_poisoned_connection() {
+    let require_pg = std::env::var("JJ_CC_REQUIRE_POSTGRES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    let url = std::env::var("POSTGRES_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DATABASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let Some(url) = url else {
+        if require_pg {
+            panic!(
+                "stale_prepared_statement_evicts_poisoned_connection: JJ_CC_REQUIRE_POSTGRES is set, \
+                 but neither POSTGRES_URL nor DATABASE_URL is configured"
+            );
+        }
+        return;
+    };
+
+    let cfg = PostgresConnectConfig {
+        url,
+        max_conns: 1,
+        auto_migrate: true,
+        ..Default::default()
+    };
+    let store = match PostgresMetadataStore::connect(&cfg).await {
+        Ok(store) => store,
+        Err(err) if require_pg => panic!(
+            "stale_prepared_statement_evicts_poisoned_connection: JJ_CC_REQUIRE_POSTGRES is set, \
+             but PostgreSQL connect failed: {err}"
+        ),
+        Err(err) => {
+            eprintln!("skipping stale_prepared_statement_evicts_poisoned_connection: {err}");
+            return;
+        }
+    };
+
+    // Warm the per-connection prepared statement cache on the sole pooled connection.
+    assert!(
+        !store
+            .is_project_registered("stale-stmt-repro-nonexistent")
+            .await
+            .unwrap()
+    );
+
+    // Clear server-side prepared statements on that backend without clearing deadpool's cache.
+    {
+        let client = store.pool.get().await.unwrap();
+        client.batch_execute("DEALLOCATE ALL").await.unwrap();
+    }
+
+    // First call hits SQLSTATE 26000 (invalid_sql_statement_name) and must evict the poisoned
+    // connection rather than returning it to the pool.
+    let first = store
+        .is_project_registered("stale-stmt-repro-nonexistent")
+        .await;
+    assert!(
+        matches!(first, Err(StoreError::Backend(_))),
+        "expected Backend error after DEALLOCATE ALL, got {first:?}"
+    );
+
+    // Next call gets a fresh connection from the pool and succeeds.
+    assert!(
+        !store
+            .is_project_registered("stale-stmt-repro-nonexistent")
+            .await
+            .expect("replacement connection after eviction should succeed")
+    );
+
+    // Replacement connection must have post_create session timeouts applied.
+    let client = store.pool.get().await.unwrap();
+    let row = client
+        .query_one("SHOW statement_timeout", &[])
+        .await
+        .unwrap();
+    let timeout: String = row.get(0);
+    assert_eq!(timeout, "1min");
+}
+
+#[tokio::test]
+async fn run_tx_with_retry_evicts_connection_on_stale_prepared_statement() {
+    let require_pg = std::env::var("JJ_CC_REQUIRE_POSTGRES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    let url = std::env::var("POSTGRES_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DATABASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let Some(url) = url else {
+        if require_pg {
+            panic!(
+                "run_tx_with_retry_evicts_connection_on_stale_prepared_statement: \
+                 JJ_CC_REQUIRE_POSTGRES is set, but neither POSTGRES_URL nor DATABASE_URL is configured"
+            );
+        }
+        return;
+    };
+
+    let cfg = PostgresConnectConfig {
+        url,
+        max_conns: 1,
+        auto_migrate: true,
+        ..Default::default()
+    };
+    let store = match PostgresMetadataStore::connect(&cfg).await {
+        Ok(store) => store,
+        Err(err) if require_pg => panic!(
+            "run_tx_with_retry_evicts_connection_on_stale_prepared_statement: \
+             JJ_CC_REQUIRE_POSTGRES is set, but PostgreSQL connect failed: {err}"
+        ),
+        Err(err) => {
+            eprintln!(
+                "skipping run_tx_with_retry_evicts_connection_on_stale_prepared_statement: {err}"
+            );
+            return;
+        }
+    };
+
+    let initial_pid: i32 = store
+        .run_tx_with_retry(|tx| {
+            Box::pin(async move {
+                let row = tx.query_one("SELECT pg_backend_pid()", &[]).await?;
+                Ok(Ok(row.get::<_, i32>(0)))
+            })
+        })
+        .await
+        .unwrap();
+
+    // Trigger SQLSTATE 26000 (invalid_sql_statement_name) inside a transaction.
+    let err = store
+        .run_tx_with_retry(|tx| {
+            Box::pin(async move {
+                tx.batch_execute("EXECUTE missing_prepared_stmt_for_eviction_test")
+                    .await?;
+                Ok(Ok(()))
+            })
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::Backend(_)),
+        "expected Backend error on SQLSTATE 26000, got {err:?}"
+    );
+
+    // The next transaction must run on a replacement backend rather than the evicted one.
+    let replacement_pid: i32 = store
+        .run_tx_with_retry(|tx| {
+            Box::pin(async move {
+                let row = tx.query_one("SELECT pg_backend_pid()", &[]).await?;
+                Ok(Ok(row.get::<_, i32>(0)))
+            })
+        })
+        .await
+        .unwrap();
+    assert_ne!(
+        replacement_pid, initial_pid,
+        "run_tx_with_retry must evict the connection on SQLSTATE 26000 instead of returning it"
+    );
 }

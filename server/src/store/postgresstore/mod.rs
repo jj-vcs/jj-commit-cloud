@@ -88,6 +88,9 @@ const UNNEST_BATCH_SIZE: usize = 5_000;
 #[derive(Clone)]
 pub struct PostgresConnectConfig {
     /// PostgreSQL connection URI (`postgres://...` / `postgresql://...`) or libpq key-value DSN.
+    /// Per-connection prepared statements are cached on pooled connections, so transaction-mode
+    /// poolers must enable prepared-statement support (for example, PgBouncer 1.21+ with
+    /// `max_prepared_statements > 0`); otherwise use direct connections or session-mode pooling.
     pub url: String,
     /// Maximum number of pooled PostgreSQL connections.
     pub max_conns: usize,
