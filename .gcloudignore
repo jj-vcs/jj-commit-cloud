@@ -5,3 +5,5 @@
 /bin
 **/*.rs.bk
 *.pdb
+# OpenTofu provider cache of deploy/gcp/tofu (about 140 MB)
+**/.terraform/
