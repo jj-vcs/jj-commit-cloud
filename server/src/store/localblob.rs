@@ -636,6 +636,9 @@ impl BlobStore for LocalFsBlobStore {
     }
 }
 
+#[cfg(all(test, unix))]
+mod crash_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
