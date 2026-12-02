@@ -69,7 +69,7 @@ fn validate_ref_target(
     Ok(())
 }
 
-fn validate_view(view: &View) -> Result<(), tonic::Status> {
+pub(crate) fn validate_view(view: &View) -> Result<(), tonic::Status> {
     if view.head_ids.is_empty() {
         return Err(tonic::Status::invalid_argument(
             "view.head_ids must not be empty",
@@ -123,7 +123,7 @@ fn validate_view(view: &View) -> Result<(), tonic::Status> {
     Ok(())
 }
 
-fn validate_operation(op: &Operation) -> Result<(), tonic::Status> {
+pub(crate) fn validate_operation(op: &Operation) -> Result<(), tonic::Status> {
     validate_digest_len(
         &op.view_id,
         jj_server_common::VIEW_ID_LENGTH,

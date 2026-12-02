@@ -626,6 +626,22 @@ async fn delete_repository_during_inflight_cold_read_file_does_not_resurrect_aut
         ) -> Result<Response<WriteSymlinkResponse>, Status> {
             unused()
         }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
     }
 
     let file_bytes = Bytes::from_static(b"in-flight cold read secret");
@@ -1346,6 +1362,22 @@ async fn delete_and_reregister_purge_giant_trees_and_block_inflight_repopulation
         ) -> Result<Response<WriteSymlinkResponse>, Status> {
             unused()
         }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
     }
 
     let read_entered = Arc::new(Notify::new());
@@ -1543,6 +1575,22 @@ async fn cancelled_delete_repository_purges_local_cache_and_giant_trees() {
             _: Request<WriteSymlinkRequest>,
         ) -> Result<Response<WriteSymlinkResponse>, Status> {
             unused()
+        }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
         }
     }
 
@@ -2769,6 +2817,22 @@ async fn register_repository_repo_projects_preserves_verified_caller_isolation_a
             _: Request<WriteSymlinkRequest>,
         ) -> Result<Response<WriteSymlinkResponse>, Status> {
             unused()
+        }
+
+        async fn write_files(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn batch_write(
+            &self,
+            _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("unused"))
         }
     }
 

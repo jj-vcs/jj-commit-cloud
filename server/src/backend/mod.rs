@@ -54,10 +54,13 @@ use crate::auth::{AuthorizedStore, AuthorizedStoreFactory, ReadAccess, WriteAcce
 use crate::hash_utils::{compute_git_tree_hash, try_compute_git_blob_hash};
 use crate::jj_lib_adapters::MAX_ANCESTRY_WALK_COMMITS;
 use crate::metrics::ServerMetrics;
+use crate::reconcile_op_heads::{ReconcileKillSwitch, ReconcileRepoMode, quarantine_status};
 use crate::store::{
     CompositeStore, IdPrefixResolution, StoreError, hex_prefix_byte_bounds,
     normalize_change_id_prefix_to_hex,
 };
+
+mod batch;
 
 const MAX_IDENTIFIER_LEN: usize = 128;
 const MAX_DISPLAY_NAME_LEN: usize = 256;
@@ -152,6 +155,7 @@ pub struct JjServerBackendService {
     stream_spill_budget_permits: usize,
     spill_dir: Option<PathBuf>,
     metrics: ServerMetrics,
+    reconcile_kill_switch: ReconcileKillSwitch,
 }
 
 impl JjServerBackendService {
@@ -175,7 +179,30 @@ impl JjServerBackendService {
             stream_spill_budget_permits,
             spill_dir: None,
             metrics,
+            reconcile_kill_switch: ReconcileKillSwitch::new(),
         }
+    }
+
+    pub fn with_reconcile_kill_switch(mut self, kill_switch: ReconcileKillSwitch) -> Self {
+        self.reconcile_kill_switch = kill_switch;
+        self
+    }
+
+    pub(super) fn reject_if_quarantined(
+        &self,
+        repo_id: &str,
+        rpc: &'static str,
+    ) -> Result<(), tonic::Status> {
+        if self.reconcile_kill_switch.mode_for(repo_id) == ReconcileRepoMode::Quarantine {
+            tracing::debug!(
+                repo_id = %repo_id,
+                rpc,
+                "Batch operation publish rejected because repository is quarantined by per-repo kill switch"
+            );
+            self.metrics.record_reconcile_kill_switch_quarantine();
+            return Err(quarantine_status(repo_id));
+        }
+        Ok(())
     }
 
     pub fn with_write_stream_spill_threshold(mut self, bytes: usize) -> Self {
@@ -1383,7 +1410,23 @@ impl BackendService for JjServerBackendService {
             .await?;
         Ok(tonic::Response::new(WriteSymlinkResponse { symlink_id }))
     }
+
+    async fn write_files(
+        &self,
+        request: tonic::Request<WriteFilesRequest>,
+    ) -> Result<tonic::Response<WriteFilesResponse>, tonic::Status> {
+        self.handle_write_files(request).await
+    }
+
+    async fn batch_write(
+        &self,
+        request: tonic::Request<BatchWriteRequest>,
+    ) -> Result<tonic::Response<BatchWriteResponse>, tonic::Status> {
+        self.handle_batch_write(request).await
+    }
 }
 
+#[cfg(test)]
+mod batch_tests;
 #[cfg(test)]
 mod tests;

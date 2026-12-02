@@ -294,6 +294,20 @@ impl jj_server_common::backend::backend_service_server::BackendService for MockB
     ) -> Result<Response<jj_server_common::backend::WriteSymlinkResponse>, Status> {
         Err(Status::unimplemented("write_symlink"))
     }
+
+    async fn write_files(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn batch_write(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
 }
 
 struct MockOpStoreService {
@@ -653,6 +667,20 @@ impl jj_server_common::backend::backend_service_server::BackendService
         _request: Request<WriteSymlinkRequest>,
     ) -> Result<Response<jj_server_common::backend::WriteSymlinkResponse>, Status> {
         Err(Status::unimplemented("write_symlink"))
+    }
+
+    async fn write_files(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn batch_write(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
     }
 }
 

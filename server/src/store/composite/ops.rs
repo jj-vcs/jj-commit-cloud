@@ -465,6 +465,26 @@ impl CompositeStore {
         let project_id = self
             .resolve_repo_project(repo_id, "publishing operation")
             .await?;
+        self.publish_operation_for_project(repo_id, &project_id, view_id, view, op_id, op, old_ids)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &View,
+        op_id: &[u8],
+        op: &Operation,
+        old_ids: &[Vec<u8>],
+    ) -> StoreResult<Vec<OpId>> {
+        if op_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
+            return Err(StoreError::InvalidArgument(
+                "op_id must not be ROOT_OPERATION_ID".to_string(),
+            ));
+        }
         if self.config.validate_dependencies {
             if op.view_id.as_slice() != view_id
                 && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES
@@ -474,7 +494,7 @@ impl CompositeStore {
                     .await?
                     .is_none()
             {
-                self.verify_repo_project(repo_id, &project_id, "publishing operation")
+                self.verify_repo_project(repo_id, expected_project_id, "publishing operation")
                     .await?;
                 return Err(StoreError::MissingDependency {
                     parent_kind: "operation",
@@ -484,17 +504,17 @@ impl CompositeStore {
             }
             if let Err(err) = self.validate_operation_parents(repo_id, op).await {
                 if matches!(err, StoreError::MissingDependency { .. }) {
-                    self.verify_repo_project(repo_id, &project_id, "publishing operation")
+                    self.verify_repo_project(repo_id, expected_project_id, "publishing operation")
                         .await?;
                 }
                 return Err(err);
             }
             if let Err(err) = self
-                .validate_view_and_op_commits(&project_id, Some(view), Some(op))
+                .validate_view_and_op_commits(expected_project_id, Some(view), Some(op))
                 .await
             {
                 if matches!(err, StoreError::MissingDependency { .. }) {
-                    self.verify_repo_project(repo_id, &project_id, "publishing operation")
+                    self.verify_repo_project(repo_id, expected_project_id, "publishing operation")
                         .await?;
                 }
                 return Err(err);
@@ -504,7 +524,7 @@ impl CompositeStore {
             .metadata
             .publish_operation_for_project(
                 repo_id,
-                &project_id,
+                expected_project_id,
                 view_id,
                 view,
                 op_id,
@@ -513,7 +533,7 @@ impl CompositeStore {
                 self.config.validate_dependencies,
             )
             .await;
-        self.evict_repo_project_on_error(repo_id, Some(&project_id), &res);
+        self.evict_repo_project_on_error(repo_id, Some(expected_project_id), &res);
         res
     }
 

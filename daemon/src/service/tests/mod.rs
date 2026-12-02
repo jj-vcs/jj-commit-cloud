@@ -34,6 +34,7 @@ use super::backend_tree::slice_tree_page;
 use crate::upstream::UPSTREAM_HEADER;
 
 mod backend;
+mod batch;
 mod files;
 mod op_store_and_repo;
 mod trees;
@@ -173,6 +174,20 @@ impl BackendService for FileOnlyUpstream {
         _: Request<WriteSymlinkRequest>,
     ) -> Result<Response<WriteSymlinkResponse>, Status> {
         unused()
+    }
+
+    async fn write_files(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn batch_write(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
     }
 }
 
@@ -742,6 +757,20 @@ impl BackendService for MockUpstream {
         st.symlinks.insert(symlink_id.clone(), req.target);
         drop(st);
         Ok(self.with_caller_headers(&meta, WriteSymlinkResponse { symlink_id }))
+    }
+
+    async fn write_files(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn batch_write(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
     }
 }
 

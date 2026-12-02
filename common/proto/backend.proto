@@ -16,12 +16,15 @@ syntax = "proto3";
 
 package jj_server.backend;
 
+import "op_store.proto";
+
 // Content-addressed object storage service backing `jj_lib::backend::Backend`
 // and `jj-vfs`.
 //
 // Ordering & Idempotency Contract:
-// - All object writes (`WriteFile`, `WriteFileStream`, `WriteSymlink`,
-//   `WriteTree`, `WriteCommit`) are idempotent content-addressed writes. In
+// - All object writes (`WriteFile`, `WriteFileStream`, `WriteFiles`,
+//   `WriteSymlink`, `WriteTree`, `WriteCommit`, `BatchWrite`) are idempotent
+//   content-addressed writes. In
 //   Milestone 1, canonical identifiers are 20-byte Git SHA-1 digests;
 //   identifier fields are variable-length `bytes` (`BYTES(64)` in storage) so
 //   JJ Server can evolve toward native prolly-tree directory digests and
@@ -29,7 +32,10 @@ package jj_server.backend;
 //   (`Commit.external_ids`).
 // - Clients MUST write referenced child blobs and symlinks before calling
 //   `WriteTree`, and MUST write referenced trees and non-root parent commits
-//   before `WriteCommit`.
+//   before `WriteCommit`. `BatchWrite` stages files, symlinks, trees, and
+//   commits together, persists them bottom-up in dependency order, and
+//   optionally publishes a `View`, `Operation`, and additive `OpHeads`
+//   transition after every staged object is durably stored.
 //
 // Status Codes:
 // - `UNAUTHENTICATED`: Server requires authentication (static Bearer token,
@@ -59,7 +65,9 @@ package jj_server.backend;
 //   stored file length` returns an empty stream, including `offset == 0` for
 //   empty files).
 // - `RESOURCE_EXHAUSTED`: `WriteFileStream` upload exceeds the server's maximum
-//   blob size (512 MiB).
+//   blob size (512 MiB), or `WriteFiles` / `BatchWrite` inline file and
+//   symlink payload bytes exceed the server's batch payload cap (16 MiB) or a
+//   file exceeds the configured store blob size limit.
 // - `DATA_LOSS`: Stored symlink bytes are not valid UTF-8 or contain NUL bytes.
 // - `DEADLINE_EXCEEDED`: Request exceeded the client's `grpc-timeout` or the
 //   server's default RPC deadline. On mutating RPCs, the outcome is unknown
@@ -198,6 +206,33 @@ service BackendService {
   // Persists a symlink target string and returns its canonical Git blob
   // `symlink_id` (20 bytes for SHA-1). Idempotent.
   rpc WriteSymlink(WriteSymlinkRequest) returns (WriteSymlinkResponse);
+
+  // Persists multiple small files in a single unary call and returns their
+  // canonical Git blob `file_id` digests in 1:1 positional order. Validates
+  // all paths, digests, and batch limits (at most 1,000 files and 16 MiB of
+  // combined file bytes) before writing, deduplicates identical blobs within
+  // the request, and fails closed with `INVALID_ARGUMENT` (malformed input or
+  // count limit) or `RESOURCE_EXHAUSTED` (byte limit). Idempotent; prefer
+  // `WriteFileStream` for large files.
+  rpc WriteFiles(WriteFilesRequest) returns (WriteFilesResponse);
+
+  // Persists a batch of files, symlinks, trees, and commits in bottom-up
+  // dependency order and optionally executes an atomic `PublishOperation`
+  // (`View` + `Operation` + additive `OpHeads` transition) once every staged
+  // object is durably stored.
+  //
+  // Ordering, Limits & Failure Contract:
+  // - Validates auth, repository-to-project binding (when `publish` is set),
+  //   quarantine kill-switch state, all paths, digests, tree/commit DAG
+  //   acyclicity, and batch limits (at most 2,000 total objects and 16 MiB of
+  //   combined inline file and symlink payload bytes) before mutating storage.
+  // - Deduplicates identical objects within the request and persists stages in
+  //   strict write-before-publish order: files and symlinks -> trees bottom-up
+  //   -> commits parent-before-child -> optional atomic `PublishOperation`.
+  // - Mid-batch storage errors abort before `publish` runs; already-persisted
+  //   immutable content-addressed objects remain harmlessly unreachable and
+  //   retrying the request is idempotent.
+  rpc BatchWrite(BatchWriteRequest) returns (BatchWriteResponse);
 }
 
 enum HashAlgorithm {
@@ -597,4 +632,75 @@ message WriteSymlinkRequest {
 
 message WriteSymlinkResponse {
   bytes symlink_id = 1;
+}
+
+message WriteFileItem {
+  bytes content = 1;
+  // Optional canonical repository-relative file path (advisory context).
+  string path = 2;
+  // Optional caller-computed canonical `file_id` digest; verified server-side
+  // (`INVALID_ARGUMENT` on wrong byte length or digest mismatch).
+  optional bytes expected_file_id = 3;
+}
+
+message WriteFilesRequest {
+  string project_id = 1;
+  repeated WriteFileItem files = 2;
+}
+
+message WriteFilesResponse {
+  // Canonical 20-byte `file_id` digests in 1:1 positional order with `files`.
+  repeated bytes file_ids = 1;
+}
+
+message BatchSymlinkItem {
+  string target = 1;
+  // Optional canonical repository-relative symlink path (advisory context).
+  string path = 2;
+  // Optional caller-computed canonical `symlink_id` digest; verified
+  // server-side (`INVALID_ARGUMENT` on wrong byte length or digest mismatch).
+  optional bytes expected_symlink_id = 3;
+}
+
+message BatchTreeItem {
+  // Optional canonical repository-relative directory path (advisory context).
+  string path = 1;
+  repeated TreeEntry entries = 2;
+  // Optional caller-computed canonical `tree_id` digest; verified server-side
+  // (`INVALID_ARGUMENT` on wrong byte length or digest mismatch).
+  optional bytes expected_tree_id = 3;
+}
+
+message BatchCommitItem {
+  Commit commit = 1;
+}
+
+message BatchPublishOperation {
+  string repo_id = 1;
+  jj_server.op_store.View view = 2;
+  jj_server.op_store.Operation operation = 3;
+  repeated bytes old_op_head_ids = 4;
+}
+
+message BatchWriteRequest {
+  string project_id = 1;
+  repeated WriteFileItem files = 2;
+  repeated BatchSymlinkItem symlinks = 3;
+  repeated BatchTreeItem trees = 4;
+  repeated BatchCommitItem commits = 5;
+  // Optional atomic operation publish executed after every staged file,
+  // symlink, tree, and commit is durably persisted. `publish.repo_id` must
+  // belong to `project_id` (`FAILED_PRECONDITION` on mismatch).
+  optional BatchPublishOperation publish = 6;
+}
+
+message BatchWriteResponse {
+  // Canonical 20-byte digests matching `BatchWriteRequest.files`, `symlinks`,
+  // `trees`, and `commits` in 1:1 positional order.
+  repeated bytes file_ids = 1;
+  repeated bytes symlink_ids = 2;
+  repeated bytes tree_ids = 3;
+  repeated bytes commit_ids = 4;
+  // Populated when `BatchWriteRequest.publish` was set.
+  optional jj_server.op_store.PublishOperationResponse publish = 5;
 }

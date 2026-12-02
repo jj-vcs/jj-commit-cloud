@@ -689,6 +689,20 @@ impl BackendService for SpyServices {
         self.record_identity(&req);
         Ok(Response::new(WriteSymlinkResponse::default()))
     }
+
+    async fn write_files(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::WriteFilesRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFilesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn batch_write(
+        &self,
+        _request: tonic::Request<jj_server_common::backend::BatchWriteRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::BatchWriteResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
 }
 
 #[tonic::async_trait]
@@ -4779,5 +4793,157 @@ async fn grpc_k8s_tokenreview_prefilter_survives_320_distinct_junk_tokens_withou
         k8s.requests(),
         1,
         "only the 1 valid ServiceAccount JWT may hit the Kubernetes TokenReview API"
+    );
+}
+
+#[tokio::test]
+async fn batch_write_enforces_worker_for_actor_and_actor_repo_suffix() {
+    use jj_server::backend::JjServerBackendService;
+    use jj_server::metrics::ServerMetrics;
+    use jj_server::store::CompositeStore;
+    use jj_server_common::backend::{
+        BatchPublishOperation, BatchWriteRequest, WriteFileItem, WriteFilesRequest,
+    };
+    use jj_server_common::op_store::{Operation, OperationMetadata, View};
+
+    let key = TestSigningKey::generate_rs256("rsa-batch");
+    let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
+    let mut oidc_cfg = OidcAuthConfig::new(&oidc.issuer, "jj-server");
+    oidc_cfg.enforce_actor_repo_suffix = true;
+    let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
+        oidc: Some(oidc_cfg),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let store = Arc::new(CompositeStore::in_memory());
+    store
+        .register_repo_in_project("other_ns_bob", Some("proj-auth"), None)
+        .await
+        .unwrap();
+    let backend_svc = JjServerBackendService::with_metrics(store.clone(), ServerMetrics::new())
+        .with_actor_repo_suffix_enforcement(true);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let _server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .layer(auth_layer)
+            .add_service(BackendServiceServer::new(backend_svc))
+            .serve_with_incoming(incoming),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = BackendServiceClient::new(channel);
+
+    // 1. worker-for-actor token is denied on both WriteFiles and BatchWrite.
+    let worker_jwt = key.sign(&json!({
+        "iss": oidc.issuer,
+        "sub": "system:actor:ns1:alice",
+        "aud": "jj-server",
+        "exp": now_unix_secs() + 300,
+        "worker-for-actor": true,
+        "actor.ate.dev": {
+            "atespace": "ns1",
+            "actorName": "alice",
+            "actorUID": "uid-alice"
+        }
+    }));
+    let wf_err = client
+        .write_files(with_bearer(
+            WriteFilesRequest {
+                project_id: "proj-auth".to_string(),
+                files: vec![WriteFileItem {
+                    content: b"denied".to_vec(),
+                    path: "a.txt".to_string(),
+                    expected_file_id: None,
+                }],
+            },
+            &worker_jwt,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(wf_err.code(), Code::PermissionDenied);
+
+    let bw_worker_err = client
+        .batch_write(with_bearer(
+            BatchWriteRequest {
+                project_id: "proj-auth".to_string(),
+                files: vec![WriteFileItem {
+                    content: b"denied".to_vec(),
+                    path: "a.txt".to_string(),
+                    expected_file_id: None,
+                }],
+                symlinks: Vec::new(),
+                trees: Vec::new(),
+                commits: Vec::new(),
+                publish: None,
+            },
+            &worker_jwt,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(bw_worker_err.code(), Code::PermissionDenied);
+
+    // 2. OIDC actor targeting a disallowed repo_id in BatchWrite.publish is denied before
+    //    persisting any staged files.
+    let actor_jwt = key.sign(&json!({
+        "iss": oidc.issuer,
+        "sub": "system:actor:ns1:alice",
+        "aud": "jj-server",
+        "exp": now_unix_secs() + 300,
+        "actor.ate.dev": {
+            "atespace": "ns1",
+            "actorName": "alice",
+            "actorUID": "uid-alice"
+        }
+    }));
+    let probe_bytes = b"must-not-persist".to_vec();
+    let probe_id = jj_server::hash_utils::try_compute_git_blob_hash(&probe_bytes).unwrap();
+    let suffix_err = client
+        .batch_write(with_bearer(
+            BatchWriteRequest {
+                project_id: "proj-auth".to_string(),
+                files: vec![WriteFileItem {
+                    content: probe_bytes,
+                    path: "probe.txt".to_string(),
+                    expected_file_id: Some(probe_id.clone()),
+                }],
+                symlinks: Vec::new(),
+                trees: Vec::new(),
+                commits: Vec::new(),
+                publish: Some(BatchPublishOperation {
+                    repo_id: "other_ns_bob".to_string(),
+                    view: Some(View {
+                        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                        wc_commit_ids: Default::default(),
+                        local_bookmarks: Default::default(),
+                        remote_bookmarks: Default::default(),
+                    }),
+                    operation: Some(Operation {
+                        view_id: Vec::new(),
+                        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                        metadata: Some(OperationMetadata::default()),
+                        commit_predecessors: Vec::new(),
+                        commit_predecessors_set: true,
+                    }),
+                    old_op_head_ids: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                }),
+            },
+            &actor_jwt,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(suffix_err.code(), Code::PermissionDenied);
+    assert!(
+        store
+            .get_file_range("proj-auth", &probe_id, 0, None)
+            .await
+            .is_err(),
+        "actor repo-suffix denial must abort BatchWrite before persisting staged files"
     );
 }
