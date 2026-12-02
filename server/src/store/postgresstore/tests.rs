@@ -1025,6 +1025,7 @@ fn pool_timeouts_are_bounded_and_map_to_unavailable() {
     assert!(SESSION_TIMEOUTS_SQL.contains("SET statement_timeout = '60s';"));
     assert!(SESSION_TIMEOUTS_SQL.contains("SET lock_timeout = '10s';"));
     assert!(SESSION_TIMEOUTS_SQL.contains("SET idle_in_transaction_session_timeout = '30s';"));
+    assert!(SESSION_TIMEOUTS_SQL.contains("SET default_transaction_isolation = 'read committed';"));
 
     // Verify `session_timeouts_post_create_hook` attaches cleanly to a deadpool builder.
     let pg_cfg = tokio_postgres::Config::from_str("postgres://localhost/jj").unwrap();

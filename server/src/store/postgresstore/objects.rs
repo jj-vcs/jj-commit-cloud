@@ -171,7 +171,63 @@ impl PostgresMetadataStore {
         tree_id: &[u8],
         entries: &[TreeEntry],
     ) -> StoreResult<()> {
-        // Fast path: trees are content-addressed and immutable once ready.
+        // Fast path: for trees fitting in a single UNNEST batch (almost all trees), atomically
+        // insert trees(ready=TRUE) + tree_entries in one prepared CTE round trip.
+        if entries.len() <= TREE_ENTRY_BATCH_SIZE {
+            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            let protos_owned: Vec<Vec<u8>> = entries.iter().map(|e| e.encode_to_vec()).collect();
+            let protos: Vec<&[u8]> = protos_owned.iter().map(|p| p.as_slice()).collect();
+            let mut conn = self.checkout_guarded_client().await?;
+            let stmt = conn
+                .prepare_cached(
+                    "WITH ins_tree AS (
+                       INSERT INTO trees (project_id, tree_id, ready)
+                       VALUES ($1, $2, TRUE)
+                       ON CONFLICT (project_id, tree_id) DO NOTHING
+                       RETURNING 1
+                     ),
+                     ins_entries AS (
+                       INSERT INTO tree_entries (project_id, tree_id, name, proto_bytes)
+                       SELECT $1, $2, n, p
+                       FROM UNNEST($3::TEXT[], $4::BYTEA[]) AS t(n, p)
+                       WHERE EXISTS (SELECT 1 FROM ins_tree)
+                       ON CONFLICT (project_id, tree_id, name) DO NOTHING
+                     )
+                     SELECT
+                       EXISTS(SELECT 1 FROM ins_tree)
+                       OR COALESCE(
+                         (SELECT ready FROM trees WHERE project_id = $1 AND tree_id = $2),
+                         FALSE
+                       )",
+                )
+                .await?;
+            conn.arm_for_query("PostgreSQL write")?;
+            let res = run_pg_bounded(
+                "PostgreSQL write",
+                conn.client()
+                    .query_one(&stmt, &[&project_id, &tree_id, &names, &protos]),
+            )
+            .await?;
+            conn.mark_clean_if_healthy(&res);
+            match res {
+                Ok(row) => {
+                    if row.get::<_, bool>(0) {
+                        return Ok(());
+                    }
+                }
+                Err(err) => {
+                    if err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION) {
+                        return Err(StoreError::RepoNotFound {
+                            repo_id: project_id.to_string(),
+                            action: "writing tree".to_string(),
+                        });
+                    }
+                    return Err(map_pg_err(err));
+                }
+            }
+        }
+
+        // Fallback: tree already existed (check ready) or wide tree (> TREE_ENTRY_BATCH_SIZE).
         let already_ready = {
             let mut conn = self.checkout_guarded_client().await?;
             conn.arm_for_query("PostgreSQL read")?;
@@ -509,6 +565,62 @@ impl PostgresMetadataStore {
         for loc in &record.replicated_locations {
             if !deduped_incoming.iter().any(|l| l == loc) {
                 deduped_incoming.push(loc.clone());
+            }
+        }
+
+        // Fast path: insert a new blob and its project_blobs ownership link in one prepared CTE
+        // round trip. Falls back to the transactional merge path if the blob already exists.
+        {
+            let mut conn = self.checkout_guarded_client().await?;
+            let stmt = conn
+                .prepare_cached(
+                    "WITH ins_blob AS (
+                       INSERT INTO blobs
+                         (blob_id, content_size, inline_content, primary_location, replicated_locations)
+                       VALUES ($1, $2, $3, $4, $5)
+                       ON CONFLICT (blob_id) DO NOTHING
+                       RETURNING 1
+                     ),
+                     ins_link AS (
+                       INSERT INTO project_blobs (project_id, blob_id)
+                       SELECT $6, $1 FROM ins_blob
+                       ON CONFLICT (project_id, blob_id) DO NOTHING
+                     )
+                     SELECT EXISTS(SELECT 1 FROM ins_blob)",
+                )
+                .await?;
+            conn.arm_for_query("PostgreSQL write")?;
+            let res = run_pg_bounded(
+                "PostgreSQL write",
+                conn.client().query_one(
+                    &stmt,
+                    &[
+                        &blob_id,
+                        &content_size_i64,
+                        &incoming_inline,
+                        &incoming_primary,
+                        &deduped_incoming,
+                        &project_id,
+                    ],
+                ),
+            )
+            .await?;
+            conn.mark_clean_if_healthy(&res);
+            match res {
+                Ok(row) => {
+                    if row.get::<_, bool>(0) {
+                        return Ok(());
+                    }
+                }
+                Err(err) => {
+                    if err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION) {
+                        return Err(StoreError::RepoNotFound {
+                            repo_id: project_id,
+                            action: "writing blob record".to_string(),
+                        });
+                    }
+                    return Err(map_pg_err(err));
+                }
             }
         }
 
