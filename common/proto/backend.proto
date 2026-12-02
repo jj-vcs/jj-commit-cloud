@@ -66,11 +66,12 @@ import "op_store.proto";
 //   empty files), or a gRPC message (such as unary `WriteFile`, including
 //   protobuf framing overhead) exceeds the server's configured
 //   `--grpc-max-message-bytes` limit (default 64 MiB).
-// - `RESOURCE_EXHAUSTED`: `WriteFile` or `WriteFileStream` upload exceeds the
-//   per-file blob cap (up to 512 MiB, or a lower backend limit), or
-//   `WriteFiles` / `BatchWrite` inline file and symlink payload bytes exceed
-//   the server's batch payload cap (16 MiB) or a file exceeds the configured
-//   store blob size limit.
+// - `RESOURCE_EXHAUSTED`: a file sent through `WriteFile`, `WriteFileStream`,
+//   `WriteFiles` or `BatchWrite` exceeds the per-file blob cap: 512 MiB, or
+//   less when the server sets `--max-file-mb` or its blob store caps blob size
+//   (the in-memory store caps it at 256 MiB). `WriteFiles` and `BatchWrite`
+//   also fail when inline file and symlink payload bytes exceed the server's
+//   batch payload cap (16 MiB).
 // - `DATA_LOSS`: Stored symlink bytes are not valid UTF-8 or contain NUL bytes.
 // - `DEADLINE_EXCEEDED`: Request exceeded the client's `grpc-timeout` or the
 //   server's default RPC deadline. On mutating RPCs, the outcome is unknown
@@ -192,18 +193,17 @@ service BackendService {
   // blob `file_id` (20 bytes for SHA-1). Subject to both the server's
   // configured gRPC message size limit (`--grpc-max-message-bytes`, default
   // 64 MiB, returning `OUT_OF_RANGE` including protobuf framing overhead) and
-  // the per-file blob cap (up to 512 MiB or a lower backend limit, returning
-  // `RESOURCE_EXHAUSTED` above it). Idempotent; prefer `WriteFileStream` for
-  // large files.
+  // the per-file blob cap (512 MiB or lower, see `RESOURCE_EXHAUSTED` above).
+  // Idempotent; prefer `WriteFileStream` for large files.
   rpc WriteFile(WriteFileRequest) returns (WriteFileResponse);
 
-  // Streams file uploads in chunks (up to the per-file blob cap of 512 MiB or a
-  // lower backend limit, returning `RESOURCE_EXHAUSTED` above it) and returns
-  // the canonical Git blob `file_id` (20 bytes for SHA-1). When the first chunk
-  // supplies `total_size`, the server hashes `"blob <total_size>\0"` in a
-  // single streaming pass and rejects truncated or overlong streams; when
-  // `expected_file_id` is supplied, the server verifies digest parity before
-  // publishing. Idempotent across concurrent uploads.
+  // Streams file uploads in chunks (up to the per-file blob cap, 512 MiB or
+  // lower, see `RESOURCE_EXHAUSTED` above) and returns the canonical Git blob
+  // `file_id` (20 bytes for SHA-1). When the first chunk supplies `total_size`,
+  // the server hashes `"blob <total_size>\0"` in a single streaming pass and
+  // rejects truncated or overlong streams; when `expected_file_id` is supplied,
+  // the server verifies digest parity before publishing. Idempotent across
+  // concurrent uploads.
   rpc WriteFileStream(stream WriteFileChunk) returns (WriteFileResponse);
 
   // Reads the UTF-8 target path of a symlink by its canonical Git blob

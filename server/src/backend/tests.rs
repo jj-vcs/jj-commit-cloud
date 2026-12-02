@@ -3309,6 +3309,167 @@ async fn test_write_file_stream_aligns_size_limit_with_blob_store_capacity() {
 }
 
 #[tokio::test]
+async fn test_every_file_write_honors_a_lower_configured_file_size_limit() {
+    const CAP: u64 = 32 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(crate::store::MemoryMetadataStore::new()),
+        Arc::new(crate::store::LocalFsBlobStore::open(dir.path().join("blobs")).unwrap()),
+    ));
+    let svc = JjServerBackendService::new(store)
+        .with_write_stream_spill_threshold(8 * 1024)
+        .with_max_file_bytes(CAP);
+    svc.register_project(Request::new(RegisterProjectRequest {
+        project_id: Some("proj-flag-cap".to_string()),
+        name: None,
+    }))
+    .await
+    .unwrap();
+    let (mut client, server) = spawn_backend_client(svc).await;
+    let chunk = |project_id: &str, bytes: Vec<u8>, total_size: Option<u64>| WriteFileChunk {
+        project_id: project_id.to_string(),
+        chunk: bytes,
+        total_size,
+        expected_file_id: None,
+        path: String::new(),
+    };
+
+    let declared_err = client
+        .write_file_stream(tokio_stream::iter(vec![chunk(
+            "proj-flag-cap",
+            Vec::new(),
+            Some(CAP + 1),
+        )]))
+        .await
+        .unwrap_err();
+    assert_eq!(declared_err.code(), tonic::Code::ResourceExhausted);
+    assert!(
+        declared_err
+            .message()
+            .contains("exceeds maximum allowed size"),
+        "{}",
+        declared_err.message()
+    );
+
+    let undeclared_err = client
+        .write_file_stream(tokio_stream::iter(vec![
+            chunk("proj-flag-cap", vec![0x44; CAP as usize], None),
+            chunk("", vec![0x44; 1], None),
+        ]))
+        .await
+        .unwrap_err();
+    assert_eq!(undeclared_err.code(), tonic::Code::ResourceExhausted);
+    assert!(
+        undeclared_err
+            .message()
+            .contains("exceeds maximum allowed size"),
+        "{}",
+        undeclared_err.message()
+    );
+
+    let payload = vec![0x55; CAP as usize];
+    let file_id = try_compute_git_blob_hash(&payload).unwrap();
+    let resp = client
+        .write_file_stream(tokio_stream::iter(vec![chunk(
+            "proj-flag-cap",
+            payload,
+            Some(CAP),
+        )]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.file_id, file_id);
+
+    // Unary `WriteFile`, `WriteFiles` and `BatchWrite` apply the same cap.
+    let too_big = vec![0x66; CAP as usize + 1];
+    let unary_err = client
+        .write_file(WriteFileRequest {
+            project_id: "proj-flag-cap".to_string(),
+            content: too_big.clone(),
+            path: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unary_err.code(), tonic::Code::ResourceExhausted);
+    assert!(
+        unary_err.message().contains("exceeds maximum allowed size"),
+        "{}",
+        unary_err.message()
+    );
+    let file_item = || WriteFileItem {
+        content: too_big.clone(),
+        path: String::new(),
+        expected_file_id: None,
+    };
+    let write_files_err = client
+        .write_files(WriteFilesRequest {
+            project_id: "proj-flag-cap".to_string(),
+            files: vec![file_item()],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(write_files_err.code(), tonic::Code::ResourceExhausted);
+    assert!(
+        write_files_err
+            .message()
+            .contains("exceeds maximum allowed blob size"),
+        "{}",
+        write_files_err.message()
+    );
+    let batch_err = client
+        .batch_write(BatchWriteRequest {
+            project_id: "proj-flag-cap".to_string(),
+            files: vec![file_item()],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(batch_err.code(), tonic::Code::ResourceExhausted);
+    assert!(
+        batch_err
+            .message()
+            .contains("exceeds maximum allowed blob size"),
+        "{}",
+        batch_err.message()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_file_size_limit_cannot_exceed_the_documented_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(crate::store::MemoryMetadataStore::new()),
+        Arc::new(crate::store::LocalFsBlobStore::open(dir.path().join("blobs")).unwrap()),
+    ));
+    let svc = JjServerBackendService::new(store).with_max_file_bytes(u64::MAX);
+    svc.register_project(Request::new(RegisterProjectRequest {
+        project_id: Some("proj-clamped-cap".to_string()),
+        name: None,
+    }))
+    .await
+    .unwrap();
+    let (mut client, server) = spawn_backend_client(svc).await;
+    let err = client
+        .write_file_stream(tokio_stream::iter(vec![WriteFileChunk {
+            project_id: "proj-clamped-cap".to_string(),
+            chunk: Vec::new(),
+            total_size: Some(MAX_STREAM_FILE_BYTES + 1),
+            expected_file_id: None,
+            path: String::new(),
+        }]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+    assert!(
+        err.message().contains("exceeds maximum allowed size"),
+        "{}",
+        err.message()
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn test_resolve_change_prefix_verifies_and_evicts_stale_project_cache() {
     use crate::store::{
         CompositeStoreConfig, MemoryBlobStore, MemoryMetadataStore, MetadataStore as _,
