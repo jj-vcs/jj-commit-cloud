@@ -247,6 +247,9 @@ fn grpc_path_classification_allows_only_known_read_only_and_health_paths() {
         "/jj_server.workspace.WorkspaceService/GetWorkspace",
         "/jj_server.workspace.WorkspaceService/ListWorkspaces",
         "/jj_server.workspace.WorkspaceService/CheckWorkingCopyChanges",
+        "/jj_server.v1.Workspaces/Query",
+        "/jj_server.v1.Workspaces/Checkout",
+        "/jj_server.v1.Admin/GetStats",
     ] {
         assert!(
             is_read_only_grpc_path(read_only),
@@ -270,6 +273,13 @@ fn grpc_path_classification_allows_only_known_read_only_and_health_paths() {
         "/jj_server.op_store.OpStoreService/PublishOperation",
         "/jj_server.workspace.WorkspaceService/UpdateWorkspace",
         "/jj_server.workspace.WorkspaceService/DeleteWorkspace",
+        "/jj_server.v1.Workspaces/OpenWorkspace",
+        "/jj_server.v1.Workspaces/WriteChanges",
+        "/jj_server.v1.Workspaces/RunActions",
+        "/jj_server.v1.Workspaces/CloseWorkspace",
+        "/jj_server.v1.Admin/RegisterProject",
+        "/jj_server.v1.Admin/DeleteRepository",
+        "/jj_server.v1.Admin/MirrorTree",
         "/jj_server.backend.BackendService/Read",
         "/jj_server.backend.BackendService/ReadCommit/extra",
         "/unknown.Service/ReadCommit",

@@ -402,6 +402,10 @@ impl CompositeStore {
         res
     }
 
+    pub async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool> {
+        self.metadata.is_project_registered(project_id).await
+    }
+
     pub async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
         self.metadata.register_project(project_id, name).await?;
         if let Some(cache) = &self.registered_projects {

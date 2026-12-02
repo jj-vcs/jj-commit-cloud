@@ -43,3 +43,4 @@ pub mod reconcile_op_heads;
 pub mod resilience;
 pub mod store;
 pub mod workspace;
+pub mod workspace_actions;

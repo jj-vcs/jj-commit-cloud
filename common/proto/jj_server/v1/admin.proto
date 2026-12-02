@@ -1,0 +1,115 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package jj_server.v1;
+
+// ObjectFormat selects the Git-compatible content hash algorithm for a project.
+enum ObjectFormat {
+  OBJECT_FORMAT_UNSPECIFIED = 0;
+  OBJECT_FORMAT_SHA1 = 1;
+  OBJECT_FORMAT_SHA256 = 2;
+}
+
+// Control-plane RPCs for operators, consoles, and deployment checks, served on
+// jj-server's main gRPC port behind the same authentication as the data
+// plane.
+service Admin {
+  // RegisterProject registers a project. Idempotent: registering an existing
+  // project succeeds with `created = false`. Only SHA-1 is supported;
+  // OBJECT_FORMAT_SHA256 fails with UNIMPLEMENTED.
+  rpc RegisterProject(RegisterProjectRequest) returns (RegisterProjectResponse);
+
+  // DeleteRepository deletes a repository's mutable state (operation heads,
+  // operations, views, and workspaces) while preserving shared project
+  // objects. Idempotent: deleting an unknown repository returns
+  // `deleted = false`. Fails with FAILED_PRECONDITION when `project_id` is set
+  // and the repository belongs to another project.
+  rpc DeleteRepository(DeleteRepositoryRequest) returns (DeleteRepositoryResponse);
+
+  // MirrorTree is reserved for mirroring a commit's file blobs into a remote
+  // execution CAS. jj-server has no CAS mirror and always returns
+  // UNIMPLEMENTED.
+  rpc MirrorTree(MirrorTreeRequest) returns (MirrorTreeResponse);
+
+  // GetStats returns this replica's commit throughput, active workspace count,
+  // and RPC latency percentiles (the same values as `GET /statz`). Counters are
+  // per process, not aggregated across replicas.
+  rpc GetStats(GetStatsRequest) returns (GetStatsResponse);
+}
+
+message RegisterProjectRequest {
+  // Unique project identifier (e.g. "demo-workload").
+  string project_id = 1;
+  // Git object hash format (defaults to OBJECT_FORMAT_SHA1 when unspecified).
+  ObjectFormat object_format = 2;
+}
+
+message RegisterProjectResponse {
+  string project_id = 1;
+  ObjectFormat object_format = 2;
+  // True if newly registered; false if the project already existed.
+  bool created = 3;
+  // Reserved; jj-server does not track project creation time and returns 0.
+  int64 created_at_unix_ms = 4;
+}
+
+message DeleteRepositoryRequest {
+  // Optional project the repository must belong to.
+  string project_id = 1;
+  string repo_id = 2;
+}
+
+message DeleteRepositoryResponse {
+  bool deleted = 1;
+}
+
+message MirrorTreeRequest {
+  // Project owning `commit_id`.
+  string project_id = 1;
+  // Commit hex ID whose root tree blobs should be mirrored.
+  string commit_id = 2;
+}
+
+message MirrorTreeResponse {
+  // Root tree hex ID of `commit_id`.
+  string tree_id = 1;
+  // Total distinct file blobs referenced by `tree_id`.
+  int64 total_blobs = 2;
+  // Number of missing blobs uploaded during this call.
+  int64 uploaded_blobs = 3;
+  // Total raw content bytes uploaded during this call.
+  int64 uploaded_bytes = 4;
+}
+
+message GetStatsRequest {
+  // Ignored; stats always aggregate across all projects served by this replica.
+  string project_id = 1;
+}
+
+message GetStatsResponse {
+  // Commits written since this replica started.
+  int64 total_commits = 1;
+  // Commit rate over the trailing 10-second sliding window.
+  double commits_per_second = 2;
+  // Distinct workspaces this replica has observed since startup.
+  int64 active_workspaces = 3;
+  // Median RPC latency in milliseconds.
+  double rpc_p50_ms = 4;
+  // 95th-percentile RPC latency in milliseconds.
+  double rpc_p95_ms = 5;
+  // Reserved compatibility counter; always 0.
+  int64 cas_mirror_dropped_total = 6;
+}

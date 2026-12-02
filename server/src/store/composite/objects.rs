@@ -221,6 +221,19 @@ impl CompositeStore {
         Ok(bytes)
     }
 
+    pub(crate) async fn get_blob_sizes_in_project(
+        &self,
+        project_id: &str,
+        file_ids: &[Vec<u8>],
+    ) -> StoreResult<HashMap<Vec<u8>, u64>> {
+        if file_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.metadata
+            .get_blob_sizes_batch(project_id, file_ids)
+            .await
+    }
+
     pub async fn get_file_range_stream(
         &self,
         namespace_id: &str,
