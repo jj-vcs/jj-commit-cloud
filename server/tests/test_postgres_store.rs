@@ -2445,3 +2445,156 @@ async fn test_postgres_sync_token_steady_state_future_xmax_and_sanitized_auth_er
         );
     }
 }
+
+fn namespace_lock_key_for_test(id: &str) -> i64 {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"jj-commit-cloud:namespace:");
+    hasher.update(id.as_bytes());
+    let digest = hasher.finalize();
+    let mut key_bytes = [0u8; 8];
+    key_bytes.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(key_bytes)
+}
+
+#[tokio::test]
+async fn test_postgres_concurrent_repo_registration_in_shared_project() {
+    let _tx_gate = PG_CLUSTER_TX_GATE.read().await;
+    let Some(meta) =
+        connect_or_skip("test_postgres_concurrent_repo_registration_in_shared_project").await
+    else {
+        return;
+    };
+
+    // Pick a project_id whose lock key lies in the middle half of i64 so the bounded
+    // repo_lo / repo_hi search below is effectively deterministic.
+    let (project_id, project_lock_key) = std::iter::repeat_with(|| unique_id("pg_conc_proj"))
+        .map(|id| {
+            let key = namespace_lock_key_for_test(&id);
+            (id, key)
+        })
+        .find(|(_, key)| (i64::MIN / 2..=i64::MAX / 2).contains(key))
+        .expect("find project_id with interior advisory-lock key");
+    let barrier = Arc::new(tokio::sync::Barrier::new(16));
+    let mut handles = Vec::with_capacity(16);
+    for i in 0..16 {
+        let meta = Arc::clone(&meta);
+        let project_id = project_id.clone();
+        let barrier = Arc::clone(&barrier);
+        let repo_id = format!("{project_id}_repo_{i}");
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            let bound = meta
+                .register_repo_in_project(&repo_id, &project_id, Some(&format!("Repo {i}")))
+                .await
+                .expect("concurrent repo registration in same project must succeed");
+            assert_eq!(bound, project_id);
+            repo_id
+        }));
+    }
+
+    for handle in handles {
+        let repo_id = handle.await.unwrap();
+        assert_eq!(
+            meta.get_repo_project_id(&repo_id).await.unwrap().as_deref(),
+            Some(project_id.as_str())
+        );
+    }
+    assert!(meta.is_project_registered(&project_id).await.unwrap());
+
+    // Pick two repo IDs that exercise both advisory-lock key orderings against project_lock_key.
+    let repo_lo = (0..1000)
+        .map(|i| format!("{project_id}_shared_lo_{i}"))
+        .find(|id| namespace_lock_key_for_test(id) < project_lock_key)
+        .expect("find repo_id with lock key < project_lock_key");
+    let repo_hi = (0..1000)
+        .map(|i| format!("{project_id}_shared_hi_{i}"))
+        .find(|id| namespace_lock_key_for_test(id) > project_lock_key)
+        .expect("find repo_id with lock key > project_lock_key");
+
+    // Hold a shared advisory lock on the project key in a separate transaction.
+    // Registering repos in both key orderings must still finish without blocking,
+    // while register_project must wait until the transaction ends.
+    let mut raw_client = meta
+        .checkout_client_for_test()
+        .await
+        .expect("checkout pooled postgres client");
+    let tx = raw_client.transaction().await.unwrap();
+    tx.execute(
+        "SELECT pg_advisory_xact_lock_shared($1)",
+        &[&project_lock_key],
+    )
+    .await
+    .unwrap();
+
+    for (label, repo_id) in [("key<project", &repo_lo), ("key>project", &repo_hi)] {
+        let bound = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            meta.register_repo_in_project(repo_id, &project_id, Some(label)),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("register_repo_in_project ({label}) should not block on a shared project lock")
+        })
+        .expect("register_repo_in_project under shared project lock should succeed");
+        assert_eq!(bound, project_id);
+    }
+
+    let meta_excl = Arc::clone(&meta);
+    let proj_excl = project_id.clone();
+    let mut reg_proj =
+        tokio::spawn(async move { meta_excl.register_project(&proj_excl, None).await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut reg_proj)
+            .await
+            .is_err(),
+        "register_project should block while the shared project lock is held"
+    );
+
+    tx.rollback().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), reg_proj)
+        .await
+        .expect("register_project should finish after the shared project lock is released")
+        .unwrap()
+        .unwrap();
+
+    // Holding an exclusive advisory lock on the project key must block register_repo_in_project
+    // until rollback, proving the project-level shared lock is still taken.
+    let tx_excl = raw_client.transaction().await.unwrap();
+    tx_excl
+        .execute("SELECT pg_advisory_xact_lock($1)", &[&project_lock_key])
+        .await
+        .unwrap();
+    let blocked_repo_id = format!("{project_id}_blocked_by_excl");
+    let meta_blocked = Arc::clone(&meta);
+    let proj_blocked = project_id.clone();
+    let blocked_repo_clone = blocked_repo_id.clone();
+    let mut reg_blocked = tokio::spawn(async move {
+        meta_blocked
+            .register_repo_in_project(&blocked_repo_clone, &proj_blocked, None)
+            .await
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut reg_blocked)
+            .await
+            .is_err(),
+        "register_repo_in_project should block while an exclusive project lock is held"
+    );
+    tx_excl.rollback().await.unwrap();
+    let bound = tokio::time::timeout(std::time::Duration::from_secs(5), reg_blocked)
+        .await
+        .expect("register_repo_in_project should finish after exclusive project lock rollback")
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound, project_id);
+
+    // Registering a repo whose ID equals the existing project_id into another project must still
+    // be rejected by the exclusive lock + shadowing check.
+    let other_proj = unique_id("pg_other_proj");
+    assert!(matches!(
+        meta.register_repo_in_project(&project_id, &other_proj, None)
+            .await,
+        Err(StoreError::RepoAlreadyExists(_))
+    ));
+}

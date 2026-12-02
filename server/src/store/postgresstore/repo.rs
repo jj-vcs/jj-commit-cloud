@@ -15,10 +15,12 @@
 //! PostgreSQL project and repository registration and cascade deletion.
 //!
 //! # Concurrency and Merge Invariants
-//! Serializes project and repository namespace transitions with sorted `pg_advisory_xact_lock`
-//! keys to prevent cross-table shadowing races, locks `repositories` rows for update on delete,
-//! and relies on `ON DELETE CASCADE` to clean up repository-scoped rows while keeping project
-//! objects intact.
+//! Serializes project and repository namespace transitions with sorted advisory transaction locks
+//! (`pg_advisory_xact_lock` on the target ID, and `pg_advisory_xact_lock_shared` on the parent
+//! `project_id` during repository registration so concurrent registrations in the same project
+//! run in parallel while still excluding project/repo shadowing and delete races), locks
+//! `repositories` rows for update on delete, and relies on `ON DELETE CASCADE` to clean up
+//! repository-scoped rows while keeping project objects intact.
 
 use tokio_postgres::error::SqlState;
 
@@ -195,10 +197,16 @@ impl PostgresMetadataStore {
 
         let key_a = namespace_lock_key(&repo_id);
         let key_b = namespace_lock_key(&project_id);
-        let (first_key, second_key) = if key_a <= key_b {
-            (key_a, (key_a != key_b).then_some(key_b))
+        let (first_lock, second_lock) = if key_a == key_b {
+            ((key_a, false), None)
+        } else if key_a < key_b {
+            // Exclusive lock on repo_id, shared lock on project_id so concurrent repo
+            // registrations in the same project run in parallel while still excluding
+            // register_project(project_id), register_repo_in_project(project_id, ...), and
+            // delete_repository(project_id) (which all take exclusive locks).
+            ((key_a, false), Some((key_b, true)))
         } else {
-            (key_b, Some(key_a))
+            ((key_b, true), Some((key_a, false)))
         };
 
         self.run_tx_with_retry(|tx| {
@@ -206,11 +214,16 @@ impl PostgresMetadataStore {
             let project_id = project_id.clone();
             let name = name.clone();
             Box::pin(async move {
-                tx.execute("SELECT pg_advisory_xact_lock($1)", &[&first_key])
-                    .await?;
-                if let Some(second) = second_key {
-                    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&second])
-                        .await?;
+                let lock_sql = |shared: bool| {
+                    if shared {
+                        "SELECT pg_advisory_xact_lock_shared($1)"
+                    } else {
+                        "SELECT pg_advisory_xact_lock($1)"
+                    }
+                };
+                tx.execute(lock_sql(first_lock.1), &[&first_lock.0]).await?;
+                if let Some((second_key, shared)) = second_lock {
+                    tx.execute(lock_sql(shared), &[&second_key]).await?;
                 }
 
                 let existing_repo = tx
