@@ -305,6 +305,7 @@ pub const SANITIZED_SERVER_ENV_VARS: &[&str] = &[
     "DEFAULT_RPC_TIMEOUT_SECS",
     "DEFAULT_STREAM_RPC_TIMEOUT_SECS",
     "MIGRATE_ONLY",
+    "JJ_SERVER_WORKSPACES_INDEX_DIR",
 ];
 
 enum StdoutStartupError {

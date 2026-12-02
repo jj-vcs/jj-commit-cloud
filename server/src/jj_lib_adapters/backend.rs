@@ -17,15 +17,19 @@
 //! # Authority and Crash-Safety Ordering
 //! Writes file, symlink, tree, and commit payloads directly through [`CompositeStore`]
 //! before exposing dependent parents, and validates stored commit digests, tree entry
-//! uniqueness, and metadata invariants on read.
+//! uniqueness, and metadata invariants on read. Backends built with
+//! [`ServerBackend::with_actor_identity`] stamp verified actor attribution into
+//! `Commit.external_ids` on write, outside the Git SHA-1 commit hash.
 
+use std::collections::HashMap;
 use std::fmt::{self, Debug};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Buf as _, Bytes};
 use futures::StreamExt as _;
 use futures::stream::{self, BoxStream};
 use jj_lib::backend::*;
@@ -36,10 +40,11 @@ use jj_server_lib::backend::{
     tree_entry_to_proto,
 };
 
+use crate::auth::{CallerIdentity, apply_commit_actor_attribution};
 use crate::hash_utils::{
     compute_git_tree_hash, try_compute_git_blob_hash, verify_or_compute_git_commit_hash,
 };
-use crate::store::{CompositeStore, StoreError};
+use crate::store::{CompositeStore, StoreError, StoreResult};
 
 fn validate_stored_commit(
     id: &CommitId,
@@ -142,6 +147,7 @@ pub struct ServerBackend {
     store: Arc<CompositeStore>,
     repo_id: String,
     project_id: OnceLock<String>,
+    actor_identity: Option<CallerIdentity>,
     root_commit_id: CommitId,
     root_change_id: ChangeId,
     empty_tree_id: TreeId,
@@ -162,6 +168,7 @@ impl ServerBackend {
             store,
             repo_id,
             project_id: OnceLock::new(),
+            actor_identity: None,
             root_commit_id: CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES),
             root_change_id: ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES),
             empty_tree_id: TreeId::from_hex(jj_server_common::EMPTY_TREE_ID_HEX),
@@ -175,10 +182,19 @@ impl ServerBackend {
             store,
             repo_id,
             project_id: cell,
+            actor_identity: None,
             root_commit_id: CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES),
             root_change_id: ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES),
             empty_tree_id: TreeId::from_hex(jj_server_common::EMPTY_TREE_ID_HEX),
         }
+    }
+
+    /// Stamps `identity`'s verified actor attribution into `Commit.external_ids` on every
+    /// commit this backend writes, matching `WriteCommit` (attribution never enters the Git
+    /// SHA-1 commit hash).
+    pub fn with_actor_identity(mut self, identity: Option<CallerIdentity>) -> Self {
+        self.actor_identity = identity;
+        self
     }
 
     async fn resolve_project_id(&self, action: &str) -> BackendResult<&str> {
@@ -191,6 +207,84 @@ impl ServerBackend {
             .await
             .map_err(|e| BackendError::Other(e.into()))?;
         Ok(self.project_id.get_or_init(|| resolved).as_str())
+    }
+
+    /// Returns metadata-recorded uncompressed byte lengths for the requested file IDs that exist
+    /// in this backend's project, without reading any blob payloads.
+    pub async fn get_file_sizes(&self, ids: &[FileId]) -> BackendResult<HashMap<FileId, u64>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let project_id = self.resolve_project_id("reading file sizes").await?;
+        let raw_ids: Vec<Vec<u8>> = ids.iter().map(|id| id.as_bytes().to_vec()).collect();
+        let raw_sizes = self
+            .store
+            .get_blob_sizes_in_project(project_id, &raw_ids)
+            .await
+            .map_err(|e| BackendError::Other(e.into()))?;
+        Ok(raw_sizes
+            .into_iter()
+            .map(|(k, v)| (FileId::from_bytes(&k), v))
+            .collect())
+    }
+}
+
+/// Adapts a bounded [`CompositeStore::get_file_range_stream`] channel into a streaming
+/// `futures::AsyncRead` without buffering the whole blob in memory. Dropping the reader closes
+/// the channel so the background producer stops immediately.
+struct ChannelBytesReader {
+    rx: tokio::sync::mpsc::Receiver<StoreResult<Bytes>>,
+    buf: Bytes,
+    eof: bool,
+}
+
+impl ChannelBytesReader {
+    fn new(rx: tokio::sync::mpsc::Receiver<StoreResult<Bytes>>) -> Self {
+        Self {
+            rx,
+            buf: Bytes::new(),
+            eof: false,
+        }
+    }
+}
+
+impl futures::AsyncRead for ChannelBytesReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        dst: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if dst.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        loop {
+            if !self.buf.is_empty() {
+                let n = self.buf.len().min(dst.len());
+                dst[..n].copy_from_slice(&self.buf[..n]);
+                self.buf.advance(n);
+                return Poll::Ready(Ok(n));
+            }
+            if self.eof {
+                return Poll::Ready(Ok(0));
+            }
+            match self.rx.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(0));
+                }
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.buf = chunk;
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    self.eof = true;
+                    return Poll::Ready(Err(std::io::Error::other(err)));
+                }
+            }
+        }
     }
 }
 
@@ -230,9 +324,9 @@ impl Backend for ServerBackend {
         id: &FileId,
     ) -> BackendResult<Pin<Box<dyn futures::AsyncRead + Send>>> {
         let project_id = self.resolve_project_id("reading files").await?;
-        let content = self
+        let rx = self
             .store
-            .get_file_range(project_id, id.as_bytes(), 0, None)
+            .get_file_range_stream(project_id, id.as_bytes(), 0, None)
             .await
             .map_err(|e| match e {
                 StoreError::ObjectNotFound { .. } => BackendError::ObjectNotFound {
@@ -242,7 +336,7 @@ impl Backend for ServerBackend {
                 },
                 other => BackendError::Other(other.into()),
             })?;
-        Ok(Box::pin(futures::io::Cursor::new(content.to_vec())))
+        Ok(Box::pin(ChannelBytesReader::new(rx)))
     }
 
     async fn write_file(
@@ -401,6 +495,7 @@ impl Backend for ServerBackend {
         let project_id = self.resolve_project_id("writing commits").await?;
         apply_commit_signing(&mut commit, sign_with)?;
         let mut proto_commit = commit_to_proto(&commit);
+        apply_commit_actor_attribution(self.actor_identity.as_ref(), &mut proto_commit);
         let commit_id_bytes = verify_or_compute_git_commit_hash(&mut proto_commit)
             .map_err(|e| BackendError::Other(e.into()))?;
         proto_commit.commit_id = commit_id_bytes.clone();

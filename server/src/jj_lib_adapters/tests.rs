@@ -1986,3 +1986,169 @@ async fn test_server_op_store_write_view_caches_canonical_view() {
         "write_view cache hit must match uncached read_view output"
     );
 }
+
+#[tokio::test]
+async fn test_server_backend_read_file_streams_without_buffering_full_blob_and_preserves_store_error()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bytes::Bytes;
+    use futures::AsyncReadExt as _;
+    use jj_lib::backend::FileId;
+    use tokio::sync::mpsc;
+
+    use crate::store::{BlobRecord, BlobStore, StoreResult};
+
+    struct SpyStreamingBlobStore {
+        large_id: Vec<u8>,
+        failing_id: Vec<u8>,
+        chunks_sent: Arc<AtomicUsize>,
+        range_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl BlobStore for SpyStreamingBlobStore {
+        fn location_id(&self) -> &str {
+            "spy-stream"
+        }
+
+        async fn put_blob(&self, _blob_id: &[u8], _data: Bytes) -> StoreResult<()> {
+            Ok(())
+        }
+
+        async fn get_blob(&self, _blob_id: &[u8]) -> StoreResult<Option<Bytes>> {
+            self.range_calls.fetch_add(1, Ordering::SeqCst);
+            panic!("ServerBackend::read_file must stream instead of calling get_blob")
+        }
+
+        async fn get_blob_range(
+            &self,
+            _blob_id: &[u8],
+            _offset: u64,
+            _length: Option<u64>,
+        ) -> StoreResult<Option<Bytes>> {
+            self.range_calls.fetch_add(1, Ordering::SeqCst);
+            panic!("ServerBackend::read_file must stream instead of calling get_blob_range")
+        }
+
+        async fn get_blob_range_stream(
+            self: Arc<Self>,
+            record: BlobRecord,
+            _offset: u64,
+            _length: Option<u64>,
+        ) -> StoreResult<Option<mpsc::Receiver<StoreResult<Bytes>>>> {
+            let (tx, rx) = mpsc::channel(2);
+            if record.blob_id == self.large_id {
+                let chunks_sent = self.chunks_sent.clone();
+                tokio::spawn(async move {
+                    let chunk = Bytes::from(vec![b'Z'; jj_server_common::FILE_STREAM_CHUNK_SIZE]);
+                    for _ in 0..1024 {
+                        if tx.send(Ok(chunk.clone())).await.is_err() {
+                            return;
+                        }
+                        chunks_sent.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+                return Ok(Some(rx));
+            }
+            if record.blob_id == self.failing_id {
+                tokio::spawn(async move {
+                    let _ = tx.send(Ok(Bytes::from_static(b"partial-prefix!!"))).await;
+                    let _ = tx
+                        .send(Err(StoreError::Unavailable(
+                            "mid-stream blob backend outage".into(),
+                        )))
+                        .await;
+                });
+                return Ok(Some(rx));
+            }
+            Ok(None)
+        }
+    }
+
+    let large_id = vec![0xaa; jj_server_common::FILE_ID_LENGTH];
+    let failing_id = vec![0xbb; jj_server_common::FILE_ID_LENGTH];
+    let chunks_sent = Arc::new(AtomicUsize::new(0));
+    let range_calls = Arc::new(AtomicUsize::new(0));
+
+    let meta = Arc::new(MemoryMetadataStore::new());
+    let blobs = Arc::new(SpyStreamingBlobStore {
+        large_id: large_id.clone(),
+        failing_id: failing_id.clone(),
+        chunks_sent: chunks_sent.clone(),
+        range_calls: range_calls.clone(),
+    });
+    let store = Arc::new(CompositeStore::new(meta.clone(), blobs));
+    store
+        .register_repo_in_project("stream-repo", Some("stream-proj"), None)
+        .await
+        .unwrap();
+
+    let large_size = (1024 * jj_server_common::FILE_STREAM_CHUNK_SIZE) as u64;
+    meta.put_blob_record(
+        "stream-proj",
+        &BlobRecord {
+            blob_id: large_id.clone(),
+            content_size: large_size,
+            inline_content: None,
+            primary_location: Some("spy-stream".into()),
+            replicated_locations: vec!["spy-stream".into()],
+        },
+    )
+    .await
+    .unwrap();
+    meta.put_blob_record(
+        "stream-proj",
+        &BlobRecord {
+            blob_id: failing_id.clone(),
+            content_size: 1024,
+            inline_content: None,
+            primary_location: Some("spy-stream".into()),
+            replicated_locations: vec!["spy-stream".into()],
+        },
+    )
+    .await
+    .unwrap();
+
+    let backend =
+        ServerBackend::with_project(store, "stream-repo".to_string(), "stream-proj".to_string());
+    let large_fid = FileId::from_bytes(&large_id);
+    let failing_fid = FileId::from_bytes(&failing_id);
+
+    // Metadata size lookup returns exact sizes without touching BlobStore.
+    let sizes = backend
+        .get_file_sizes(&[large_fid.clone(), failing_fid.clone()])
+        .await
+        .unwrap();
+    assert_eq!(sizes.get(&large_fid), Some(&large_size));
+    assert_eq!(sizes.get(&failing_fid), Some(&1024));
+    assert_eq!(chunks_sent.load(Ordering::SeqCst), 0);
+
+    // Bounded read stops early and drops the stream without buffering the 64 MiB blob.
+    let path = RepoPath::from_internal_string("huge.bin").unwrap();
+    let reader = backend.read_file(path, &large_fid).await.unwrap();
+    let mut prefix = Vec::new();
+    reader.take(16).read_to_end(&mut prefix).await.unwrap();
+    assert_eq!(prefix, vec![b'Z'; 16]);
+    tokio::task::yield_now().await;
+    assert!(
+        chunks_sent.load(Ordering::SeqCst) < 16,
+        "stream must stop promptly after drop, sent {} chunks",
+        chunks_sent.load(Ordering::SeqCst)
+    );
+    assert_eq!(range_calls.load(Ordering::SeqCst), 0);
+
+    // Mid-stream StoreError is preserved inside std::io::Error::other for typed unwrapping.
+    let mut failing_reader = backend.read_file(path, &failing_fid).await.unwrap();
+    let mut buf = Vec::new();
+    let io_err = failing_reader.read_to_end(&mut buf).await.unwrap_err();
+    assert_eq!(buf, b"partial-prefix!!");
+    let inner = io_err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<StoreError>())
+        .expect("io::Error must preserve typed StoreError");
+    assert!(
+        matches!(inner, StoreError::Unavailable(_)),
+        "expected StoreError::Unavailable, got {inner:?}"
+    );
+}

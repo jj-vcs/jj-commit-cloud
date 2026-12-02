@@ -24,9 +24,10 @@
 //! snapshots drop the phase lock before sorting and swap the map in O(1) on reset.
 //!
 //! # Cross-Process and RPC Boundaries
-//! [`MetricsLayer`] measures authenticated gRPC calls on the three JJ Server services
-//! (`BackendService`, `OpStoreService`, `WorkspaceService`), excluding `/grpc.health.v1.Health/*`
-//! probes, unknown paths, and `UNAUTHENTICATED` rejections (`grpc-status: 16`).
+//! [`MetricsLayer`] measures authenticated gRPC calls on the five JJ Server services
+//! (`BackendService`, `OpStoreService`, `WorkspaceService`, `jj_server.v1.Workspaces`, and
+//! `jj_server.v1.Admin`), excluding `/grpc.health.v1.Health/*` probes, unknown paths, and
+//! `UNAUTHENTICATED` rejections (`grpc-status: 16`).
 //! For server-streaming RPCs (such as `ReadFile`), recorded duration reflects time-to-headers.
 //! [`bind_and_serve_metrics`] binds its TCP listener before returning so port conflicts fail
 //! server startup immediately.
@@ -55,10 +56,12 @@ const COMMIT_BUCKET_COUNT_MASK: u64 = (1 << 24) - 1;
 const LATENCY_WINDOW_CAPACITY: usize = 4_096;
 const MAX_TRACKED_WORKSPACES: usize = 100_000;
 const GRPC_STATUS_UNAUTHENTICATED: &[u8] = b"16";
-const RECORDED_GRPC_SERVICE_PREFIXES: [&str; 3] = [
+const RECORDED_GRPC_SERVICE_PREFIXES: [&str; 5] = [
     "/jj_server.backend.BackendService/",
     "/jj_server.op_store.OpStoreService/",
     "/jj_server.workspace.WorkspaceService/",
+    "/jj_server.v1.Workspaces/",
+    "/jj_server.v1.Admin/",
 ];
 
 const HISTOGRAM_BOUNDS_SECS: [f64; 12] = [

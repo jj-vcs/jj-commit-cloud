@@ -382,6 +382,18 @@ impl<M> AuthorizedStore<'_, M> {
             .await
     }
 
+    pub async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool> {
+        self.check_project_access_store(project_id)?;
+        self.store.is_project_registered(project_id).await
+    }
+
+    /// Hands the underlying store to in-process `jj_lib` adapters once this handle's policy
+    /// checks have passed; commits written through it must carry this handle's identity via
+    /// `ServerBackend::with_actor_identity`.
+    pub(crate) fn composite_store(&self) -> Arc<CompositeStore> {
+        Arc::clone(self.store)
+    }
+
     pub async fn verify_repo_project(
         &self,
         repo_id: &str,

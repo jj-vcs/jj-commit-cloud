@@ -72,8 +72,13 @@ use jj_server::store::{
     verify_git_blob_sha1,
 };
 use jj_server::workspace::JjServerWorkspaceService;
+use jj_server::workspace_actions::{
+    JjServerAdminService, JjServerWorkspacesService, WorkspacesConfig,
+};
 use jj_server_common::backend::backend_service_server::BackendServiceServer;
 use jj_server_common::op_store::op_store_service_server::OpStoreServiceServer;
+use jj_server_common::v1::admin_server::AdminServer;
+use jj_server_common::v1::workspaces_server::WorkspacesServer;
 use jj_server_common::workspace::workspace_service_server::WorkspaceServiceServer;
 
 /// Metadata storage backend to run the server against.
@@ -579,6 +584,12 @@ struct Args {
     /// migration Jobs)
     #[arg(long, env = "MIGRATE_ONLY", default_value_t = false)]
     migrate_only: bool,
+
+    /// Replica-local cache directory for thin-client (`jj_server.v1.Workspaces`) commit indexes.
+    /// Holds no authoritative state and is rebuilt from the operation log on demand (defaults
+    /// to a per-process directory under the system temp directory)
+    #[arg(long, env = "JJ_SERVER_WORKSPACES_INDEX_DIR")]
+    workspaces_index_dir: Option<PathBuf>,
 }
 
 fn build_reconcile_kill_switch(args: &Args) -> Result<ReconcileKillSwitch, String> {
@@ -1985,6 +1996,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     health_reporter
         .set_serving::<WorkspaceServiceServer<JjServerWorkspaceService>>()
         .await;
+    health_reporter
+        .set_serving::<WorkspacesServer<JjServerWorkspacesService>>()
+        .await;
+    health_reporter
+        .set_serving::<AdminServer<JjServerAdminService>>()
+        .await;
 
     let listener = tokio::net::TcpListener::bind(listen_addrs.as_slice()).await?;
     let local_addr = listener.local_addr()?;
@@ -2046,16 +2063,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let op_store_service =
         JjServerOpStoreService::with_authorized_store(authorizer.clone(), metrics.clone())
-            .with_reconcile_kill_switch(reconcile_kill_switch);
+            .with_reconcile_kill_switch(reconcile_kill_switch.clone());
     let workspace_service =
-        JjServerWorkspaceService::with_authorized_store(authorizer, metrics.clone());
+        JjServerWorkspaceService::with_authorized_store(authorizer.clone(), metrics.clone());
+    let grpc_max_message_bytes = args.grpc_max_message_bytes;
+    let workspaces_config = WorkspacesConfig {
+        index_dir: args.workspaces_index_dir.clone(),
+        kill_switch: reconcile_kill_switch,
+        max_message_bytes: grpc_max_message_bytes,
+    };
+    let workspaces_service =
+        JjServerWorkspacesService::new(authorizer, metrics.clone(), workspaces_config);
+    let admin_service = workspaces_service.admin_service();
 
     let default_rpc_timeout = (args.default_rpc_timeout_secs > 0)
         .then(|| Duration::from_secs(args.default_rpc_timeout_secs));
     let default_stream_rpc_timeout = (args.default_stream_rpc_timeout_secs > 0)
         .then(|| Duration::from_secs(args.default_stream_rpc_timeout_secs));
-
-    let grpc_max_message_bytes = args.grpc_max_message_bytes;
 
     // Layer ordering (outermost -> innermost):
     // 1. `ResilienceLayer`: catches panics across metrics, auth, and handlers, attaches
@@ -2092,6 +2116,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .max_decoding_message_size(grpc_max_message_bytes)
                 .max_encoding_message_size(grpc_max_message_bytes),
         )
+        .add_service(
+            WorkspacesServer::new(workspaces_service)
+                .max_decoding_message_size(grpc_max_message_bytes)
+                .max_encoding_message_size(grpc_max_message_bytes),
+        )
+        .add_service(AdminServer::new(admin_service))
         .serve_with_incoming_shutdown(incoming, async move {
             let _ = grpc_shutdown_rx.wait_for(|&stopped| stopped).await;
         })
