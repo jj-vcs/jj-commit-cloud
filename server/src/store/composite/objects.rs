@@ -280,6 +280,77 @@ impl CompositeStore {
             })
     }
 
+    /// Returns `(total_size, stream)` for a byte-range read without fetching blob bytes when
+    /// `offset >= total_size` or the requested range is empty (`stream == None`).
+    pub async fn get_file_range_stream_with_size(
+        &self,
+        namespace_id: &str,
+        file_id: &[u8],
+        offset: u64,
+        max_bytes: Option<u64>,
+    ) -> StoreResult<(u64, Option<mpsc::Receiver<StoreResult<Bytes>>>)> {
+        let project_id = self
+            .resolve_project_namespace(namespace_id, "reading files")
+            .await?;
+
+        let record = self
+            .metadata
+            .get_blob_record(&project_id, file_id)
+            .await?
+            .ok_or_else(|| StoreError::ObjectNotFound {
+                message: "file should have been present in cloud database".to_string(),
+            })?;
+
+        let total_size = record.content_size;
+        let target_end = match max_bytes {
+            None => total_size,
+            Some(len) => offset.saturating_add(len).min(total_size),
+        };
+        if offset >= target_end {
+            return Ok((total_size, None));
+        }
+        // Keep `None` when reading through EOF so underlying stores preserve full-object CRC32C
+        // verification and oversized-blob corruption checks.
+        let stream_len = max_bytes.filter(|&len| offset.saturating_add(len) < total_size);
+
+        if let Some(inline) = record.inline_content {
+            let rx = stream_inline_blob(file_id, total_size, inline, offset, stream_len)?
+                .ok_or_else(|| {
+                    StoreError::Corruption(format!(
+                        "inline blob stream missing for file {}",
+                        hex::encode(file_id)
+                    ))
+                })?;
+            return Ok((total_size, Some(rx)));
+        }
+
+        let rx = Arc::clone(&self.blobs)
+            .get_blob_range_stream(record, offset, stream_len)
+            .await?
+            .ok_or_else(|| {
+                StoreError::Corruption(format!(
+                    "blob payload missing in object store for file {}",
+                    hex::encode(file_id)
+                ))
+            })?;
+        Ok((total_size, Some(rx)))
+    }
+
+    /// Returns metadata-only uncompressed byte sizes for `file_ids` in `namespace_id` without
+    /// fetching blob payloads from object storage.
+    pub async fn get_blob_sizes_batch(
+        &self,
+        namespace_id: &str,
+        file_ids: &[Vec<u8>],
+    ) -> StoreResult<HashMap<Vec<u8>, u64>> {
+        let project_id = self
+            .resolve_project_namespace(namespace_id, "reading blob metadata")
+            .await?;
+        self.metadata
+            .get_blob_sizes_batch(&project_id, file_ids)
+            .await
+    }
+
     pub async fn put_symlink(
         &self,
         namespace_id: &str,

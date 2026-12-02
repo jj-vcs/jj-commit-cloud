@@ -27,9 +27,9 @@
 //!
 //! # Cross-Process and RPC Boundaries
 //! All implemented RPCs (`OpenWorkspace`, `RunActions`, `Query`, `Checkout`, `CloseWorkspace`,
-//! and `Admin`) are stateless across replicas. `WriteChanges` returns `UNIMPLEMENTED` until
-//! durable database-backed staging lands. `ReadonlyRepo` is `!Send`, so `jj_lib` work runs on
-//! Tokio's blocking pool behind a bounded semaphore.
+//! `ReadTree`, `ReadBlob`, and `Admin`) are stateless across replicas. `WriteChanges` returns
+//! `UNIMPLEMENTED` until durable database-backed staging lands. `ReadonlyRepo` is `!Send`, so
+//! `jj_lib` work runs on Tokio's blocking pool behind a bounded semaphore.
 
 mod actions;
 mod admin;
@@ -42,9 +42,10 @@ mod tests;
 
 pub use admin::JjServerAdminService;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -63,8 +64,9 @@ use jj_server_common::backend::tree_value;
 use jj_server_common::v1::workspaces_server::Workspaces;
 use jj_server_common::v1::{
     CheckoutRequest, CheckoutResponse, CloseWorkspaceRequest, CloseWorkspaceResponse,
-    OpenWorkspaceRequest, OpenWorkspaceResponse, QueryRequest, QueryResponse, RunActionsRequest,
-    RunActionsResponse, WriteChangesRequest, WriteChangesResponse, action,
+    OpenWorkspaceRequest, OpenWorkspaceResponse, QueryRequest, QueryResponse, ReadBlobRequest,
+    ReadBlobResponse, ReadTreeRequest, ReadTreeResponse, RunActionsRequest, RunActionsResponse,
+    TreeEntry as WsTreeEntry, TreeEntryKind, WriteChangesRequest, WriteChangesResponse, action,
 };
 
 use self::actions::{
@@ -92,7 +94,7 @@ pub struct WorkspacesConfig {
     pub index_dir: Option<PathBuf>,
     /// Per-repository op-head reconciliation kill switch (honored on mutations and merges).
     pub kill_switch: ReconcileKillSwitch,
-    /// Maximum gRPC message size in bytes used to bound tree-diff materialization.
+    /// Maximum gRPC message size in bytes used to bound tree-diff and ReadTree materialization.
     pub max_message_bytes: usize,
 }
 
@@ -106,18 +108,231 @@ impl Default for WorkspacesConfig {
     }
 }
 
+const DIGEST_LEN: usize = jj_server_common::TREE_ID_LENGTH;
+const _: () = assert!(jj_server_common::TREE_ID_LENGTH == jj_server_common::FILE_ID_LENGTH);
+
+#[derive(Default)]
+struct CompactDigestSet {
+    fixed: Box<[[u8; DIGEST_LEN]]>,
+    other: Box<[Box<[u8]>]>,
+}
+
+impl CompactDigestSet {
+    fn from_sets(fixed: HashSet<[u8; DIGEST_LEN]>, other: HashSet<Vec<u8>>) -> Self {
+        let mut fixed_vec: Vec<[u8; DIGEST_LEN]> = fixed.into_iter().collect();
+        fixed_vec.sort_unstable();
+        let mut other_vec: Vec<Box<[u8]>> = other.into_iter().map(Vec::into_boxed_slice).collect();
+        other_vec.sort_unstable();
+        Self {
+            fixed: fixed_vec.into_boxed_slice(),
+            other: other_vec.into_boxed_slice(),
+        }
+    }
+
+    fn contains(&self, id: &[u8]) -> bool {
+        if let Ok(arr) = <[u8; DIGEST_LEN]>::try_from(id) {
+            self.fixed.binary_search(&arr).is_ok()
+        } else {
+            self.other
+                .binary_search_by(|entry| entry.as_ref().cmp(id))
+                .is_ok()
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.fixed.len() + self.other.len()
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        let fixed_bytes = self
+            .fixed
+            .len()
+            .saturating_mul(std::mem::size_of::<[u8; DIGEST_LEN]>());
+        let other_bytes = self
+            .other
+            .len()
+            .saturating_mul(std::mem::size_of::<Box<[u8]>>())
+            .saturating_add(self.other.iter().map(|entry| entry.len()).sum::<usize>());
+        fixed_bytes.saturating_add(other_bytes)
+    }
+}
+
+#[derive(Default)]
+struct DigestSetBuilder {
+    fixed: HashSet<[u8; DIGEST_LEN]>,
+    other: HashSet<Vec<u8>>,
+}
+
+impl DigestSetBuilder {
+    fn len(&self) -> usize {
+        self.fixed.len() + self.other.len()
+    }
+
+    fn contains(&self, id: &[u8]) -> bool {
+        if let Ok(arr) = <[u8; DIGEST_LEN]>::try_from(id) {
+            self.fixed.contains(&arr)
+        } else {
+            self.other.contains(id)
+        }
+    }
+
+    fn insert(&mut self, id: Vec<u8>) {
+        if let Ok(arr) = <[u8; DIGEST_LEN]>::try_from(id.as_slice()) {
+            self.fixed.insert(arr);
+        } else {
+            self.other.insert(id);
+        }
+    }
+
+    fn finish(self) -> CompactDigestSet {
+        CompactDigestSet::from_sets(self.fixed, self.other)
+    }
+}
+
 #[derive(Default)]
 struct CommitReachableObjects {
-    trees: HashSet<Vec<u8>>,
+    trees: CompactDigestSet,
+    blobs: CompactDigestSet,
+}
+
+impl CommitReachableObjects {
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.trees.estimated_bytes())
+            .saturating_add(self.blobs.estimated_bytes())
+    }
+}
+
+struct CommitScopeCache {
+    entries: lru::LruCache<CommitTokenScope, (Arc<CommitReachableObjects>, usize)>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl CommitScopeCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: lru::LruCache::new(NonZeroUsize::new(max_entries).expect("max_entries > 0")),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, scope: &CommitTokenScope) -> Option<Arc<CommitReachableObjects>> {
+        self.entries.get(scope).map(|(obj, _)| Arc::clone(obj))
+    }
+
+    fn put(&mut self, scope: CommitTokenScope, value: Arc<CommitReachableObjects>) -> bool {
+        let bytes = value.estimated_bytes();
+        if let Some((_, old_bytes)) = self.entries.pop(&scope) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        if bytes > self.max_bytes {
+            return false;
+        }
+        while self.total_bytes.saturating_add(bytes) > self.max_bytes
+            || self.entries.len() >= self.entries.cap().get()
+        {
+            let Some((_, (_, evicted_bytes))) = self.entries.pop_lru() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+        }
+        if let Some((_, (_, evicted_bytes))) = self.entries.push(scope, (value, bytes)) {
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        true
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+type CommitScopeFlightResult = Result<Arc<CommitReachableObjects>, (tonic::Code, String)>;
+
+struct InFlightCommitScopeWalk {
+    id: u64,
+    rx: tokio::sync::watch::Receiver<Option<CommitScopeFlightResult>>,
+}
+
+struct CommitScopeFlightGuard<'a> {
+    in_flight: &'a Mutex<HashMap<CommitTokenScope, InFlightCommitScopeWalk>>,
+    scope: CommitTokenScope,
+    flight_id: u64,
+    tx: Option<tokio::sync::watch::Sender<Option<CommitScopeFlightResult>>>,
+    removed: bool,
+}
+
+impl CommitScopeFlightGuard<'_> {
+    fn remove_from_map(&mut self) {
+        if self.removed {
+            return;
+        }
+        self.removed = true;
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map
+            .get(&self.scope)
+            .is_some_and(|entry| entry.id == self.flight_id)
+        {
+            map.remove(&self.scope);
+        }
+    }
+
+    fn complete(mut self, result: CommitScopeFlightResult) {
+        self.remove_from_map();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for CommitScopeFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.remove_from_map();
+    }
 }
 
 const COMMIT_SCOPE_CACHE_CAPACITY: usize = 256;
+const MAX_COMMIT_SCOPE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COMMIT_SCOPE_TREES: usize = 100_000;
+const MAX_COMMIT_SCOPE_BLOBS: usize = 1_000_000;
 const MAX_ACTIONS_PER_REQUEST: usize = 256;
 
+enum QueueTreeId {
+    Fixed([u8; DIGEST_LEN]),
+    Other(Vec<u8>),
+}
+
+impl QueueTreeId {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Fixed(arr) => arr.as_slice(),
+            Self::Other(vec) => vec.as_slice(),
+        }
+    }
+}
+
 fn push_reachable_tree(
-    trees: &mut HashSet<Vec<u8>>,
-    queue: &mut Vec<Vec<u8>>,
+    trees: &mut DigestSetBuilder,
+    queue_fixed: &mut Vec<[u8; DIGEST_LEN]>,
+    queue_other: &mut Vec<Vec<u8>>,
     tid: Vec<u8>,
     max_trees: usize,
 ) -> Result<(), tonic::Status> {
@@ -129,48 +344,179 @@ fn push_reachable_tree(
             "commit-scoped tree walk exceeded {max_trees} trees"
         )));
     }
-    trees.insert(tid.clone());
-    queue.push(tid);
+    if let Ok(arr) = <[u8; DIGEST_LEN]>::try_from(tid.as_slice()) {
+        trees.fixed.insert(arr);
+        queue_fixed.push(arr);
+    } else {
+        trees.other.insert(tid.clone());
+        queue_other.push(tid);
+    }
     Ok(())
 }
 
+fn push_reachable_blob(
+    blobs: &mut DigestSetBuilder,
+    blob_id: Vec<u8>,
+    max_blobs: usize,
+) -> Result<(), tonic::Status> {
+    if blobs.contains(&blob_id) {
+        return Ok(());
+    }
+    if blobs.len() >= max_blobs {
+        return Err(tonic::Status::resource_exhausted(format!(
+            "commit-scoped tree walk exceeded {max_blobs} blobs"
+        )));
+    }
+    blobs.insert(blob_id);
+    Ok(())
+}
+
+async fn collect_reachable_objects_capped(
+    composite: &crate::store::CompositeStore,
+    project_id: &str,
+    seed_trees: Vec<Vec<u8>>,
+    max_trees: usize,
+    max_blobs: usize,
+) -> Result<CommitReachableObjects, tonic::Status> {
+    let mut trees = DigestSetBuilder::default();
+    let mut blobs = DigestSetBuilder::default();
+    trees.fixed.insert(jj_server_common::EMPTY_TREE_ID_BYTES);
+    let mut queue_fixed: Vec<[u8; DIGEST_LEN]> = Vec::new();
+    let mut queue_other: Vec<Vec<u8>> = Vec::new();
+    for tid in seed_trees {
+        push_reachable_tree(
+            &mut trees,
+            &mut queue_fixed,
+            &mut queue_other,
+            tid,
+            max_trees,
+        )?;
+    }
+
+    while let Some(tree_id) = queue_fixed
+        .pop()
+        .map(QueueTreeId::Fixed)
+        .or_else(|| queue_other.pop().map(QueueTreeId::Other))
+    {
+        let tree_slice = tree_id.as_slice();
+        if tree_slice == jj_server_common::EMPTY_TREE_ID_BYTES {
+            continue;
+        }
+        let entries = composite
+            .get_tree(project_id, tree_slice)
+            .await
+            .map_err(tonic::Status::from)?;
+        for entry in entries {
+            match entry.value.and_then(|v| v.value) {
+                Some(tree_value::Value::TreeId(sub_id)) => {
+                    push_reachable_tree(
+                        &mut trees,
+                        &mut queue_fixed,
+                        &mut queue_other,
+                        sub_id,
+                        max_trees,
+                    )?;
+                }
+                Some(tree_value::Value::File(file)) => {
+                    push_reachable_blob(&mut blobs, file.id, max_blobs)?;
+                }
+                Some(
+                    tree_value::Value::SymlinkId(_)
+                    | tree_value::Value::ConflictId(_)
+                    | tree_value::Value::GitSubmoduleId(_),
+                )
+                | None => {}
+            }
+        }
+    }
+
+    Ok(CommitReachableObjects {
+        trees: trees.finish(),
+        blobs: blobs.finish(),
+    })
+}
+
+#[cfg(test)]
 async fn collect_reachable_trees_capped(
     composite: &crate::store::CompositeStore,
     project_id: &str,
     seed_trees: Vec<Vec<u8>>,
     max_trees: usize,
 ) -> Result<CommitReachableObjects, tonic::Status> {
-    let mut reachable = CommitReachableObjects::default();
-    reachable
-        .trees
-        .insert(jj_server_common::EMPTY_TREE_ID_BYTES.to_vec());
-    let mut queue: Vec<Vec<u8>> = Vec::new();
-    for tid in seed_trees {
-        push_reachable_tree(&mut reachable.trees, &mut queue, tid, max_trees)?;
-    }
+    collect_reachable_objects_capped(
+        composite,
+        project_id,
+        seed_trees,
+        max_trees,
+        MAX_COMMIT_SCOPE_BLOBS,
+    )
+    .await
+}
 
-    while let Some(tree_id) = queue.pop() {
-        if tree_id == jj_server_common::EMPTY_TREE_ID_BYTES {
-            continue;
+enum SeedTreesOutcome {
+    Matched,
+    SeedTrees(Vec<Vec<u8>>),
+}
+
+async fn resolve_commit_scope_seed_trees(
+    composite: &crate::store::CompositeStore,
+    scope: &CommitTokenScope,
+    fast_match_tree_id: Option<&[u8]>,
+) -> Result<SeedTreesOutcome, tonic::Status> {
+    let commit_bytes = hex::decode(&scope.commit_id)
+        .map_err(|_| tonic::Status::unauthenticated("invalid commit_id in commit-scoped token"))?;
+    let mut seed_trees: Vec<Vec<u8>> = Vec::new();
+    if let Some(base_tree_hex) = scope.base_tree_id.as_deref() {
+        let base_tree_bytes = hex::decode(base_tree_hex).map_err(|_| {
+            tonic::Status::unauthenticated("invalid base_tree_id in commit-scoped token")
+        })?;
+        if fast_match_tree_id == Some(base_tree_bytes.as_slice()) {
+            return Ok(SeedTreesOutcome::Matched);
         }
-        let entries = composite
-            .get_tree(project_id, &tree_id)
+        seed_trees.push(base_tree_bytes);
+    }
+    if commit_bytes != jj_server_common::ROOT_COMMIT_ID_BYTES {
+        let commit = composite
+            .get_commit(&scope.project_id, &commit_bytes)
             .await
             .map_err(tonic::Status::from)?;
-        for entry in entries {
-            if let Some(tree_value::Value::TreeId(sub_id)) = entry.value.and_then(|v| v.value) {
-                push_reachable_tree(&mut reachable.trees, &mut queue, sub_id, max_trees)?;
+        for root_tid in commit.root_tree_id {
+            if !root_tid.is_empty() {
+                if fast_match_tree_id == Some(root_tid.as_slice()) {
+                    return Ok(SeedTreesOutcome::Matched);
+                }
+                seed_trees.push(root_tid);
             }
         }
     }
-
-    Ok(reachable)
+    if let Some(base_commit_hex) = scope.base_commit_id.as_deref() {
+        let base_commit_bytes = hex::decode(base_commit_hex).map_err(|_| {
+            tonic::Status::unauthenticated("invalid base_commit_id in commit-scoped token")
+        })?;
+        if base_commit_bytes != jj_server_common::ROOT_COMMIT_ID_BYTES {
+            let base_commit = composite
+                .get_commit(&scope.project_id, &base_commit_bytes)
+                .await
+                .map_err(tonic::Status::from)?;
+            for root_tid in base_commit.root_tree_id {
+                if !root_tid.is_empty() {
+                    if fast_match_tree_id == Some(root_tid.as_slice()) {
+                        return Ok(SeedTreesOutcome::Matched);
+                    }
+                    seed_trees.push(root_tid);
+                }
+            }
+        }
+    }
+    Ok(SeedTreesOutcome::SeedTrees(seed_trees))
 }
 
 struct Inner {
     authorizer: AuthorizedStoreFactory,
     metrics: ServerMetrics,
-    commit_scope_cache: Mutex<lru::LruCache<CommitTokenScope, Arc<CommitReachableObjects>>>,
+    commit_scope_cache: Mutex<CommitScopeCache>,
+    commit_scope_in_flight: Mutex<HashMap<CommitTokenScope, InFlightCommitScopeWalk>>,
+    next_commit_scope_flight_id: AtomicU64,
     repo_write_locks: RepoWriteLocks,
     index_dir: PathBuf,
     _owned_index_dir: Option<Arc<tempfile::TempDir>>,
@@ -179,6 +525,27 @@ struct Inner {
 }
 
 impl Inner {
+    fn get_cached_commit_scope(
+        &self,
+        scope: &CommitTokenScope,
+    ) -> Option<Arc<CommitReachableObjects>> {
+        self.commit_scope_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(scope)
+    }
+
+    fn insert_cached_commit_scope(
+        &self,
+        scope: CommitTokenScope,
+        reachable: Arc<CommitReachableObjects>,
+    ) {
+        self.commit_scope_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put(scope, reachable);
+    }
+
     async fn is_tree_authorized_for_commit_scope(
         &self,
         composite: &crate::store::CompositeStore,
@@ -188,77 +555,156 @@ impl Inner {
         if tree_id == jj_server_common::EMPTY_TREE_ID_BYTES {
             return Ok(true);
         }
-        if let Some(cached) = self
-            .commit_scope_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(scope)
-            .cloned()
-        {
+        if let Some(cached) = self.get_cached_commit_scope(scope) {
             return Ok(cached.trees.contains(tree_id));
         }
 
-        let commit_bytes = hex::decode(&scope.commit_id).map_err(|_| {
-            tonic::Status::unauthenticated("invalid commit_id in commit-scoped token")
-        })?;
-        let mut seed_trees: Vec<Vec<u8>> = Vec::new();
-        if let Some(base_tree_hex) = scope.base_tree_id.as_deref() {
-            let base_tree_bytes = hex::decode(base_tree_hex).map_err(|_| {
-                tonic::Status::unauthenticated("invalid base_tree_id in commit-scoped token")
-            })?;
-            if base_tree_bytes.as_slice() == tree_id {
-                return Ok(true);
-            }
-            seed_trees.push(base_tree_bytes);
-        }
-        if commit_bytes != jj_server_common::ROOT_COMMIT_ID_BYTES {
-            let commit = composite
-                .get_commit(&scope.project_id, &commit_bytes)
-                .await
-                .map_err(tonic::Status::from)?;
-            for root_tid in commit.root_tree_id {
-                if !root_tid.is_empty() {
-                    if root_tid.as_slice() == tree_id {
-                        return Ok(true);
-                    }
-                    seed_trees.push(root_tid);
-                }
-            }
-        }
-        if let Some(base_commit_hex) = scope.base_commit_id.as_deref() {
-            let base_commit_bytes = hex::decode(base_commit_hex).map_err(|_| {
-                tonic::Status::unauthenticated("invalid base_commit_id in commit-scoped token")
-            })?;
-            if base_commit_bytes != jj_server_common::ROOT_COMMIT_ID_BYTES {
-                let base_commit = composite
-                    .get_commit(&scope.project_id, &base_commit_bytes)
-                    .await
-                    .map_err(tonic::Status::from)?;
-                for root_tid in base_commit.root_tree_id {
-                    if !root_tid.is_empty() {
-                        if root_tid.as_slice() == tree_id {
-                            return Ok(true);
-                        }
-                        seed_trees.push(root_tid);
-                    }
-                }
-            }
-        }
+        let seed_trees =
+            match resolve_commit_scope_seed_trees(composite, scope, Some(tree_id)).await? {
+                SeedTreesOutcome::Matched => return Ok(true),
+                SeedTreesOutcome::SeedTrees(seeds) => seeds,
+            };
 
-        let reachable = collect_reachable_trees_capped(
-            composite,
-            &scope.project_id,
-            seed_trees,
-            MAX_COMMIT_SCOPE_TREES,
-        )
-        .await?;
-        let authorized = reachable.trees.contains(tree_id);
-        let arc = Arc::new(reachable);
-        self.commit_scope_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .put(scope.clone(), arc);
-        Ok(authorized)
+        let reachable = self
+            .load_commit_reachable_objects_with_seeds(composite, scope, Some(seed_trees))
+            .await?;
+        Ok(reachable.trees.contains(tree_id))
+    }
+
+    async fn load_commit_reachable_objects(
+        &self,
+        composite: &crate::store::CompositeStore,
+        scope: &CommitTokenScope,
+    ) -> Result<Arc<CommitReachableObjects>, tonic::Status> {
+        self.load_commit_reachable_objects_with_seeds(composite, scope, None)
+            .await
+    }
+
+    async fn load_commit_reachable_objects_with_seeds(
+        &self,
+        composite: &crate::store::CompositeStore,
+        scope: &CommitTokenScope,
+        mut prefetched_seeds: Option<Vec<Vec<u8>>>,
+    ) -> Result<Arc<CommitReachableObjects>, tonic::Status> {
+        loop {
+            if let Some(cached) = self.get_cached_commit_scope(scope) {
+                return Ok(cached);
+            }
+
+            let flight_role = {
+                let mut in_flight = self
+                    .commit_scope_in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(existing) = in_flight.get(scope) {
+                    Err(existing.rx.clone())
+                } else {
+                    let flight_id = self
+                        .next_commit_scope_flight_id
+                        .fetch_add(1, Ordering::Relaxed);
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    in_flight.insert(scope.clone(), InFlightCommitScopeWalk { id: flight_id, rx });
+                    Ok(CommitScopeFlightGuard {
+                        in_flight: &self.commit_scope_in_flight,
+                        scope: scope.clone(),
+                        flight_id,
+                        tx: Some(tx),
+                        removed: false,
+                    })
+                }
+            };
+
+            match flight_role {
+                Err(mut rx) => {
+                    let coalesced = loop {
+                        if let Some(res) = rx.borrow_and_update().clone() {
+                            break Some(res);
+                        }
+                        let changed = match crate::resilience::remaining_rpc_deadline() {
+                            Some(rem) if rem.is_zero() => {
+                                return Err(tonic::Status::deadline_exceeded(
+                                    "gRPC deadline expired waiting for commit scope walk",
+                                ));
+                            }
+                            Some(rem) => match tokio::time::timeout(rem, rx.changed()).await {
+                                Ok(res) => res,
+                                Err(_) => {
+                                    return Err(tonic::Status::deadline_exceeded(
+                                        "gRPC deadline exceeded waiting for commit scope walk",
+                                    ));
+                                }
+                            },
+                            None => rx.changed().await,
+                        };
+                        if changed.is_err() {
+                            break rx.borrow_and_update().clone();
+                        }
+                    };
+                    if let Some(res) = coalesced {
+                        return res.map_err(|(code, msg)| tonic::Status::new(code, msg));
+                    }
+                }
+                Ok(guard) => {
+                    if let Some(cached) = self.get_cached_commit_scope(scope) {
+                        guard.complete(Ok(Arc::clone(&cached)));
+                        return Ok(cached);
+                    }
+
+                    let seed_trees = match prefetched_seeds.take() {
+                        Some(seeds) => seeds,
+                        None => match resolve_commit_scope_seed_trees(composite, scope, None).await
+                        {
+                            Ok(SeedTreesOutcome::SeedTrees(seeds)) => seeds,
+                            Ok(SeedTreesOutcome::Matched) => {
+                                unreachable!("fast_match_tree_id is None")
+                            }
+                            Err(status) => {
+                                if matches!(
+                                    status.code(),
+                                    tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+                                ) {
+                                    drop(guard);
+                                } else {
+                                    guard.complete(Err((
+                                        status.code(),
+                                        status.message().to_string(),
+                                    )));
+                                }
+                                return Err(status);
+                            }
+                        },
+                    };
+
+                    match collect_reachable_objects_capped(
+                        composite,
+                        &scope.project_id,
+                        seed_trees,
+                        MAX_COMMIT_SCOPE_TREES,
+                        MAX_COMMIT_SCOPE_BLOBS,
+                    )
+                    .await
+                    {
+                        Ok(reachable) => {
+                            let arc = Arc::new(reachable);
+                            self.insert_cached_commit_scope(scope.clone(), Arc::clone(&arc));
+                            guard.complete(Ok(Arc::clone(&arc)));
+                            return Ok(arc);
+                        }
+                        Err(status) => {
+                            if matches!(
+                                status.code(),
+                                tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+                            ) {
+                                drop(guard);
+                            } else {
+                                guard.complete(Err((status.code(), status.message().to_string())));
+                            }
+                            return Err(status);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -288,6 +734,24 @@ pub(super) fn reject_commit_scoped<T>(request: &tonic::Request<T>) -> Result<(),
     Ok(())
 }
 
+fn extract_commit_scope<T>(
+    request: &tonic::Request<T>,
+) -> Result<Option<CommitTokenScope>, tonic::Status> {
+    if let Some(scope) = request.extensions().get::<CommitTokenScope>() {
+        return Ok(Some(scope.clone()));
+    }
+    if request
+        .extensions()
+        .get::<CallerIdentity>()
+        .is_some_and(|id| id.kind == CallerKind::CommitScoped)
+    {
+        return Err(tonic::Status::permission_denied(
+            "commit-scoped token is missing verified CommitTokenScope",
+        ));
+    }
+    Ok(None)
+}
+
 /// Splits `<repo_id>/<name>` and validates both halves.
 fn parse_workspace_id(workspace_id: &str) -> Result<(String, String), tonic::Status> {
     let (repo_id, name) = workspace_id.split_once('/').ok_or_else(|| {
@@ -311,6 +775,31 @@ fn validate_workspace_name(name: &str) -> Result<(), tonic::Status> {
         )));
     }
     Ok(())
+}
+
+fn parse_hex_digest(
+    raw: &str,
+    expected_bytes: usize,
+    field: &str,
+) -> Result<Vec<u8>, tonic::Status> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(tonic::Status::invalid_argument(format!(
+            "{field} must not be empty"
+        )));
+    }
+    let expected_chars = expected_bytes * 2;
+    if trimmed.len() != expected_chars {
+        return Err(tonic::Status::invalid_argument(format!(
+            "{field} must be a {expected_chars}-char hex digest (got {} bytes)",
+            trimmed.len()
+        )));
+    }
+    hex::decode(trimmed).map_err(|_| {
+        tonic::Status::invalid_argument(format!(
+            "{field} must be a valid {expected_chars}-char hex digest"
+        ))
+    })
 }
 
 fn primary_tree_hex(commit: &Commit) -> String {
@@ -369,10 +858,12 @@ impl JjServerWorkspacesService {
             inner: Arc::new(Inner {
                 authorizer,
                 metrics,
-                commit_scope_cache: Mutex::new(lru::LruCache::new(
-                    NonZeroUsize::new(COMMIT_SCOPE_CACHE_CAPACITY)
-                        .expect("COMMIT_SCOPE_CACHE_CAPACITY > 0"),
+                commit_scope_cache: Mutex::new(CommitScopeCache::new(
+                    COMMIT_SCOPE_CACHE_CAPACITY,
+                    MAX_COMMIT_SCOPE_CACHE_BYTES,
                 )),
+                commit_scope_in_flight: Mutex::new(HashMap::new()),
+                next_commit_scope_flight_id: AtomicU64::new(1),
                 repo_write_locks: RepoWriteLocks::default(),
                 index_dir,
                 _owned_index_dir: owned_index_dir,
@@ -1150,16 +1641,7 @@ impl Workspaces for JjServerWorkspacesService {
         request: tonic::Request<CheckoutRequest>,
     ) -> Result<tonic::Response<CheckoutResponse>, tonic::Status> {
         let identity = caller_identity(&request);
-        let commit_scope = request.extensions().get::<CommitTokenScope>().cloned();
-        if identity
-            .as_ref()
-            .is_some_and(|id| id.kind == CallerKind::CommitScoped)
-            && commit_scope.is_none()
-        {
-            return Err(tonic::Status::permission_denied(
-                "commit-scoped token is missing required commit scope",
-            ));
-        }
+        let commit_scope = extract_commit_scope(&request)?;
         let req = request.into_inner();
         let project_id = req.project_id.trim().to_string();
         let repo_id = req.repo_id.trim().to_string();
@@ -1389,5 +1871,457 @@ impl Workspaces for JjServerWorkspacesService {
             self.inner.metrics.record_workspace_deleted(&repo_id, &name);
         }
         Ok(tonic::Response::new(CloseWorkspaceResponse { closed }))
+    }
+
+    async fn read_tree(
+        &self,
+        request: tonic::Request<ReadTreeRequest>,
+    ) -> Result<tonic::Response<ReadTreeResponse>, tonic::Status> {
+        use futures::StreamExt as _;
+
+        let commit_scope = extract_commit_scope(&request)?;
+        let store = self.inner.authorizer.authorize_read(&request);
+        let req = request.into_inner();
+        let project_id = req.project_id.trim();
+        validate_identifier(project_id, "project_id")?;
+        store.check_project_access(project_id)?;
+        if let Some(scope) = commit_scope.as_ref()
+            && scope.project_id != project_id
+        {
+            return Err(tonic::Status::permission_denied(format!(
+                "commit-scoped token is not authorized for project {project_id:?}"
+            )));
+        }
+        if let Some(ref path) = req.path {
+            jj_server_common::validate_optional_repo_path(path)
+                .map_err(tonic::Status::invalid_argument)?;
+        }
+
+        let tree_id_bytes =
+            parse_hex_digest(&req.tree_id, jj_server_common::TREE_ID_LENGTH, "tree_id")?;
+        let canonical_tree_id = hex::encode(&tree_id_bytes);
+
+        // Verify project existence before handling even the empty-tree sentinel so unknown
+        // projects never return synthetic empty trees.
+        let resolved_project = store
+            .resolve_project_namespace(project_id, "reading trees")
+            .await?;
+
+        if let Some(scope) = commit_scope.as_ref() {
+            if scope.project_id != resolved_project {
+                return Err(tonic::Status::permission_denied(format!(
+                    "commit-scoped token is not authorized for project {project_id:?}"
+                )));
+            }
+            if !self
+                .inner
+                .is_tree_authorized_for_commit_scope(
+                    &store.composite_store(),
+                    scope,
+                    &tree_id_bytes,
+                )
+                .await?
+            {
+                return Err(tonic::Status::permission_denied(format!(
+                    "tree {canonical_tree_id} is not reachable from commit {}",
+                    scope.commit_id
+                )));
+            }
+        }
+
+        if tree_id_bytes == jj_server_common::EMPTY_TREE_ID_BYTES {
+            return Ok(tonic::Response::new(ReadTreeResponse {
+                tree_id: canonical_tree_id,
+                entries: Vec::new(),
+            }));
+        }
+
+        let composite = store.composite_store();
+        let raw_entries = composite
+            .get_tree(&resolved_project, &tree_id_bytes)
+            .await
+            .map_err(tonic::Status::from)?;
+
+        enum ValidatedEntry {
+            File(jj_server_common::backend::File),
+            Symlink(Vec<u8>),
+            Tree(Vec<u8>),
+        }
+
+        const READ_TREE_ENTRY_OVERHEAD_BYTES: usize = 36;
+        let max_response_bytes = self.inner.max_message_bytes;
+        let base_header_bytes = canonical_tree_id.len().saturating_add(2);
+        if base_header_bytes > max_response_bytes {
+            return Err(tonic::Status::resource_exhausted(format!(
+                "ReadTree response exceeded maximum size of {max_response_bytes} bytes"
+            )));
+        }
+
+        let mut validated = Vec::with_capacity(raw_entries.len());
+        let mut missing_size_ids = Vec::new();
+        let mut seen_missing = HashSet::new();
+        let mut symlink_ref_counts: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut min_response_bytes = base_header_bytes;
+        for entry in raw_entries {
+            let val = entry.value.and_then(|v| v.value).ok_or_else(|| {
+                tonic::Status::internal(format!("tree entry {:?} missing TreeValue", entry.name))
+            })?;
+            let name_len = entry.name.len();
+            let id_len = match val {
+                tree_value::Value::File(file) => {
+                    let id_len = file.id.len();
+                    if file.size_bytes.is_none() && seen_missing.insert(file.id.clone()) {
+                        missing_size_ids.push(file.id.clone());
+                    }
+                    validated.push((entry.name, ValidatedEntry::File(file)));
+                    id_len
+                }
+                tree_value::Value::SymlinkId(sym_id) => {
+                    let id_len = sym_id.len();
+                    *symlink_ref_counts.entry(sym_id.clone()).or_insert(0) += 1;
+                    validated.push((entry.name, ValidatedEntry::Symlink(sym_id)));
+                    id_len
+                }
+                tree_value::Value::TreeId(sub_id) => {
+                    let id_len = sub_id.len();
+                    validated.push((entry.name, ValidatedEntry::Tree(sub_id)));
+                    id_len
+                }
+                tree_value::Value::ConflictId(cid) => {
+                    return Err(tonic::Status::failed_precondition(format!(
+                        "tree entry {:?} has unresolved raw conflict {}",
+                        entry.name,
+                        hex::encode(&cid)
+                    )));
+                }
+                tree_value::Value::GitSubmoduleId(submod_id) => {
+                    return Err(tonic::Status::failed_precondition(format!(
+                        "tree entry {:?} is a git submodule {} unsupported by ReadTree",
+                        entry.name,
+                        hex::encode(&submod_id)
+                    )));
+                }
+            };
+            min_response_bytes = min_response_bytes.saturating_add(
+                name_len
+                    .saturating_add(id_len.saturating_mul(2))
+                    .saturating_add(READ_TREE_ENTRY_OVERHEAD_BYTES),
+            );
+        }
+        if min_response_bytes > max_response_bytes {
+            return Err(tonic::Status::resource_exhausted(format!(
+                "ReadTree response exceeded maximum size of {max_response_bytes} bytes"
+            )));
+        }
+
+        let blob_sizes = if missing_size_ids.is_empty() {
+            HashMap::new()
+        } else {
+            composite
+                .get_blob_sizes_batch(&resolved_project, &missing_size_ids)
+                .await
+                .map_err(tonic::Status::from)?
+        };
+
+        let mut symlink_targets: HashMap<Vec<u8>, String> = HashMap::new();
+        if !symlink_ref_counts.is_empty() {
+            let mut prefetched_response_bytes = min_response_bytes;
+            let mut symlink_stream =
+                futures::stream::iter(symlink_ref_counts.into_iter().map(|(sym_id, ref_count)| {
+                    let composite = Arc::clone(&composite);
+                    let proj = resolved_project.clone();
+                    async move {
+                        let target = composite
+                            .get_symlink(&proj, &sym_id)
+                            .await
+                            .map_err(tonic::Status::from)?;
+                        Ok::<_, tonic::Status>((sym_id, ref_count, target))
+                    }
+                }))
+                .buffer_unordered(32);
+            while let Some(fetched) = symlink_stream.next().await {
+                let (sym_id, ref_count, target) = fetched?;
+                let next_bytes = prefetched_response_bytes
+                    .saturating_add(ref_count.saturating_mul(target.len()));
+                if next_bytes > max_response_bytes {
+                    return Err(tonic::Status::resource_exhausted(format!(
+                        "ReadTree response exceeded maximum size of {max_response_bytes} bytes"
+                    )));
+                }
+                prefetched_response_bytes = next_bytes;
+                symlink_targets.insert(sym_id, target);
+            }
+        }
+
+        let mut response_bytes = base_header_bytes;
+        let charge_entry_bytes = |total: &mut usize,
+                                  name_len: usize,
+                                  object_id_bytes_len: usize,
+                                  symlink_target_len: usize|
+         -> Result<(), tonic::Status> {
+            let entry_bytes = name_len
+                .saturating_add(object_id_bytes_len.saturating_mul(2))
+                .saturating_add(symlink_target_len)
+                .saturating_add(READ_TREE_ENTRY_OVERHEAD_BYTES);
+            let next = total.saturating_add(entry_bytes);
+            if next > max_response_bytes {
+                return Err(tonic::Status::resource_exhausted(format!(
+                    "ReadTree response exceeded maximum size of {max_response_bytes} bytes"
+                )));
+            }
+            *total = next;
+            Ok(())
+        };
+
+        let initial_cap = validated
+            .len()
+            .min(max_response_bytes / READ_TREE_ENTRY_OVERHEAD_BYTES);
+        let mut entries = Vec::with_capacity(initial_cap);
+        for (name, val) in validated {
+            let ws_entry = match val {
+                ValidatedEntry::File(file) => {
+                    let size_bytes = file
+                        .size_bytes
+                        .or_else(|| blob_sizes.get(&file.id).copied())
+                        .ok_or_else(|| {
+                            tonic::Status::not_found(format!(
+                                "blob {} referenced by tree entry {:?} not found in project {:?}",
+                                hex::encode(&file.id),
+                                name,
+                                resolved_project
+                            ))
+                        })?;
+                    charge_entry_bytes(&mut response_bytes, name.len(), file.id.len(), 0)?;
+                    let kind = if file.executable {
+                        TreeEntryKind::Executable
+                    } else {
+                        TreeEntryKind::File
+                    };
+                    WsTreeEntry {
+                        name,
+                        kind: kind as i32,
+                        object_id: hex::encode(&file.id),
+                        size_bytes,
+                        executable: file.executable,
+                        symlink_target: String::new(),
+                    }
+                }
+                ValidatedEntry::Symlink(sym_id) => {
+                    let target = symlink_targets.get(&sym_id).ok_or_else(|| {
+                        tonic::Status::internal(format!(
+                            "symlink {} missing after prefetch",
+                            hex::encode(&sym_id)
+                        ))
+                    })?;
+                    charge_entry_bytes(
+                        &mut response_bytes,
+                        name.len(),
+                        sym_id.len(),
+                        target.len(),
+                    )?;
+                    let size_bytes = target.len() as u64;
+                    WsTreeEntry {
+                        name,
+                        kind: TreeEntryKind::Symlink as i32,
+                        object_id: hex::encode(&sym_id),
+                        size_bytes,
+                        executable: false,
+                        symlink_target: target.clone(),
+                    }
+                }
+                ValidatedEntry::Tree(sub_id) => {
+                    charge_entry_bytes(&mut response_bytes, name.len(), sub_id.len(), 0)?;
+                    WsTreeEntry {
+                        name,
+                        kind: TreeEntryKind::Tree as i32,
+                        object_id: hex::encode(&sub_id),
+                        size_bytes: 0,
+                        executable: false,
+                        symlink_target: String::new(),
+                    }
+                }
+            };
+            entries.push(ws_entry);
+        }
+
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(tonic::Response::new(ReadTreeResponse {
+            tree_id: canonical_tree_id,
+            entries,
+        }))
+    }
+
+    type ReadBlobStream =
+        tokio_stream::wrappers::ReceiverStream<Result<ReadBlobResponse, tonic::Status>>;
+
+    async fn read_blob(
+        &self,
+        request: tonic::Request<ReadBlobRequest>,
+    ) -> Result<tonic::Response<Self::ReadBlobStream>, tonic::Status> {
+        const READ_BLOB_CHUNK_BYTES: usize = jj_server_common::FILE_STREAM_CHUNK_SIZE;
+
+        let commit_scope = extract_commit_scope(&request)?;
+        let store = self.inner.authorizer.authorize_read(&request);
+        let req = request.into_inner();
+        let project_id = req.project_id.trim();
+        validate_identifier(project_id, "project_id")?;
+        store.check_project_access(project_id)?;
+        if let Some(scope) = commit_scope.as_ref()
+            && scope.project_id != project_id
+        {
+            return Err(tonic::Status::permission_denied(format!(
+                "commit-scoped token is not authorized for project {project_id:?}"
+            )));
+        }
+        if let Some(ref path) = req.path {
+            if path.is_empty() {
+                return Err(tonic::Status::invalid_argument(
+                    "ReadBlobRequest.path must not be empty when set",
+                ));
+            }
+            jj_server_common::validate_optional_repo_path(path)
+                .map_err(tonic::Status::invalid_argument)?;
+        }
+
+        let object_id_bytes = parse_hex_digest(
+            &req.object_id,
+            jj_server_common::FILE_ID_LENGTH,
+            "object_id",
+        )?;
+
+        let resolved_project = store
+            .resolve_project_namespace(project_id, "reading blobs")
+            .await?;
+        if let Some(scope) = commit_scope.as_ref() {
+            if scope.project_id != resolved_project {
+                return Err(tonic::Status::permission_denied(format!(
+                    "commit-scoped token is not authorized for project {project_id:?}"
+                )));
+            }
+            let reachable = self
+                .inner
+                .load_commit_reachable_objects(&store.composite_store(), scope)
+                .await?;
+            if !reachable.blobs.contains(&object_id_bytes) {
+                return Err(tonic::Status::permission_denied(format!(
+                    "blob {} is not reachable from commit {}",
+                    hex::encode(&object_id_bytes),
+                    scope.commit_id
+                )));
+            }
+        }
+
+        let max_bytes = if req.length == 0 {
+            None
+        } else {
+            Some(req.length)
+        };
+        let (total_size, maybe_rx) = store
+            .composite_store()
+            .get_file_range_stream_with_size(
+                &resolved_project,
+                &object_id_bytes,
+                req.offset,
+                max_bytes,
+            )
+            .await
+            .map_err(tonic::Status::from)?;
+
+        let target_end = match max_bytes {
+            None => total_size,
+            Some(len) => req.offset.saturating_add(len).min(total_size),
+        };
+        let expected_len = target_end.saturating_sub(req.offset);
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let span = tracing::Span::current();
+        tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let Some(mut src_rx) = maybe_rx else {
+                    let _ = tx
+                        .send(Ok(ReadBlobResponse {
+                            chunk: Vec::new(),
+                            total_size,
+                            eof: true,
+                        }))
+                        .await;
+                    return;
+                };
+
+                let mut bytes_sent = 0u64;
+                let mut pending_chunk: Option<Vec<u8>> = None;
+                loop {
+                    let item = tokio::select! {
+                        biased;
+                        () = tx.closed() => return,
+                        next = src_rx.recv() => next,
+                    };
+                    let Some(item) = item else {
+                        break;
+                    };
+                    match item {
+                        Ok(bytes) => {
+                            if bytes.is_empty() {
+                                continue;
+                            }
+                            let remaining = expected_len.saturating_sub(bytes_sent);
+                            if (bytes.len() as u64) > remaining {
+                                let _ = tx
+                                    .send(Err(tonic::Status::from(
+                                        crate::store::StoreError::Corruption(format!(
+                                            "blob stream exceeded expected length of {expected_len} bytes"
+                                        )),
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            for sub in bytes.chunks(READ_BLOB_CHUNK_BYTES) {
+                                if let Some(prev) = pending_chunk.replace(sub.to_vec())
+                                    && tx
+                                        .send(Ok(ReadBlobResponse {
+                                            chunk: prev,
+                                            total_size,
+                                            eof: false,
+                                        }))
+                                        .await
+                                        .is_err()
+                                {
+                                    return;
+                                }
+                                bytes_sent = bytes_sent.saturating_add(sub.len() as u64);
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(tonic::Status::from(err))).await;
+                            return;
+                        }
+                    }
+                }
+
+                if bytes_sent != expected_len {
+                    let _ = tx
+                        .send(Err(tonic::Status::from(
+                            crate::store::StoreError::Corruption(format!(
+                                "blob stream terminated early after {bytes_sent}/{expected_len} bytes"
+                            )),
+                        )))
+                        .await;
+                    return;
+                }
+                let final_chunk = pending_chunk.unwrap_or_default();
+                let _ = tx
+                    .send(Ok(ReadBlobResponse {
+                        chunk: final_chunk,
+                        total_size,
+                        eof: true,
+                    }))
+                    .await;
+            },
+            span,
+        ));
+
+        Ok(tonic::Response::new(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
     }
 }
