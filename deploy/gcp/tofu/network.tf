@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The VM has no public IP. Clients reach it through an IAP TCP tunnel. The VM reaches Google
-# APIs (Spanner, Cloud Storage, Artifact Registry, Secret Manager, gcr.io) through Private
-# Google Access; it has no other internet access.
+# VPC-native network for GKE Autopilot with private nodes. Nodes have no public IPs and reach
+# Google APIs (Spanner, Cloud Storage, Artifact Registry, Secret Manager) through Private Google
+# Access; clients reach the ClusterIP service through `kubectl port-forward`.
 
 resource "google_compute_network" "cc" {
   name                    = "${local.p}-vpc"
@@ -26,20 +26,17 @@ resource "google_compute_subnetwork" "cc" {
   name                     = "${local.p}-subnet"
   network                  = google_compute_network.cc.id
   region                   = var.region
-  ip_cidr_range            = "10.20.0.0/24"
+  ip_cidr_range            = "10.20.0.0/22"
   private_ip_google_access = true
-}
 
-# Only Google's IAP range may connect, and only to the server VM: SSH and the gRPC port.
-resource "google_compute_firewall" "iap" {
-  name          = "${local.p}-allow-iap"
-  network       = google_compute_network.cc.id
-  direction     = "INGRESS"
-  source_ranges = ["35.235.240.0/20"]
-  target_tags   = ["${local.p}-server"]
+  # GKE Autopilot assigns a /26 pod block per node; /16 supports up to 1,024 nodes.
+  secondary_ip_range {
+    range_name    = "${local.p}-pods"
+    ip_cidr_range = "10.24.0.0/16"
+  }
 
-  allow {
-    protocol = "tcp"
-    ports    = ["22", "8080"]
+  secondary_ip_range {
+    range_name    = "${local.p}-services"
+    ip_cidr_range = "10.25.0.0/20"
   }
 }

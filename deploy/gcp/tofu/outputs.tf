@@ -12,21 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-output "server_image" {
-  description = "The image the VM runs (empty before the first build)."
-  value       = var.image
-}
-
-output "vm_name" {
-  value = "${local.p}-server"
+output "cluster_name" {
+  value = google_container_cluster.cc.name
 }
 
 output "region" {
   value = var.region
 }
 
-output "zone" {
-  value = var.zone
+output "k8s_namespace" {
+  value = local.k8s_namespace
+}
+
+output "k8s_service_account" {
+  value = local.k8s_sa_name
+}
+
+output "server_service_account" {
+  value = google_service_account.server.email
 }
 
 output "spanner_instance" {
@@ -35,6 +38,10 @@ output "spanner_instance" {
 
 output "spanner_database" {
   value = google_spanner_database.cc.name
+}
+
+output "spanner_database_uri" {
+  value = "projects/${var.project}/instances/${google_spanner_instance.cc.name}/databases/${google_spanner_database.cc.name}"
 }
 
 output "blob_bucket" {
@@ -58,9 +65,14 @@ output "auth_token_secret" {
   value = google_secret_manager_secret.auth_token.secret_id
 }
 
-output "tunnel_command" {
-  description = "Forwards 127.0.0.1:8080 to the server through IAP."
-  value       = "gcloud compute start-iap-tunnel ${local.p}-server 8080 --local-host-port=127.0.0.1:8080 --zone=${var.zone} --project=${var.project}"
+output "kube_credentials_command" {
+  description = "Configures kubectl for this setup's GKE Autopilot cluster."
+  value       = "gcloud container clusters get-credentials ${google_container_cluster.cc.name} --region=${var.region} --project=${var.project}"
+}
+
+output "port_forward_command" {
+  description = "Forwards 127.0.0.1:8080 to jj-cc-server inside the GKE cluster."
+  value       = "kubectl --context=gke_${var.project}_${var.region}_${google_container_cluster.cc.name} --namespace=${local.k8s_namespace} port-forward service/jj-cc-server 8080:8080 --address=127.0.0.1"
 }
 
 output "token_command" {

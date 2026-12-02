@@ -12,17 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Two service accounts, no keys (the VM and Cloud Build get tokens from Google). Every grant is
-# scoped to this setup's own resources, except writing logs.
+# Three service accounts, no keys (pods use GKE Workload Identity; nodes and Cloud Build get
+# tokens from Google). Every data and image grant is scoped to this setup's own resources:
 #
-#   server: read and write its database and blob bucket, read its token, pull images
-#   build:  push images, read and write the build bucket
+#   server: read and write its Spanner database and blob bucket (via Workload Identity)
+#   node:   default GKE node permissions plus pull images from this setup's Artifact Registry repo
+#   build:  push images, read and write the build bucket, write build logs
 #
-# The members in token_readers (at least whoever runs up.sh) may read the token.
+# The Kubernetes ServiceAccount's direct Workload Identity principal reads the bearer token from
+# Secret Manager through GKE's managed Secret Manager CSI add-on. The members in token_readers
+# (at least whoever runs up.sh) may also read the token.
+
+data "google_project" "current" {
+  project_id = var.project
+}
 
 resource "google_service_account" "server" {
   account_id   = "${local.p}-server"
   display_name = "jj-cc-server (${local.p})"
+  depends_on   = [google_project_service.this]
+}
+
+resource "google_service_account" "node" {
+  account_id   = "${local.p}-node"
+  display_name = "jj-cc GKE Autopilot nodes (${local.p})"
   depends_on   = [google_project_service.this]
 }
 
@@ -57,10 +70,23 @@ resource "google_storage_bucket_iam_member" "server_blobs" {
   member = google_service_account.server.member
 }
 
+# Lets pods running as the Kubernetes ServiceAccount impersonate google_service_account.server
+# for Spanner and Cloud Storage. Depends on the cluster so the project's Workload Identity pool
+# (`<project>.svc.id.goog`) exists in a brand-new GCP project.
+resource "google_service_account_iam_member" "server_workload_identity" {
+  service_account_id = google_service_account.server.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "serviceAccount:${var.project}.svc.id.goog[${local.k8s_namespace}/${local.k8s_sa_name}]"
+  depends_on         = [google_container_cluster.cc]
+}
+
+# GKE's managed Secret Manager CSI add-on (`secrets-store-gke.csi.k8s.io`) authenticates as the
+# Kubernetes ServiceAccount's direct Workload Identity Federation principal.
 resource "google_secret_manager_secret_iam_member" "server_token" {
-  secret_id = google_secret_manager_secret.auth_token.id
-  role      = "roles/secretmanager.secretAccessor"
-  member    = google_service_account.server.member
+  secret_id  = google_secret_manager_secret.auth_token.id
+  role       = "roles/secretmanager.secretAccessor"
+  member     = "principal://iam.googleapis.com/projects/${data.google_project.current.number}/locations/global/workloadIdentityPools/${var.project}.svc.id.goog/subject/ns/${local.k8s_namespace}/sa/${local.k8s_sa_name}"
+  depends_on = [google_container_cluster.cc]
 }
 
 resource "google_secret_manager_secret_iam_member" "token_readers" {
@@ -71,11 +97,19 @@ resource "google_secret_manager_secret_iam_member" "token_readers" {
   member    = each.value
 }
 
-resource "google_artifact_registry_repository_iam_member" "server_pull" {
+# Minimum role required for a custom GKE node service account (logging, monitoring, metadata).
+resource "google_project_iam_member" "node_default" {
+  project = var.project
+  role    = "roles/container.defaultNodeServiceAccount"
+  member  = google_service_account.node.member
+}
+
+# On GKE, kubelet pulls container images using the node service account (not pod Workload Identity).
+resource "google_artifact_registry_repository_iam_member" "node_pull" {
   repository = google_artifact_registry_repository.images.name
   location   = var.region
   role       = "roles/artifactregistry.reader"
-  member     = google_service_account.server.member
+  member     = google_service_account.node.member
 }
 
 resource "google_artifact_registry_repository_iam_member" "build_push" {
@@ -95,13 +129,8 @@ resource "google_storage_bucket_iam_member" "build_bucket" {
   member = google_service_account.build.member
 }
 
-resource "google_project_iam_member" "log_writer" {
-  for_each = {
-    server = google_service_account.server.member
-    build  = google_service_account.build.member
-  }
-
+resource "google_project_iam_member" "build_log_writer" {
   project = var.project
   role    = "roles/logging.logWriter"
-  member  = each.value
+  member  = google_service_account.build.member
 }

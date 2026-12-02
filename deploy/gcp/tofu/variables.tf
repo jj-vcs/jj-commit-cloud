@@ -18,19 +18,13 @@ variable "project" {
 }
 
 variable "region" {
-  description = "Region for the network, Spanner instance, buckets and image repository."
+  description = "Region for the network, GKE Autopilot cluster, Spanner instance, buckets and image repository."
   type        = string
   default     = "europe-west3"
 }
 
-variable "zone" {
-  description = "Zone of the VM, in the region. up.sh picks one that exists and keeps it."
-  type        = string
-  default     = ""
-}
-
 variable "name_prefix" {
-  description = "Prefix for every resource name, so several setups can share a project."
+  description = "Prefix for every resource name (and the Kubernetes namespace), so several setups can share a project."
   type        = string
   default     = "jj-cc"
 
@@ -38,24 +32,6 @@ variable "name_prefix" {
     condition     = can(regex("^[a-z][a-z0-9-]{0,19}[a-z0-9]$", var.name_prefix))
     error_message = "name_prefix: 2 to 21 characters, lowercase letters, digits and dashes, starting with a letter and not ending with a dash."
   }
-}
-
-variable "image" {
-  description = "Server image in this setup's Artifact Registry repository, pinned by digest. Empty: no VM."
-  type        = string
-  default     = ""
-}
-
-variable "machine_type" {
-  description = "Machine type of the server VM."
-  type        = string
-  default     = "e2-standard-2"
-}
-
-variable "server_running" {
-  description = "false stops the VM (its disk stays, only the disk is billed)."
-  type        = bool
-  default     = true
 }
 
 variable "protect_data" {
