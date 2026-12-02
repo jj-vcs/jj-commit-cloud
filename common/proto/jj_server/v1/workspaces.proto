@@ -72,6 +72,21 @@ service Workspaces {
   // `Workspaces` table while retaining commits and the operation log.
   // Idempotent: closing an unknown workspace returns `closed = false`.
   rpc CloseWorkspace(CloseWorkspaceRequest) returns (CloseWorkspaceResponse);
+
+  // ReadTree lists immediate entries of a Git tree object within `project_id`
+  // along with object-metadata sizes without fetching blob bytes. Read-only
+  // and idempotent. Returns INVALID_ARGUMENT on malformed IDs or paths,
+  // NOT_FOUND on missing projects/trees, PERMISSION_DENIED on scope mismatch,
+  // and FAILED_PRECONDITION on raw conflict or git submodule entries.
+  rpc ReadTree(ReadTreeRequest) returns (ReadTreeResponse);
+
+  // ReadBlob streams raw file bytes for a blob object within `project_id`,
+  // supporting optional byte-range reads via `offset` and `length`. Read-only
+  // and idempotent. When `offset >= total_size` (or the blob is empty), emits
+  // a single empty chunk with `total_size` and `eof = true`. Returns
+  // INVALID_ARGUMENT on malformed IDs or paths, NOT_FOUND on missing
+  // projects/blobs, and PERMISSION_DENIED on scope mismatch.
+  rpc ReadBlob(ReadBlobRequest) returns (stream ReadBlobResponse);
 }
 
 // ChangeKind classifies a workspace path mutation streamed by jj-server-sync or
@@ -334,4 +349,68 @@ message CloseWorkspaceRequest {
 message CloseWorkspaceResponse {
   // True when the workspace existed in the repository View and was removed.
   bool closed = 1;
+}
+
+// TreeEntryKind classifies an immediate child entry inside a Git tree object.
+enum TreeEntryKind {
+  TREE_ENTRY_KIND_UNSPECIFIED = 0;
+  TREE_ENTRY_KIND_FILE = 1;
+  TREE_ENTRY_KIND_EXECUTABLE = 2;
+  TREE_ENTRY_KIND_SYMLINK = 3;
+  TREE_ENTRY_KIND_TREE = 4;
+}
+
+// TreeEntry describes one immediate child entry returned by ReadTree.
+message TreeEntry {
+  // Single path component name (no `/`).
+  string name = 1;
+  // Kind of entry (file, executable, symlink, or subtree).
+  TreeEntryKind kind = 2;
+  // Canonical lowercase hex-encoded Git object ID (40 chars for SHA-1, 64 for
+  // SHA-256).
+  string object_id = 3;
+  // Uncompressed byte length from object metadata (0 for subtrees).
+  uint64 size_bytes = 4;
+  // True when `kind == TREE_ENTRY_KIND_EXECUTABLE`.
+  bool executable = 5;
+  // UTF-8 target path for `TREE_ENTRY_KIND_SYMLINK`; empty for other kinds.
+  string symlink_target = 6;
+}
+
+message ReadTreeRequest {
+  // JJ Server project identifier.
+  string project_id = 1;
+  // Hex-encoded Git tree object ID (40 chars for SHA-1, 64 for SHA-256).
+  string tree_id = 2;
+  // Optional canonical repository-relative directory path for path-scoped access control.
+  optional string path = 3;
+}
+
+message ReadTreeResponse {
+  // Canonical lowercase hex-encoded tree ID.
+  string tree_id = 1;
+  // Immediate child entries sorted by UTF-8 name.
+  repeated TreeEntry entries = 2;
+}
+
+message ReadBlobRequest {
+  // JJ Server project identifier.
+  string project_id = 1;
+  // Hex-encoded Git blob object ID (40 chars for SHA-1, 64 for SHA-256).
+  string object_id = 2;
+  // Zero-based byte offset to start streaming from.
+  uint64 offset = 3;
+  // Maximum number of bytes to stream; 0 reads from `offset` through EOF.
+  uint64 length = 4;
+  // Optional canonical repository-relative file path for path-scoped access control.
+  optional string path = 5;
+}
+
+message ReadBlobResponse {
+  // Raw file bytes for this chunk.
+  bytes chunk = 1;
+  // Total uncompressed byte size of the full blob object.
+  uint64 total_size = 2;
+  // True on the final message of the stream.
+  bool eof = 3;
 }

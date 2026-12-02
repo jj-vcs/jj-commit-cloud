@@ -4174,3 +4174,2648 @@ async fn checkout_commit_scope_fail_closed_hides_foreign_project_and_noop_squash
         noop.touched_commit_ids
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_tree_and_read_blob_stream_and_enforce_commit_token_scope() {
+    use bytes::Bytes;
+    use jj_server_common::backend::{TreeEntry, TreeValue, tree_value};
+    use jj_server_common::v1::{ReadBlobRequest, ReadTreeRequest, TreeEntryKind};
+    use tokio_stream::StreamExt as _;
+
+    use crate::auth::{CommitTokenAuthority, CommitTokenScope};
+    use crate::hash_utils::{compute_git_tree_hash, try_compute_git_blob_hash};
+
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("proj-rt");
+    h.store.register_project(&project, None).await.unwrap();
+
+    let payload = b"hello ranged blob world!\n";
+    let blob_id = try_compute_git_blob_hash(payload).unwrap();
+    h.store
+        .put_file(&project, &blob_id, Bytes::from_static(payload))
+        .await
+        .unwrap();
+    let other_blob_id = try_compute_git_blob_hash(b"other secret\n").unwrap();
+    h.store
+        .put_file(
+            &project,
+            &other_blob_id,
+            Bytes::from_static(b"other secret\n"),
+        )
+        .await
+        .unwrap();
+
+    let entries = vec![TreeEntry {
+        name: "hello.txt".into(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(jj_server_common::backend::File {
+                id: blob_id.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: None,
+            })),
+        }),
+    }];
+    let tree_id = compute_git_tree_hash(&entries).unwrap();
+    h.store
+        .put_tree(&project, &tree_id, &entries)
+        .await
+        .unwrap();
+
+    let tree_hex = hex::encode(&tree_id);
+    let blob_hex = hex::encode(&blob_id);
+
+    // ReadTree returns metadata-only entry with size_bytes and accepts optional path.
+    let rt = h
+        .svc
+        .read_tree(Request::new(ReadTreeRequest {
+            project_id: project.clone(),
+            tree_id: tree_hex.clone(),
+            path: Some(String::new()),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(rt.tree_id, tree_hex);
+    assert_eq!(rt.entries.len(), 1);
+    assert_eq!(rt.entries[0].name, "hello.txt");
+    assert_eq!(rt.entries[0].kind, TreeEntryKind::File as i32);
+    assert_eq!(rt.entries[0].object_id, blob_hex);
+    assert_eq!(rt.entries[0].size_bytes, payload.len() as u64);
+
+    // ReadBlob streams exact byte range and sets eof only on the last chunk.
+    let mut stream = h
+        .svc
+        .read_blob(Request::new(ReadBlobRequest {
+            project_id: project.clone(),
+            object_id: blob_hex.clone(),
+            offset: 6,
+            length: 6,
+            path: Some("hello.txt".into()),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut got = Vec::new();
+    let mut saw_eof = false;
+    while let Some(msg) = stream.next().await {
+        let chunk = msg.unwrap();
+        assert!(!saw_eof, "no ReadBlob frames may follow eof=true");
+        assert_eq!(chunk.total_size, payload.len() as u64);
+        got.extend_from_slice(&chunk.chunk);
+        saw_eof = chunk.eof;
+    }
+    assert!(saw_eof);
+    assert_eq!(got, b"ranged");
+
+    // CommitTokenScope allows reachable blob and rejects unreachable blob.
+    let authority =
+        CommitTokenAuthority::from_secret(b"0123456789abcdef0123456789abcdef", 600).unwrap();
+    let root_hex = hex::encode(jj_server_common::ROOT_COMMIT_ID_BYTES);
+    let (tok, _) = authority
+        .mint(
+            &project,
+            &root_hex,
+            Some(&tree_hex),
+            None,
+            Some(300),
+            "jj-build",
+        )
+        .unwrap();
+    let claims = authority.verify(&tok).unwrap();
+    let scope = CommitTokenScope::from(&claims);
+
+    let mut allowed_req = Request::new(ReadBlobRequest {
+        project_id: project.clone(),
+        object_id: blob_hex,
+        offset: 0,
+        length: 0,
+        path: Some("hello.txt".into()),
+    });
+    allowed_req.extensions_mut().insert(scope.clone());
+    assert!(h.svc.read_blob(allowed_req).await.is_ok());
+
+    let mut denied_req = Request::new(ReadBlobRequest {
+        project_id: project,
+        object_id: hex::encode(&other_blob_id),
+        offset: 0,
+        length: 0,
+        path: Some("other.txt".into()),
+    });
+    denied_req.extensions_mut().insert(scope);
+    let err = h.svc.read_blob(denied_req).await.unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_tree_and_read_blob_close_cross_project_oracle_and_edge_cases() {
+    use bytes::Bytes;
+    use jj_server_common::backend::{TreeEntry, TreeValue, tree_value};
+    use jj_server_common::v1::{ReadBlobRequest, ReadTreeRequest, TreeEntryKind};
+    use tokio_stream::StreamExt as _;
+
+    use crate::auth::{CommitTokenAuthority, CommitTokenScope, is_read_only_grpc_path};
+    use crate::hash_utils::{compute_git_tree_hash, try_compute_git_blob_hash};
+
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("proj-rt-edge");
+    h.store.register_project(&project, None).await.unwrap();
+
+    // Multi-chunk (> 64 KiB) executable file, symlink, and empty subtree.
+    let big_payload = vec![b'z'; jj_server_common::FILE_STREAM_CHUNK_SIZE + 123];
+    let big_id = try_compute_git_blob_hash(&big_payload).unwrap();
+    h.store
+        .put_file(&project, &big_id, Bytes::from(big_payload.clone()))
+        .await
+        .unwrap();
+    let empty_id = try_compute_git_blob_hash(b"").unwrap();
+    h.store
+        .put_file(&project, &empty_id, Bytes::new())
+        .await
+        .unwrap();
+    let sym_id = try_compute_git_blob_hash(b"run.sh").unwrap();
+    h.store
+        .put_symlink(&project, &sym_id, "run.sh")
+        .await
+        .unwrap();
+
+    let entries = vec![
+        TreeEntry {
+            name: "link".into(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::SymlinkId(sym_id)),
+            }),
+        },
+        TreeEntry {
+            name: "run.sh".into(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(jj_server_common::backend::File {
+                    id: big_id.clone(),
+                    executable: true,
+                    copy_id: Vec::new(),
+                    size_bytes: None,
+                })),
+            }),
+        },
+        TreeEntry {
+            name: "sub".into(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(
+                    jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                )),
+            }),
+        },
+    ];
+    let tree_id = compute_git_tree_hash(&entries).unwrap();
+    h.store
+        .put_tree(&project, &tree_id, &entries)
+        .await
+        .unwrap();
+    let tree_hex = hex::encode(&tree_id);
+
+    // ReadTree returns executable, symlink, and subtree entries.
+    let rt = h
+        .svc
+        .read_tree(Request::new(ReadTreeRequest {
+            project_id: project.clone(),
+            tree_id: tree_hex.clone(),
+            path: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(rt.entries.len(), 3);
+    assert_eq!(rt.entries[0].kind, TreeEntryKind::Symlink as i32);
+    assert_eq!(rt.entries[0].symlink_target, "run.sh");
+    assert_eq!(rt.entries[1].kind, TreeEntryKind::Executable as i32);
+    assert!(rt.entries[1].executable);
+    assert_eq!(rt.entries[1].size_bytes, big_payload.len() as u64);
+    assert_eq!(rt.entries[2].kind, TreeEntryKind::Tree as i32);
+
+    // Empty tree sentinel succeeds on registered project.
+    let empty_rt = h
+        .svc
+        .read_tree(Request::new(ReadTreeRequest {
+            project_id: project.clone(),
+            tree_id: jj_server_common::EMPTY_TREE_ID_HEX.to_string(),
+            path: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(empty_rt.entries.is_empty());
+
+    // Cross-project CommitTokenScope against a non-existent project must return
+    // PERMISSION_DENIED (not NOT_FOUND) before touching storage.
+    let authority =
+        CommitTokenAuthority::from_secret(b"0123456789abcdef0123456789abcdef", 600).unwrap();
+    let root_hex = hex::encode(jj_server_common::ROOT_COMMIT_ID_BYTES);
+    let (tok, _) = authority
+        .mint(
+            &project,
+            &root_hex,
+            Some(&tree_hex),
+            None,
+            Some(300),
+            "jj-build",
+        )
+        .unwrap();
+    let scope = CommitTokenScope::from(&authority.verify(&tok).unwrap());
+
+    let mut wrong_proj_tree = Request::new(ReadTreeRequest {
+        project_id: "nonexistent-project-oracle".into(),
+        tree_id: tree_hex.clone(),
+        path: None,
+    });
+    wrong_proj_tree.extensions_mut().insert(scope.clone());
+    assert_eq!(
+        h.svc.read_tree(wrong_proj_tree).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+
+    let mut wrong_proj_blob = Request::new(ReadBlobRequest {
+        project_id: "nonexistent-project-oracle".into(),
+        object_id: hex::encode(&big_id),
+        offset: 0,
+        length: 0,
+        path: None,
+    });
+    wrong_proj_blob.extensions_mut().insert(scope.clone());
+    assert_eq!(
+        h.svc.read_blob(wrong_proj_blob).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+
+    // ReadTree with CommitTokenScope rejects unreachable tree in the same project.
+    let mut unreachable_tree = Request::new(ReadTreeRequest {
+        project_id: project.clone(),
+        tree_id: "ab".repeat(20),
+        path: None,
+    });
+    unreachable_tree.extensions_mut().insert(scope);
+    assert_eq!(
+        h.svc.read_tree(unreachable_tree).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+
+    // Multi-chunk ReadBlob streams across >64 KiB boundary with eof only on the final frame.
+    let mut stream = h
+        .svc
+        .read_blob(Request::new(ReadBlobRequest {
+            project_id: project.clone(),
+            object_id: hex::encode(&big_id),
+            offset: 0,
+            length: 0,
+            path: Some("run.sh".into()),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut collected = Vec::new();
+    let mut frames = 0;
+    let mut saw_eof = false;
+    while let Some(msg) = stream.next().await {
+        let frame = msg.unwrap();
+        assert!(!saw_eof, "no ReadBlob frames may follow eof=true");
+        assert_eq!(frame.total_size, big_payload.len() as u64);
+        frames += 1;
+        collected.extend_from_slice(&frame.chunk);
+        saw_eof = frame.eof;
+    }
+    assert!(frames >= 2);
+    assert!(saw_eof);
+    assert_eq!(collected, big_payload);
+
+    // Explicit multi-chunk length reaching exact EOF, exceeding EOF, or saturating u64::MAX
+    // streams the exact tail and marks eof only on the final chunk.
+    for (offset, length) in [
+        (10u64, big_payload.len() as u64 - 10),
+        (10u64, big_payload.len() as u64 + 500),
+        (10u64, u64::MAX),
+    ] {
+        let mut s = h
+            .svc
+            .read_blob(Request::new(ReadBlobRequest {
+                project_id: project.clone(),
+                object_id: hex::encode(&big_id),
+                offset,
+                length,
+                path: Some("run.sh".into()),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut tail = Vec::new();
+        let mut tail_frames = 0;
+        let mut tail_eof = false;
+        while let Some(msg) = s.next().await {
+            let frame = msg.unwrap();
+            assert!(!tail_eof, "no ReadBlob frames may follow eof=true");
+            assert_eq!(frame.total_size, big_payload.len() as u64);
+            tail_frames += 1;
+            tail.extend_from_slice(&frame.chunk);
+            tail_eof = frame.eof;
+        }
+        assert!(tail_frames >= 2);
+        assert!(tail_eof);
+        assert_eq!(tail, &big_payload[offset as usize..]);
+    }
+
+    // offset >= total_size and 0-byte blob each return one empty eof frame.
+    for (oid, offset, expected_total) in [
+        (
+            hex::encode(&big_id),
+            big_payload.len() as u64,
+            big_payload.len() as u64,
+        ),
+        (
+            hex::encode(&big_id),
+            big_payload.len() as u64 + 50,
+            big_payload.len() as u64,
+        ),
+        (hex::encode(&empty_id), 0, 0),
+    ] {
+        let mut s = h
+            .svc
+            .read_blob(Request::new(ReadBlobRequest {
+                project_id: project.clone(),
+                object_id: oid,
+                offset,
+                length: 0,
+                path: None,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let frame = s.next().await.unwrap().unwrap();
+        assert!(frame.chunk.is_empty());
+        assert_eq!(frame.total_size, expected_total);
+        assert!(frame.eof);
+        assert!(s.next().await.is_none());
+    }
+
+    // Empty path on ReadBlob is rejected.
+    let empty_path_err = h
+        .svc
+        .read_blob(Request::new(ReadBlobRequest {
+            project_id: project,
+            object_id: hex::encode(&big_id),
+            offset: 0,
+            length: 0,
+            path: Some(String::new()),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(empty_path_err.code(), Code::InvalidArgument);
+
+    // worker-for-actor read-only path allowlist includes Query/Checkout/ReadTree/ReadBlob/GetStats,
+    // not mutating RPCs like RunActions.
+    assert!(is_read_only_grpc_path("/jj_server.v1.Workspaces/Query"));
+    assert!(is_read_only_grpc_path("/jj_server.v1.Workspaces/Checkout"));
+    assert!(is_read_only_grpc_path("/jj_server.v1.Workspaces/ReadTree"));
+    assert!(is_read_only_grpc_path("/jj_server.v1.Workspaces/ReadBlob"));
+    assert!(is_read_only_grpc_path("/jj_server.v1.Admin/GetStats"));
+    assert!(!is_read_only_grpc_path(
+        "/jj_server.v1.Workspaces/RunActions"
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_blob_propagates_trailing_corruption_error_after_expected_bytes() {
+    use bytes::Bytes;
+    use jj_server_common::v1::ReadBlobRequest;
+    use tokio::sync::mpsc;
+    use tokio_stream::StreamExt as _;
+
+    use crate::hash_utils::try_compute_git_blob_hash;
+    use crate::store::{
+        BlobRecord, BlobStore, MemoryBlobStore, MemoryMetadataStore, StoreError, StoreResult,
+    };
+
+    struct TrailingErrorBlobStore {
+        inner: MemoryBlobStore,
+    }
+
+    #[tonic::async_trait]
+    impl BlobStore for TrailingErrorBlobStore {
+        fn location_id(&self) -> &str {
+            self.inner.location_id()
+        }
+        async fn put_blob(&self, blob_id: &[u8], data: Bytes) -> StoreResult<()> {
+            self.inner.put_blob(blob_id, data).await
+        }
+        async fn get_blob(&self, blob_id: &[u8]) -> StoreResult<Option<Bytes>> {
+            self.inner.get_blob(blob_id).await
+        }
+        async fn get_blob_range_stream(
+            self: Arc<Self>,
+            record: BlobRecord,
+            _offset: u64,
+            _max_bytes: Option<u64>,
+        ) -> StoreResult<Option<mpsc::Receiver<StoreResult<Bytes>>>> {
+            let data = self.inner.get_blob(&record.blob_id).await?.unwrap();
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                let _ = tx.send(Ok(data)).await;
+                let _ = tx
+                    .send(Err(StoreError::Corruption(
+                        "trailing CRC32C mismatch".into(),
+                    )))
+                    .await;
+            });
+            Ok(Some(rx))
+        }
+    }
+
+    let store = Arc::new(CompositeStore::new(
+        Arc::new(MemoryMetadataStore::new()),
+        Arc::new(TrailingErrorBlobStore {
+            inner: MemoryBlobStore::new(),
+        }),
+    ));
+    let h = harness(store);
+    let project = unique("proj-trailing-err");
+    h.store.register_project(&project, None).await.unwrap();
+    let payload = b"corrupt-at-eof";
+    let blob_id = try_compute_git_blob_hash(payload).unwrap();
+    h.store
+        .put_file(&project, &blob_id, Bytes::from_static(payload))
+        .await
+        .unwrap();
+
+    let mut stream = h
+        .svc
+        .read_blob(Request::new(ReadBlobRequest {
+            project_id: project,
+            object_id: hex::encode(&blob_id),
+            offset: 0,
+            length: 0,
+            path: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut saw_err = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(frame) => {
+                assert!(
+                    !frame.eof,
+                    "ReadBlob must not emit eof=true before trailing stream error"
+                );
+            }
+            Err(status) => {
+                saw_err = Some(status);
+                break;
+            }
+        }
+    }
+    let err =
+        saw_err.expect("ReadBlob must propagate trailing Corruption error instead of eof=true");
+    assert_eq!(err.code(), Code::DataLoss);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_tree_and_read_blob_validate_hex_digests_without_echoing_input() {
+    use jj_server_common::v1::{ReadBlobRequest, ReadTreeRequest};
+
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("proj-hex");
+    h.store.register_project(&project, None).await.unwrap();
+
+    let huge = "a".repeat(10_000);
+    let non_hex_exact = "g".repeat(jj_server_common::TREE_ID_LENGTH * 2);
+    for bad in ["", "   ", "deadbeef", huge.as_str(), non_hex_exact.as_str()] {
+        let tree_err = h
+            .svc
+            .read_tree(Request::new(ReadTreeRequest {
+                project_id: project.clone(),
+                tree_id: bad.to_string(),
+                path: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(tree_err.code(), Code::InvalidArgument, "tree_id={bad:?}");
+        assert!(
+            tree_err.message().len() < 128,
+            "error message too long: {}",
+            tree_err.message()
+        );
+        assert!(
+            !tree_err.message().contains("deadbeef")
+                && !tree_err.message().contains("aaaaaaaa")
+                && !tree_err.message().contains("gggg"),
+            "error message echoed raw input: {}",
+            tree_err.message()
+        );
+
+        let blob_err = h
+            .svc
+            .read_blob(Request::new(ReadBlobRequest {
+                project_id: project.clone(),
+                object_id: bad.to_string(),
+                offset: 0,
+                length: 0,
+                path: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(blob_err.code(), Code::InvalidArgument, "object_id={bad:?}");
+        assert!(
+            blob_err.message().len() < 128,
+            "error message too long: {}",
+            blob_err.message()
+        );
+        assert!(
+            !blob_err.message().contains("deadbeef")
+                && !blob_err.message().contains("aaaaaaaa")
+                && !blob_err.message().contains("gggg"),
+            "error message echoed raw input: {}",
+            blob_err.message()
+        );
+    }
+
+    // Valid uppercase hex with surrounding whitespace is accepted and canonicalized to lowercase.
+    let upper_empty = format!(
+        "  {}  ",
+        jj_server_common::EMPTY_TREE_ID_HEX.to_ascii_uppercase()
+    );
+    let resp = h
+        .svc
+        .read_tree(Request::new(ReadTreeRequest {
+            project_id: project,
+            tree_id: upper_empty,
+            path: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.tree_id, jj_server_common::EMPTY_TREE_ID_HEX);
+    assert!(resp.entries.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_blob_maps_oversized_and_truncated_streams_to_data_loss() {
+    use bytes::Bytes;
+    use jj_server_common::v1::ReadBlobRequest;
+    use tokio::sync::mpsc;
+    use tokio_stream::StreamExt as _;
+
+    use crate::hash_utils::try_compute_git_blob_hash;
+    use crate::store::{
+        BlobRecord, BlobStore, CompositeStoreConfig, MemoryBlobStore, MemoryMetadataStore,
+        StoreResult,
+    };
+
+    #[derive(Clone, Copy)]
+    enum FaultMode {
+        SingleChunkOversized,
+        TrailingExtraChunk,
+        TruncatedEarly,
+    }
+
+    struct FaultyStreamBlobStore {
+        inner: MemoryBlobStore,
+        mode: FaultMode,
+    }
+
+    #[tonic::async_trait]
+    impl BlobStore for FaultyStreamBlobStore {
+        fn location_id(&self) -> &str {
+            self.inner.location_id()
+        }
+        async fn put_blob(&self, blob_id: &[u8], data: Bytes) -> StoreResult<()> {
+            self.inner.put_blob(blob_id, data).await
+        }
+        async fn get_blob(&self, blob_id: &[u8]) -> StoreResult<Option<Bytes>> {
+            self.inner.get_blob(blob_id).await
+        }
+        async fn get_blob_range_stream(
+            self: Arc<Self>,
+            record: BlobRecord,
+            _offset: u64,
+            _max_bytes: Option<u64>,
+        ) -> StoreResult<Option<mpsc::Receiver<StoreResult<Bytes>>>> {
+            let data = self.inner.get_blob(&record.blob_id).await?.unwrap();
+            let mode = self.mode;
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                match mode {
+                    FaultMode::SingleChunkOversized => {
+                        let mut extra = data.to_vec();
+                        extra.extend_from_slice(b"-overflow");
+                        let _ = tx.send(Ok(Bytes::from(extra))).await;
+                    }
+                    FaultMode::TrailingExtraChunk => {
+                        let _ = tx.send(Ok(data)).await;
+                        let _ = tx.send(Ok(Bytes::from_static(b"!"))).await;
+                    }
+                    FaultMode::TruncatedEarly => {
+                        let _ = tx.send(Ok(data.slice(..data.len() / 2))).await;
+                    }
+                }
+            });
+            Ok(Some(rx))
+        }
+    }
+
+    let payload = b"expected-payload";
+    let blob_id = try_compute_git_blob_hash(payload).unwrap();
+    let blob_hex = hex::encode(&blob_id);
+
+    for mode in [
+        FaultMode::SingleChunkOversized,
+        FaultMode::TrailingExtraChunk,
+        FaultMode::TruncatedEarly,
+    ] {
+        let store = Arc::new(CompositeStore::with_config(
+            Arc::new(MemoryMetadataStore::new()),
+            Arc::new(FaultyStreamBlobStore {
+                inner: MemoryBlobStore::new(),
+                mode,
+            }),
+            CompositeStoreConfig {
+                inline_blob_threshold: 0,
+                ..Default::default()
+            },
+        ));
+        let h = harness(store);
+        let project = unique("proj-bad-stream");
+        h.store.register_project(&project, None).await.unwrap();
+        h.store
+            .put_file(&project, &blob_id, Bytes::from_static(payload))
+            .await
+            .unwrap();
+
+        let mut stream = h
+            .svc
+            .read_blob(Request::new(ReadBlobRequest {
+                project_id: project,
+                object_id: blob_hex.clone(),
+                offset: 0,
+                length: 0,
+                path: None,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut saw_err = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(frame) => {
+                    assert!(
+                        !frame.eof,
+                        "ReadBlob must not emit eof=true on corrupt stream"
+                    );
+                }
+                Err(status) => {
+                    saw_err = Some(status);
+                    break;
+                }
+            }
+        }
+        let err = saw_err.expect("corrupt stream must terminate with an error");
+        assert_eq!(err.code(), Code::DataLoss);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_blob_commit_scope_enforces_nested_reachability_and_caps_blobs() {
+    use bytes::Bytes;
+    use jj_server_common::backend::{File, TreeEntry, TreeValue, tree_value};
+    use jj_server_common::v1::ReadBlobRequest;
+    use tokio_stream::StreamExt as _;
+
+    use super::collect_reachable_objects_capped;
+    use crate::auth::{CommitTokenAuthority, CommitTokenScope};
+    use crate::hash_utils::{
+        compute_git_tree_hash, try_compute_git_blob_hash, verify_or_compute_git_commit_hash,
+    };
+
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("proj-scope-blobs");
+    h.store.register_project(&project, None).await.unwrap();
+
+    let b1 = try_compute_git_blob_hash(b"blob-1").unwrap();
+    let b2 = try_compute_git_blob_hash(b"blob-2").unwrap();
+    let b3 = try_compute_git_blob_hash(b"blob-3").unwrap();
+    let secret = try_compute_git_blob_hash(b"out-of-scope").unwrap();
+    for (id, data) in [
+        (&b1, b"blob-1".as_slice()),
+        (&b2, b"blob-2".as_slice()),
+        (&b3, b"blob-3".as_slice()),
+        (&secret, b"out-of-scope".as_slice()),
+    ] {
+        h.store
+            .put_file(&project, id, Bytes::copy_from_slice(data))
+            .await
+            .unwrap();
+    }
+
+    let file_entry = |name: &str, id: &Vec<u8>| TreeEntry {
+        name: name.into(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: id.clone(),
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: None,
+            })),
+        }),
+    };
+
+    // Subtree contains a duplicate reference to b1 plus distinct b2.
+    let sub_entries = vec![
+        file_entry("dup_a.txt", &b1),
+        file_entry("dup_b.txt", &b1),
+        file_entry("two.txt", &b2),
+    ];
+    let sub_tree_id = compute_git_tree_hash(&sub_entries).unwrap();
+    h.store
+        .put_tree(&project, &sub_tree_id, &sub_entries)
+        .await
+        .unwrap();
+
+    let root_entries = vec![
+        file_entry("three.txt", &b3),
+        TreeEntry {
+            name: "sub".into(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(sub_tree_id)),
+            }),
+        },
+    ];
+    let root_tree_id = compute_git_tree_hash(&root_entries).unwrap();
+    h.store
+        .put_tree(&project, &root_tree_id, &root_entries)
+        .await
+        .unwrap();
+
+    // Unique blob count is 3 (b1 is duplicated across two entries): cap=3 succeeds, cap=2 fails.
+    let ok =
+        collect_reachable_objects_capped(&h.store, &project, vec![root_tree_id.clone()], 16, 3)
+            .await
+            .expect("3 unique blobs fits max_blobs=3");
+    assert_eq!(ok.blobs.len(), 3);
+    assert!(ok.blobs.contains(&b1));
+    assert!(ok.blobs.contains(&b2));
+    assert!(ok.blobs.contains(&b3));
+    assert!(!ok.blobs.contains(&secret));
+
+    let cap_err =
+        collect_reachable_objects_capped(&h.store, &project, vec![root_tree_id.clone()], 16, 2)
+            .await
+            .err()
+            .expect("3 unique blobs must exceed max_blobs=2");
+    assert_eq!(cap_err.code(), Code::ResourceExhausted);
+
+    // Mint a commit-scoped token bound to a commit pointing at root_tree_id (no base_tree_id).
+    let sig = jj_server_common::backend::Signature {
+        name: "Test".into(),
+        email: "test@example.com".into(),
+        timestamp: Some(jj_server_common::backend::Timestamp {
+            millis_since_epoch: 1_700_000_000_000,
+            tz_offset: 0,
+        }),
+    };
+    let mut commit = jj_server_common::backend::Commit {
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![root_tree_id],
+        change_id: vec![0x55; jj_server_common::CHANGE_ID_LENGTH],
+        description: "nested commit".into(),
+        author: Some(sig.clone()),
+        committer: Some(sig),
+        ..Default::default()
+    };
+    let commit_id = verify_or_compute_git_commit_hash(&mut commit).unwrap();
+    h.store
+        .put_commit(&project, &commit_id, &commit)
+        .await
+        .unwrap();
+
+    let authority =
+        CommitTokenAuthority::from_secret(b"0123456789abcdef0123456789abcdef", 600).unwrap();
+    let (tok, _) = authority
+        .mint(
+            &project,
+            &hex::encode(&commit_id),
+            None,
+            None,
+            Some(300),
+            "bot",
+        )
+        .unwrap();
+    let scope = CommitTokenScope::from(&authority.verify(&tok).unwrap());
+
+    let mut nested_req = Request::new(ReadBlobRequest {
+        project_id: project.clone(),
+        object_id: hex::encode(&b2),
+        offset: 0,
+        length: 0,
+        path: Some("sub/two.txt".into()),
+    });
+    nested_req.extensions_mut().insert(scope.clone());
+    let mut stream = h.svc.read_blob(nested_req).await.unwrap().into_inner();
+    let frame = stream.next().await.unwrap().unwrap();
+    assert_eq!(frame.chunk, b"blob-2");
+    assert!(frame.eof);
+    assert!(stream.next().await.is_none());
+
+    let mut secret_req = Request::new(ReadBlobRequest {
+        project_id: project,
+        object_id: hex::encode(&secret),
+        offset: 0,
+        length: 0,
+        path: None,
+    });
+    secret_req.extensions_mut().insert(scope);
+    assert_eq!(
+        h.svc.read_blob(secret_req).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_tree_validates_entries_upfront_and_deduplicates_symlink_fetches() {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use jj_server_common::backend::{Commit, File, TreeEntry, TreeValue, tree_value};
+    use jj_server_common::op_store::{Operation, View};
+    use jj_server_common::v1::{ReadTreeRequest, TreeEntryKind};
+    use jj_server_common::workspace::WorkspaceState;
+
+    use crate::hash_utils::try_compute_git_blob_hash;
+    use crate::store::{BlobRecord, CommitId, MemoryMetadataStore, OpId, StoreResult};
+
+    struct CountingReadTreeMeta {
+        inner: MemoryMetadataStore,
+        symlink_fetches: AtomicUsize,
+        blob_size_batches: AtomicUsize,
+    }
+
+    #[tonic::async_trait]
+    impl MetadataStore for CountingReadTreeMeta {
+        fn backend_name(&self) -> &'static str {
+            "counting-read-tree-memory"
+        }
+        async fn register_project(&self, project_id: &str, name: Option<&str>) -> StoreResult<()> {
+            self.inner.register_project(project_id, name).await
+        }
+        async fn is_project_registered(&self, project_id: &str) -> StoreResult<bool> {
+            self.inner.is_project_registered(project_id).await
+        }
+        async fn get_repo_project_id(&self, repo_id: &str) -> StoreResult<Option<String>> {
+            self.inner.get_repo_project_id(repo_id).await
+        }
+        async fn get_repo_project_and_op_heads(
+            &self,
+            repo_id: &str,
+        ) -> StoreResult<(String, Vec<OpId>)> {
+            self.inner.get_repo_project_and_op_heads(repo_id).await
+        }
+        async fn register_repo_in_project(
+            &self,
+            repo_id: &str,
+            project_id: &str,
+            name: Option<&str>,
+        ) -> StoreResult<String> {
+            self.inner
+                .register_repo_in_project(repo_id, project_id, name)
+                .await
+        }
+        async fn delete_repository(
+            &self,
+            repo_id: &str,
+            expected_project_id: Option<&str>,
+        ) -> StoreResult<bool> {
+            self.inner
+                .delete_repository(repo_id, expected_project_id)
+                .await
+        }
+        async fn get_commit(
+            &self,
+            project_id: &str,
+            commit_id: &[u8],
+        ) -> StoreResult<Option<Commit>> {
+            self.inner.get_commit(project_id, commit_id).await
+        }
+        async fn get_commit_generation(
+            &self,
+            project_id: &str,
+            commit_id: &[u8],
+        ) -> StoreResult<Option<u64>> {
+            self.inner
+                .get_commit_generation(project_id, commit_id)
+                .await
+        }
+        async fn put_commit(
+            &self,
+            project_id: &str,
+            commit_id: &[u8],
+            commit: &Commit,
+            generation: u64,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_commit(project_id, commit_id, commit, generation)
+                .await
+        }
+        async fn list_commit_ids(
+            &self,
+            project_id: &str,
+            after_commit_id: Option<&[u8]>,
+            limit: usize,
+        ) -> StoreResult<Vec<CommitId>> {
+            self.inner
+                .list_commit_ids(project_id, after_commit_id, limit)
+                .await
+        }
+        async fn current_commit_watermark(&self, project_id: &str) -> StoreResult<Vec<u8>> {
+            self.inner.current_commit_watermark(project_id).await
+        }
+        async fn list_commit_ids_since(
+            &self,
+            project_id: &str,
+            since_token: &[u8],
+            limit: usize,
+        ) -> StoreResult<(Vec<CommitId>, Vec<u8>, bool)> {
+            self.inner
+                .list_commit_ids_since(project_id, since_token, limit)
+                .await
+        }
+        async fn resolve_commit_id_prefix(
+            &self,
+            project_id: &str,
+            min_id: &[u8],
+            max_id: &[u8],
+        ) -> StoreResult<Vec<CommitId>> {
+            self.inner
+                .resolve_commit_id_prefix(project_id, min_id, max_id)
+                .await
+        }
+        async fn get_tree(
+            &self,
+            project_id: &str,
+            tree_id: &[u8],
+        ) -> StoreResult<Option<Vec<TreeEntry>>> {
+            self.inner.get_tree(project_id, tree_id).await
+        }
+        async fn put_tree(
+            &self,
+            project_id: &str,
+            tree_id: &[u8],
+            entries: &[TreeEntry],
+        ) -> StoreResult<()> {
+            self.inner.put_tree(project_id, tree_id, entries).await
+        }
+        async fn find_existing_trees(
+            &self,
+            project_id: &str,
+            tree_ids: &[Vec<u8>],
+        ) -> StoreResult<HashSet<Vec<u8>>> {
+            self.inner.find_existing_trees(project_id, tree_ids).await
+        }
+        async fn get_symlink(
+            &self,
+            project_id: &str,
+            symlink_id: &[u8],
+        ) -> StoreResult<Option<String>> {
+            self.symlink_fetches.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_symlink(project_id, symlink_id).await
+        }
+        async fn put_symlink(
+            &self,
+            project_id: &str,
+            symlink_id: &[u8],
+            target: &str,
+        ) -> StoreResult<()> {
+            self.inner.put_symlink(project_id, symlink_id, target).await
+        }
+        async fn find_existing_symlinks(
+            &self,
+            project_id: &str,
+            symlink_ids: &[Vec<u8>],
+        ) -> StoreResult<HashSet<Vec<u8>>> {
+            self.inner
+                .find_existing_symlinks(project_id, symlink_ids)
+                .await
+        }
+        async fn get_blob_record(
+            &self,
+            project_id: &str,
+            blob_id: &[u8],
+        ) -> StoreResult<Option<BlobRecord>> {
+            self.inner.get_blob_record(project_id, blob_id).await
+        }
+        async fn get_blob_sizes_batch(
+            &self,
+            project_id: &str,
+            blob_ids: &[Vec<u8>],
+        ) -> StoreResult<HashMap<Vec<u8>, u64>> {
+            self.blob_size_batches.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_blob_sizes_batch(project_id, blob_ids).await
+        }
+        async fn get_global_blob_record(&self, blob_id: &[u8]) -> StoreResult<Option<BlobRecord>> {
+            self.inner.get_global_blob_record(blob_id).await
+        }
+        async fn put_blob_record(&self, project_id: &str, record: &BlobRecord) -> StoreResult<()> {
+            self.inner.put_blob_record(project_id, record).await
+        }
+        async fn add_blob_replica_location(
+            &self,
+            blob_id: &[u8],
+            location: &str,
+        ) -> StoreResult<()> {
+            self.inner
+                .add_blob_replica_location(blob_id, location)
+                .await
+        }
+        async fn get_operation(
+            &self,
+            repo_id: &str,
+            op_id: &[u8],
+        ) -> StoreResult<Option<Operation>> {
+            self.inner.get_operation(repo_id, op_id).await
+        }
+        async fn get_operation_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            op_id: &[u8],
+        ) -> StoreResult<Option<Operation>> {
+            self.inner
+                .get_operation_for_project(repo_id, expected_project_id, op_id)
+                .await
+        }
+        async fn put_operation(
+            &self,
+            repo_id: &str,
+            op_id: &[u8],
+            op: &Operation,
+        ) -> StoreResult<()> {
+            self.inner.put_operation(repo_id, op_id, op).await
+        }
+        async fn put_operation_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            op_id: &[u8],
+            op: &Operation,
+            require_dependencies_exist: bool,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_operation_for_project(
+                    repo_id,
+                    expected_project_id,
+                    op_id,
+                    op,
+                    require_dependencies_exist,
+                )
+                .await
+        }
+        async fn resolve_operation_id_prefix(
+            &self,
+            repo_id: &str,
+            min_id: &[u8],
+            max_id: &[u8],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .resolve_operation_id_prefix(repo_id, min_id, max_id)
+                .await
+        }
+        async fn resolve_operation_id_prefix_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            min_id: &[u8],
+            max_id: &[u8],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .resolve_operation_id_prefix_for_project(
+                    repo_id,
+                    expected_project_id,
+                    min_id,
+                    max_id,
+                )
+                .await
+        }
+        async fn get_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<Option<View>> {
+            self.inner.get_view(repo_id, view_id).await
+        }
+        async fn get_view_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+        ) -> StoreResult<Option<View>> {
+            self.inner
+                .get_view_for_project(repo_id, expected_project_id, view_id)
+                .await
+        }
+        async fn has_view_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+        ) -> StoreResult<bool> {
+            self.inner
+                .has_view_for_project(repo_id, expected_project_id, view_id)
+                .await
+        }
+        async fn put_view(&self, repo_id: &str, view_id: &[u8], view: &View) -> StoreResult<()> {
+            self.inner.put_view(repo_id, view_id, view).await
+        }
+        async fn put_view_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+            view: &View,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_view_for_project(repo_id, expected_project_id, view_id, view)
+                .await
+        }
+        async fn get_op_heads(&self, repo_id: &str) -> StoreResult<Option<Vec<OpId>>> {
+            self.inner.get_op_heads(repo_id).await
+        }
+        async fn update_op_heads(
+            &self,
+            repo_id: &str,
+            old_ids: &[Vec<u8>],
+            new_id: &[u8],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner.update_op_heads(repo_id, old_ids, new_id).await
+        }
+        async fn update_op_heads_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            old_head_ids: &[Vec<u8>],
+            new_head_id: &[u8],
+            require_op_exists: bool,
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .update_op_heads_for_project(
+                    repo_id,
+                    expected_project_id,
+                    old_head_ids,
+                    new_head_id,
+                    require_op_exists,
+                )
+                .await
+        }
+        async fn publish_operation_atomic(
+            &self,
+            repo_id: &str,
+            view_id: &[u8],
+            view: &View,
+            op_id: &[u8],
+            op: &Operation,
+            old_ids: &[Vec<u8>],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
+                .await
+        }
+        async fn publish_operation_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+            view: &View,
+            op_id: &[u8],
+            op: &Operation,
+            old_op_head_ids: &[Vec<u8>],
+            require_dependencies_exist: bool,
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .publish_operation_for_project(
+                    repo_id,
+                    expected_project_id,
+                    view_id,
+                    view,
+                    op_id,
+                    op,
+                    old_op_head_ids,
+                    require_dependencies_exist,
+                )
+                .await
+        }
+        async fn compare_and_swap_op_heads(
+            &self,
+            repo_id: &str,
+            expected_old_ids: &[Vec<u8>],
+            new_id: &[u8],
+        ) -> StoreResult<()> {
+            self.inner
+                .compare_and_swap_op_heads(repo_id, expected_old_ids, new_id)
+                .await
+        }
+        async fn update_op_heads_cas_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            expected_exact_heads: &[Vec<u8>],
+            new_head_id: &[u8],
+            require_op_exists: bool,
+        ) -> StoreResult<()> {
+            self.inner
+                .update_op_heads_cas_for_project(
+                    repo_id,
+                    expected_project_id,
+                    expected_exact_heads,
+                    new_head_id,
+                    require_op_exists,
+                )
+                .await
+        }
+        async fn get_workspace(
+            &self,
+            repo_id: &str,
+            workspace_name: &str,
+        ) -> StoreResult<Option<WorkspaceState>> {
+            self.inner.get_workspace(repo_id, workspace_name).await
+        }
+        async fn get_repo_project_and_workspace(
+            &self,
+            repo_id: &str,
+            workspace_name: &str,
+        ) -> StoreResult<Option<(String, Option<WorkspaceState>)>> {
+            self.inner
+                .get_repo_project_and_workspace(repo_id, workspace_name)
+                .await
+        }
+        async fn put_workspace_cas(
+            &self,
+            workspace: &WorkspaceState,
+            expected_operation_id: Option<&[u8]>,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_workspace_cas(workspace, expected_operation_id)
+                .await
+        }
+        async fn put_workspace_cas_for_project(
+            &self,
+            expected_project_id: &str,
+            workspace: &WorkspaceState,
+            expected_operation_id: Option<&[u8]>,
+            require_operation_exists: bool,
+        ) -> StoreResult<()> {
+            self.inner
+                .put_workspace_cas_for_project(
+                    expected_project_id,
+                    workspace,
+                    expected_operation_id,
+                    require_operation_exists,
+                )
+                .await
+        }
+        async fn list_workspaces(&self, repo_id: &str) -> StoreResult<Vec<WorkspaceState>> {
+            self.inner.list_workspaces(repo_id).await
+        }
+        async fn list_workspaces_page_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            after_workspace_name: Option<&str>,
+            limit: usize,
+            max_bytes: Option<usize>,
+        ) -> StoreResult<(Vec<WorkspaceState>, bool)> {
+            self.inner
+                .list_workspaces_page_for_project(
+                    repo_id,
+                    expected_project_id,
+                    after_workspace_name,
+                    limit,
+                    max_bytes,
+                )
+                .await
+        }
+        async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool> {
+            self.inner.delete_workspace(repo_id, workspace_name).await
+        }
+        async fn delete_workspace_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            workspace_name: &str,
+        ) -> StoreResult<bool> {
+            self.inner
+                .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+                .await
+        }
+    }
+
+    let meta = Arc::new(CountingReadTreeMeta {
+        inner: MemoryMetadataStore::new(),
+        symlink_fetches: AtomicUsize::new(0),
+        blob_size_batches: AtomicUsize::new(0),
+    });
+    let store = Arc::new(CompositeStore::new(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    let h = harness(store);
+    let project = unique("proj-rt-dedup");
+    meta.register_project(&project, None).await.unwrap();
+
+    let sym_shared = try_compute_git_blob_hash(b"shared/target").unwrap();
+    let sym_unique = try_compute_git_blob_hash(b"other/target").unwrap();
+    meta.put_symlink(&project, &sym_shared, "shared/target")
+        .await
+        .unwrap();
+    meta.put_symlink(&project, &sym_unique, "other/target")
+        .await
+        .unwrap();
+
+    let dedup_tree_id = vec![0x31; jj_server_common::TREE_ID_LENGTH];
+    meta.put_tree(
+        &project,
+        &dedup_tree_id,
+        &[
+            TreeEntry {
+                name: "l1".into(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::SymlinkId(sym_shared.clone())),
+                }),
+            },
+            TreeEntry {
+                name: "l2".into(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::SymlinkId(sym_shared.clone())),
+                }),
+            },
+            TreeEntry {
+                name: "l3".into(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::SymlinkId(sym_shared.clone())),
+                }),
+            },
+            TreeEntry {
+                name: "l4".into(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::SymlinkId(sym_unique.clone())),
+                }),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let resp = h
+        .svc
+        .read_tree(Request::new(ReadTreeRequest {
+            project_id: project.clone(),
+            tree_id: hex::encode(&dedup_tree_id),
+            path: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.entries.len(), 4);
+    for (idx, expected_target) in [
+        (0, "shared/target"),
+        (1, "shared/target"),
+        (2, "shared/target"),
+        (3, "other/target"),
+    ] {
+        assert_eq!(resp.entries[idx].kind, TreeEntryKind::Symlink as i32);
+        assert_eq!(resp.entries[idx].symlink_target, expected_target);
+        assert_eq!(resp.entries[idx].size_bytes, expected_target.len() as u64);
+    }
+    assert_eq!(
+        meta.symlink_fetches.load(Ordering::SeqCst),
+        2,
+        "shared SymlinkId must be fetched only once"
+    );
+
+    // Unsupported or missing TreeValue variants must fail upfront before any blob-size batch or
+    // symlink fetch runs.
+    let file_without_size = TreeEntry {
+        name: "a_file".into(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::File(File {
+                id: vec![0xaa; jj_server_common::FILE_ID_LENGTH],
+                executable: false,
+                copy_id: Vec::new(),
+                size_bytes: None,
+            })),
+        }),
+    };
+    let symlink_entry = TreeEntry {
+        name: "b_link".into(),
+        value: Some(TreeValue {
+            value: Some(tree_value::Value::SymlinkId(sym_shared)),
+        }),
+    };
+    for (tag, bad_entry, expected_code) in [
+        (
+            0x41u8,
+            TreeEntry {
+                name: "z_conflict".into(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::ConflictId(vec![0x12; 20])),
+                }),
+            },
+            Code::FailedPrecondition,
+        ),
+        (
+            0x42u8,
+            TreeEntry {
+                name: "z_submodule".into(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::GitSubmoduleId(vec![0x34; 20])),
+                }),
+            },
+            Code::FailedPrecondition,
+        ),
+        (
+            0x43u8,
+            TreeEntry {
+                name: "z_missing".into(),
+                value: None,
+            },
+            Code::Internal,
+        ),
+    ] {
+        meta.symlink_fetches.store(0, Ordering::SeqCst);
+        meta.blob_size_batches.store(0, Ordering::SeqCst);
+        let bad_tree_id = vec![tag; jj_server_common::TREE_ID_LENGTH];
+        meta.put_tree(
+            &project,
+            &bad_tree_id,
+            &[file_without_size.clone(), symlink_entry.clone(), bad_entry],
+        )
+        .await
+        .unwrap();
+
+        let err = h
+            .svc
+            .read_tree(Request::new(ReadTreeRequest {
+                project_id: project.clone(),
+                tree_id: hex::encode(&bad_tree_id),
+                path: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), expected_code);
+        assert_eq!(
+            meta.blob_size_batches.load(Ordering::SeqCst),
+            0,
+            "unsupported entry must fail before get_blob_sizes_batch"
+        );
+        assert_eq!(
+            meta.symlink_fetches.load(Ordering::SeqCst),
+            0,
+            "unsupported entry must fail before get_symlink"
+        );
+    }
+}
+
+#[test]
+fn commit_scope_cache_enforces_byte_budget_and_skips_oversized_entries() {
+    use super::{CommitReachableObjects, CommitScopeCache, DigestSetBuilder};
+    use crate::auth::CommitTokenScope;
+
+    fn make_scope(tag: &str) -> CommitTokenScope {
+        CommitTokenScope {
+            project_id: "proj-budget".into(),
+            commit_id: format!("{tag:0>40}"),
+            base_tree_id: None,
+            base_commit_id: None,
+        }
+    }
+
+    fn make_reachable(
+        seed: u8,
+        num_blobs: usize,
+        extra_other: Option<Vec<u8>>,
+    ) -> Arc<CommitReachableObjects> {
+        let mut trees = DigestSetBuilder::default();
+        trees.insert(jj_server_common::EMPTY_TREE_ID_BYTES.to_vec());
+        let mut blobs = DigestSetBuilder::default();
+        for i in 0..num_blobs {
+            let mut id = [0u8; jj_server_common::FILE_ID_LENGTH];
+            id[0] = seed;
+            id[1..9].copy_from_slice(&(i as u64).to_be_bytes());
+            blobs.insert(id.to_vec());
+        }
+        if let Some(other) = extra_other {
+            blobs.insert(other);
+        }
+        Arc::new(CommitReachableObjects {
+            trees: trees.finish(),
+            blobs: blobs.finish(),
+        })
+    }
+
+    let entry_a = make_reachable(1, 5, Some(vec![0xfe; 32]));
+    let entry_b = make_reachable(2, 5, None);
+    let entry_c = make_reachable(3, 5, None);
+    let entry_oversized = make_reachable(4, 25, None);
+
+    // CompactDigestSet handles both 20-byte digests and non-20-byte fallback IDs.
+    assert!(
+        entry_a
+            .trees
+            .contains(&jj_server_common::EMPTY_TREE_ID_BYTES)
+    );
+    assert!(entry_a.blobs.contains(&[0xfe; 32]));
+    assert!(!entry_a.blobs.contains(&[0xfd; 32]));
+    let mut probe_b = [0u8; jj_server_common::FILE_ID_LENGTH];
+    probe_b[0] = 2;
+    assert!(entry_b.blobs.contains(&probe_b));
+
+    let single_size = entry_b.estimated_bytes();
+    assert!(entry_a.estimated_bytes() > single_size);
+    let budget = entry_a.estimated_bytes() + single_size;
+    assert!(entry_oversized.estimated_bytes() > budget);
+
+    let mut cache = CommitScopeCache::new(16, budget);
+    let scope_a = make_scope("a");
+    let scope_b = make_scope("b");
+    let scope_c = make_scope("c");
+    let scope_big = make_scope("big");
+
+    assert!(cache.put(scope_a.clone(), Arc::clone(&entry_a)));
+    assert!(cache.put(scope_b.clone(), Arc::clone(&entry_b)));
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.total_bytes(), budget);
+
+    // Touch scope_a so scope_b becomes the least-recently-used entry.
+    assert!(cache.get(&scope_a).is_some());
+
+    // Inserting scope_c exceeds the byte budget and must evict scope_b (LRU), keeping a and c.
+    assert!(cache.put(scope_c.clone(), Arc::clone(&entry_c)));
+    assert_eq!(cache.len(), 2);
+    assert!(cache.total_bytes() <= budget);
+    assert!(cache.get(&scope_b).is_none());
+    assert!(cache.get(&scope_a).is_some());
+    assert!(cache.get(&scope_c).is_some());
+
+    // An entry larger than the whole budget is skipped without evicting existing entries.
+    let bytes_before = cache.total_bytes();
+    assert!(!cache.put(scope_big.clone(), Arc::clone(&entry_oversized)));
+    assert!(cache.get(&scope_big).is_none());
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.total_bytes(), bytes_before);
+    assert!(cache.get(&scope_a).is_some());
+    assert!(cache.get(&scope_c).is_some());
+
+    // Re-inserting an existing key replaces its byte weight cleanly without leaking.
+    let smaller_a = make_reachable(1, 1, None);
+    assert!(cache.put(scope_a.clone(), Arc::clone(&smaller_a)));
+    assert_eq!(cache.len(), 2);
+    assert_eq!(
+        cache.total_bytes(),
+        smaller_a.estimated_bytes() + entry_c.estimated_bytes()
+    );
+}
+
+struct GatedWalkMeta {
+    inner: crate::store::MemoryMetadataStore,
+    tree_fetches: std::sync::atomic::AtomicUsize,
+    symlink_fetches: std::sync::atomic::AtomicUsize,
+    pause_next_fetch: std::sync::atomic::AtomicBool,
+    fail_next_fetch: std::sync::atomic::AtomicBool,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    active_block: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+}
+
+impl GatedWalkMeta {
+    fn new() -> Self {
+        Self {
+            inner: crate::store::MemoryMetadataStore::new(),
+            tree_fetches: std::sync::atomic::AtomicUsize::new(0),
+            symlink_fetches: std::sync::atomic::AtomicUsize::new(0),
+            pause_next_fetch: std::sync::atomic::AtomicBool::new(false),
+            fail_next_fetch: std::sync::atomic::AtomicBool::new(false),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            active_block: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn arm_pause(&self) {
+        *self.active_block.lock().unwrap() = Some(Arc::clone(&self.release));
+        self.pause_next_fetch
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tonic::async_trait]
+impl MetadataStore for GatedWalkMeta {
+    fn backend_name(&self) -> &'static str {
+        "gated-walk-memory"
+    }
+    async fn register_project(
+        &self,
+        project_id: &str,
+        name: Option<&str>,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.register_project(project_id, name).await
+    }
+    async fn is_project_registered(&self, project_id: &str) -> crate::store::StoreResult<bool> {
+        self.inner.is_project_registered(project_id).await
+    }
+    async fn get_repo_project_id(
+        &self,
+        repo_id: &str,
+    ) -> crate::store::StoreResult<Option<String>> {
+        self.inner.get_repo_project_id(repo_id).await
+    }
+    async fn get_repo_project_and_op_heads(
+        &self,
+        repo_id: &str,
+    ) -> crate::store::StoreResult<(String, Vec<crate::store::OpId>)> {
+        self.inner.get_repo_project_and_op_heads(repo_id).await
+    }
+    async fn register_repo_in_project(
+        &self,
+        repo_id: &str,
+        project_id: &str,
+        name: Option<&str>,
+    ) -> crate::store::StoreResult<String> {
+        self.inner
+            .register_repo_in_project(repo_id, project_id, name)
+            .await
+    }
+    async fn delete_repository(
+        &self,
+        repo_id: &str,
+        expected_project_id: Option<&str>,
+    ) -> crate::store::StoreResult<bool> {
+        self.inner
+            .delete_repository(repo_id, expected_project_id)
+            .await
+    }
+    async fn get_commit(
+        &self,
+        project_id: &str,
+        commit_id: &[u8],
+    ) -> crate::store::StoreResult<Option<jj_server_common::backend::Commit>> {
+        self.inner.get_commit(project_id, commit_id).await
+    }
+    async fn get_commit_generation(
+        &self,
+        project_id: &str,
+        commit_id: &[u8],
+    ) -> crate::store::StoreResult<Option<u64>> {
+        self.inner
+            .get_commit_generation(project_id, commit_id)
+            .await
+    }
+    async fn put_commit(
+        &self,
+        project_id: &str,
+        commit_id: &[u8],
+        commit: &jj_server_common::backend::Commit,
+        generation: u64,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_commit(project_id, commit_id, commit, generation)
+            .await
+    }
+    async fn list_commit_ids(
+        &self,
+        project_id: &str,
+        after_commit_id: Option<&[u8]>,
+        limit: usize,
+    ) -> crate::store::StoreResult<Vec<crate::store::CommitId>> {
+        self.inner
+            .list_commit_ids(project_id, after_commit_id, limit)
+            .await
+    }
+    async fn current_commit_watermark(
+        &self,
+        project_id: &str,
+    ) -> crate::store::StoreResult<Vec<u8>> {
+        self.inner.current_commit_watermark(project_id).await
+    }
+    async fn list_commit_ids_since(
+        &self,
+        project_id: &str,
+        since_token: &[u8],
+        limit: usize,
+    ) -> crate::store::StoreResult<(Vec<crate::store::CommitId>, Vec<u8>, bool)> {
+        self.inner
+            .list_commit_ids_since(project_id, since_token, limit)
+            .await
+    }
+    async fn resolve_commit_id_prefix(
+        &self,
+        project_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> crate::store::StoreResult<Vec<crate::store::CommitId>> {
+        self.inner
+            .resolve_commit_id_prefix(project_id, min_id, max_id)
+            .await
+    }
+    async fn get_tree(
+        &self,
+        project_id: &str,
+        tree_id: &[u8],
+    ) -> crate::store::StoreResult<Option<Vec<jj_server_common::backend::TreeEntry>>> {
+        use std::sync::atomic::Ordering;
+        self.tree_fetches.fetch_add(1, Ordering::SeqCst);
+        if self.fail_next_fetch.swap(false, Ordering::SeqCst) {
+            return Err(crate::store::StoreError::Unavailable(
+                "injected transient fault".into(),
+            ));
+        }
+        if self.pause_next_fetch.swap(false, Ordering::SeqCst) {
+            let gate = self.active_block.lock().unwrap().clone();
+            self.entered.notify_one();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+        }
+        self.inner.get_tree(project_id, tree_id).await
+    }
+    async fn put_tree(
+        &self,
+        project_id: &str,
+        tree_id: &[u8],
+        entries: &[jj_server_common::backend::TreeEntry],
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_tree(project_id, tree_id, entries).await
+    }
+    async fn find_existing_trees(
+        &self,
+        project_id: &str,
+        tree_ids: &[Vec<u8>],
+    ) -> crate::store::StoreResult<std::collections::HashSet<Vec<u8>>> {
+        self.inner.find_existing_trees(project_id, tree_ids).await
+    }
+    async fn get_symlink(
+        &self,
+        project_id: &str,
+        symlink_id: &[u8],
+    ) -> crate::store::StoreResult<Option<String>> {
+        self.symlink_fetches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_symlink(project_id, symlink_id).await
+    }
+    async fn put_symlink(
+        &self,
+        project_id: &str,
+        symlink_id: &[u8],
+        target: &str,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_symlink(project_id, symlink_id, target).await
+    }
+    async fn find_existing_symlinks(
+        &self,
+        project_id: &str,
+        symlink_ids: &[Vec<u8>],
+    ) -> crate::store::StoreResult<std::collections::HashSet<Vec<u8>>> {
+        self.inner
+            .find_existing_symlinks(project_id, symlink_ids)
+            .await
+    }
+    async fn get_blob_record(
+        &self,
+        project_id: &str,
+        blob_id: &[u8],
+    ) -> crate::store::StoreResult<Option<crate::store::BlobRecord>> {
+        self.inner.get_blob_record(project_id, blob_id).await
+    }
+    async fn get_blob_sizes_batch(
+        &self,
+        project_id: &str,
+        blob_ids: &[Vec<u8>],
+    ) -> crate::store::StoreResult<std::collections::HashMap<Vec<u8>, u64>> {
+        self.inner.get_blob_sizes_batch(project_id, blob_ids).await
+    }
+    async fn get_global_blob_record(
+        &self,
+        blob_id: &[u8],
+    ) -> crate::store::StoreResult<Option<crate::store::BlobRecord>> {
+        self.inner.get_global_blob_record(blob_id).await
+    }
+    async fn put_blob_record(
+        &self,
+        project_id: &str,
+        record: &crate::store::BlobRecord,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_blob_record(project_id, record).await
+    }
+    async fn add_blob_replica_location(
+        &self,
+        blob_id: &[u8],
+        location: &str,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .add_blob_replica_location(blob_id, location)
+            .await
+    }
+    async fn get_operation(
+        &self,
+        repo_id: &str,
+        op_id: &[u8],
+    ) -> crate::store::StoreResult<Option<jj_server_common::op_store::Operation>> {
+        self.inner.get_operation(repo_id, op_id).await
+    }
+    async fn get_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        op_id: &[u8],
+    ) -> crate::store::StoreResult<Option<jj_server_common::op_store::Operation>> {
+        self.inner
+            .get_operation_for_project(repo_id, expected_project_id, op_id)
+            .await
+    }
+    async fn put_operation(
+        &self,
+        repo_id: &str,
+        op_id: &[u8],
+        op: &jj_server_common::op_store::Operation,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_operation(repo_id, op_id, op).await
+    }
+    async fn put_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        op_id: &[u8],
+        op: &jj_server_common::op_store::Operation,
+        require_dependencies_exist: bool,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_operation_for_project(
+                repo_id,
+                expected_project_id,
+                op_id,
+                op,
+                require_dependencies_exist,
+            )
+            .await
+    }
+    async fn resolve_operation_id_prefix(
+        &self,
+        repo_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .resolve_operation_id_prefix(repo_id, min_id, max_id)
+            .await
+    }
+    async fn resolve_operation_id_prefix_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .resolve_operation_id_prefix_for_project(repo_id, expected_project_id, min_id, max_id)
+            .await
+    }
+    async fn get_view(
+        &self,
+        repo_id: &str,
+        view_id: &[u8],
+    ) -> crate::store::StoreResult<Option<jj_server_common::op_store::View>> {
+        self.inner.get_view(repo_id, view_id).await
+    }
+    async fn get_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> crate::store::StoreResult<Option<jj_server_common::op_store::View>> {
+        self.inner
+            .get_view_for_project(repo_id, expected_project_id, view_id)
+            .await
+    }
+    async fn has_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> crate::store::StoreResult<bool> {
+        self.inner
+            .has_view_for_project(repo_id, expected_project_id, view_id)
+            .await
+    }
+    async fn put_view(
+        &self,
+        repo_id: &str,
+        view_id: &[u8],
+        view: &jj_server_common::op_store::View,
+    ) -> crate::store::StoreResult<()> {
+        self.inner.put_view(repo_id, view_id, view).await
+    }
+    async fn put_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &jj_server_common::op_store::View,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_view_for_project(repo_id, expected_project_id, view_id, view)
+            .await
+    }
+    async fn get_op_heads(
+        &self,
+        repo_id: &str,
+    ) -> crate::store::StoreResult<Option<Vec<crate::store::OpId>>> {
+        self.inner.get_op_heads(repo_id).await
+    }
+    async fn update_op_heads(
+        &self,
+        repo_id: &str,
+        old_ids: &[Vec<u8>],
+        new_id: &[u8],
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner.update_op_heads(repo_id, old_ids, new_id).await
+    }
+    async fn update_op_heads_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        old_head_ids: &[Vec<u8>],
+        new_head_id: &[u8],
+        require_op_exists: bool,
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .update_op_heads_for_project(
+                repo_id,
+                expected_project_id,
+                old_head_ids,
+                new_head_id,
+                require_op_exists,
+            )
+            .await
+    }
+    async fn publish_operation_atomic(
+        &self,
+        repo_id: &str,
+        view_id: &[u8],
+        view: &jj_server_common::op_store::View,
+        op_id: &[u8],
+        op: &jj_server_common::op_store::Operation,
+        old_ids: &[Vec<u8>],
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .publish_operation_atomic(repo_id, view_id, view, op_id, op, old_ids)
+            .await
+    }
+    async fn publish_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+        view: &jj_server_common::op_store::View,
+        op_id: &[u8],
+        op: &jj_server_common::op_store::Operation,
+        old_op_head_ids: &[Vec<u8>],
+        require_dependencies_exist: bool,
+    ) -> crate::store::StoreResult<Vec<crate::store::OpId>> {
+        self.inner
+            .publish_operation_for_project(
+                repo_id,
+                expected_project_id,
+                view_id,
+                view,
+                op_id,
+                op,
+                old_op_head_ids,
+                require_dependencies_exist,
+            )
+            .await
+    }
+    async fn compare_and_swap_op_heads(
+        &self,
+        repo_id: &str,
+        expected_old_ids: &[Vec<u8>],
+        new_id: &[u8],
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .compare_and_swap_op_heads(repo_id, expected_old_ids, new_id)
+            .await
+    }
+    async fn update_op_heads_cas_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        expected_exact_heads: &[Vec<u8>],
+        new_head_id: &[u8],
+        require_op_exists: bool,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .update_op_heads_cas_for_project(
+                repo_id,
+                expected_project_id,
+                expected_exact_heads,
+                new_head_id,
+                require_op_exists,
+            )
+            .await
+    }
+    async fn get_workspace(
+        &self,
+        repo_id: &str,
+        workspace_name: &str,
+    ) -> crate::store::StoreResult<Option<jj_server_common::workspace::WorkspaceState>> {
+        self.inner.get_workspace(repo_id, workspace_name).await
+    }
+    async fn get_repo_project_and_workspace(
+        &self,
+        repo_id: &str,
+        workspace_name: &str,
+    ) -> crate::store::StoreResult<
+        Option<(String, Option<jj_server_common::workspace::WorkspaceState>)>,
+    > {
+        self.inner
+            .get_repo_project_and_workspace(repo_id, workspace_name)
+            .await
+    }
+    async fn put_workspace_cas(
+        &self,
+        workspace: &jj_server_common::workspace::WorkspaceState,
+        expected_operation_id: Option<&[u8]>,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_workspace_cas(workspace, expected_operation_id)
+            .await
+    }
+    async fn put_workspace_cas_for_project(
+        &self,
+        expected_project_id: &str,
+        workspace: &jj_server_common::workspace::WorkspaceState,
+        expected_operation_id: Option<&[u8]>,
+        require_operation_exists: bool,
+    ) -> crate::store::StoreResult<()> {
+        self.inner
+            .put_workspace_cas_for_project(
+                expected_project_id,
+                workspace,
+                expected_operation_id,
+                require_operation_exists,
+            )
+            .await
+    }
+    async fn list_workspaces(
+        &self,
+        repo_id: &str,
+    ) -> crate::store::StoreResult<Vec<jj_server_common::workspace::WorkspaceState>> {
+        self.inner.list_workspaces(repo_id).await
+    }
+    async fn list_workspaces_page_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        after_workspace_name: Option<&str>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> crate::store::StoreResult<(Vec<jj_server_common::workspace::WorkspaceState>, bool)> {
+        self.inner
+            .list_workspaces_page_for_project(
+                repo_id,
+                expected_project_id,
+                after_workspace_name,
+                limit,
+                max_bytes,
+            )
+            .await
+    }
+    async fn delete_workspace(
+        &self,
+        repo_id: &str,
+        workspace_name: &str,
+    ) -> crate::store::StoreResult<bool> {
+        self.inner.delete_workspace(repo_id, workspace_name).await
+    }
+    async fn delete_workspace_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        workspace_name: &str,
+    ) -> crate::store::StoreResult<bool> {
+        self.inner
+            .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+            .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commit_scope_singleflight_coalesces_cold_walks_and_recovers_on_leader_cancel() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use jj_server_common::backend::{File, TreeEntry, TreeValue, tree_value};
+    use jj_server_common::v1::{ReadBlobRequest, ReadTreeRequest};
+    use tokio_stream::StreamExt as _;
+
+    use crate::auth::{CommitTokenAuthority, CommitTokenScope};
+    use crate::hash_utils::{compute_git_tree_hash, try_compute_git_blob_hash};
+
+    let meta = Arc::new(GatedWalkMeta::new());
+    let store = Arc::new(CompositeStore::new(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    let h = harness(store);
+
+    let authority =
+        CommitTokenAuthority::from_secret(b"0123456789abcdef0123456789abcdef", 600).unwrap();
+    let root_hex = hex::encode(jj_server_common::ROOT_COMMIT_ID_BYTES);
+
+    async fn seed_nested_project(
+        store: &CompositeStore,
+        project: &str,
+        payload: &'static [u8],
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        store.register_project(project, None).await.unwrap();
+        let blob_id = try_compute_git_blob_hash(payload).unwrap();
+        store
+            .put_file(project, &blob_id, Bytes::from_static(payload))
+            .await
+            .unwrap();
+        let sub_entries = vec![TreeEntry {
+            name: "leaf.txt".into(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::File(File {
+                    id: blob_id.clone(),
+                    executable: false,
+                    copy_id: Vec::new(),
+                    size_bytes: Some(payload.len() as u64),
+                })),
+            }),
+        }];
+        let sub_tree_id = compute_git_tree_hash(&sub_entries).unwrap();
+        store
+            .put_tree(project, &sub_tree_id, &sub_entries)
+            .await
+            .unwrap();
+        let root_entries = vec![TreeEntry {
+            name: "dir".into(),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::TreeId(sub_tree_id.clone())),
+            }),
+        }];
+        let root_tree_id = compute_git_tree_hash(&root_entries).unwrap();
+        store
+            .put_tree(project, &root_tree_id, &root_entries)
+            .await
+            .unwrap();
+        (root_tree_id, sub_tree_id, blob_id)
+    }
+
+    // 1. Concurrent cold-token ReadBlob + slow-path ReadTree coalesce into a single DAG walk.
+    let proj_sf = unique("proj-sf-coalesce");
+    let (root_sf, sub_sf, blob_sf) =
+        seed_nested_project(&h.store, &proj_sf, b"coalesced-bytes").await;
+    let (tok_sf, _) = authority
+        .mint(
+            &proj_sf,
+            &root_hex,
+            Some(&hex::encode(&root_sf)),
+            None,
+            Some(300),
+            "bot",
+        )
+        .unwrap();
+    let scope_sf = CommitTokenScope::from(&authority.verify(&tok_sf).unwrap());
+
+    meta.tree_fetches.store(0, Ordering::SeqCst);
+    meta.arm_pause();
+
+    let svc = h.svc.clone();
+    let p = proj_sf.clone();
+    let bhex = hex::encode(&blob_sf);
+    let sc = scope_sf.clone();
+    let leader = tokio::spawn(async move {
+        let mut req = Request::new(ReadBlobRequest {
+            project_id: p,
+            object_id: bhex,
+            offset: 0,
+            length: 0,
+            path: None,
+        });
+        req.extensions_mut().insert(sc);
+        let mut s = svc.read_blob(req).await.unwrap().into_inner();
+        let frame = s.next().await.unwrap().unwrap();
+        frame.chunk
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), meta.entered.notified())
+        .await
+        .expect("leader should enter first get_tree");
+
+    let mut blob_waiters = Vec::new();
+    for _ in 0..6 {
+        let svc = h.svc.clone();
+        let p = proj_sf.clone();
+        let bhex = hex::encode(&blob_sf);
+        let sc = scope_sf.clone();
+        blob_waiters.push(tokio::spawn(async move {
+            let mut req = Request::new(ReadBlobRequest {
+                project_id: p,
+                object_id: bhex,
+                offset: 0,
+                length: 0,
+                path: None,
+            });
+            req.extensions_mut().insert(sc);
+            let mut s = svc.read_blob(req).await.unwrap().into_inner();
+            let frame = s.next().await.unwrap().unwrap();
+            frame.chunk
+        }));
+    }
+    let tree_waiter = {
+        let svc = h.svc.clone();
+        let p = proj_sf.clone();
+        let shex = hex::encode(&sub_sf);
+        let sc = scope_sf.clone();
+        tokio::spawn(async move {
+            let mut req = Request::new(ReadTreeRequest {
+                project_id: p,
+                tree_id: shex,
+                path: None,
+            });
+            req.extensions_mut().insert(sc);
+            svc.read_tree(req).await.unwrap().into_inner()
+        })
+    };
+
+    // Give waiters time to hit the singleflight map; no second DAG walk may start.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        meta.tree_fetches.load(Ordering::SeqCst),
+        1,
+        "concurrent cold-scope callers must wait on the in-flight walk"
+    );
+
+    meta.release.notify_waiters();
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), leader)
+            .await
+            .unwrap()
+            .unwrap(),
+        b"coalesced-bytes"
+    );
+    for waiter in blob_waiters {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .unwrap()
+                .unwrap(),
+            b"coalesced-bytes"
+        );
+    }
+    let tree_resp = tokio::time::timeout(Duration::from_secs(5), tree_waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tree_resp.entries.len(), 1);
+    assert_eq!(
+        meta.tree_fetches.load(Ordering::SeqCst),
+        3,
+        "expected exactly 2 get_tree calls for 1 DAG walk (root + sub) plus 1 for ReadTree response"
+    );
+    assert!(
+        h.svc
+            .inner
+            .commit_scope_in_flight
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Cancelling the leader cleanly unblocks waiting callers to elect a new leader and succeed.
+    let proj_cancel = unique("proj-sf-cancel");
+    let (root_cancel, _sub_cancel, blob_cancel) =
+        seed_nested_project(&h.store, &proj_cancel, b"after-cancel").await;
+    let (tok_cancel, _) = authority
+        .mint(
+            &proj_cancel,
+            &root_hex,
+            Some(&hex::encode(&root_cancel)),
+            None,
+            Some(300),
+            "bot",
+        )
+        .unwrap();
+    let scope_cancel = CommitTokenScope::from(&authority.verify(&tok_cancel).unwrap());
+
+    meta.tree_fetches.store(0, Ordering::SeqCst);
+    meta.arm_pause();
+
+    let cancelled_leader = {
+        let svc = h.svc.clone();
+        let p = proj_cancel.clone();
+        let bhex = hex::encode(&blob_cancel);
+        let sc = scope_cancel.clone();
+        tokio::spawn(async move {
+            let mut req = Request::new(ReadBlobRequest {
+                project_id: p,
+                object_id: bhex,
+                offset: 0,
+                length: 0,
+                path: None,
+            });
+            req.extensions_mut().insert(sc);
+            let _ = svc.read_blob(req).await;
+        })
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), meta.entered.notified())
+        .await
+        .expect("leader should block inside first get_tree");
+
+    let mut recovering_waiters = Vec::new();
+    for _ in 0..2 {
+        let svc = h.svc.clone();
+        let p = proj_cancel.clone();
+        let bhex = hex::encode(&blob_cancel);
+        let sc = scope_cancel.clone();
+        recovering_waiters.push(tokio::spawn(async move {
+            let mut req = Request::new(ReadBlobRequest {
+                project_id: p,
+                object_id: bhex,
+                offset: 0,
+                length: 0,
+                path: None,
+            });
+            req.extensions_mut().insert(sc);
+            let mut s = svc.read_blob(req).await.unwrap().into_inner();
+            let frame = s.next().await.unwrap().unwrap();
+            frame.chunk
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(meta.tree_fetches.load(Ordering::SeqCst), 1);
+
+    // Cancel the leader without releasing its gate; waiters must unblock and complete the walk.
+    cancelled_leader.abort();
+    let join_err = cancelled_leader.await.unwrap_err();
+    assert!(join_err.is_cancelled());
+
+    for waiter in recovering_waiters {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter must unblock after leader cancellation")
+            .unwrap();
+        assert_eq!(chunk, b"after-cancel");
+    }
+    assert!(
+        h.svc
+            .inner
+            .commit_scope_in_flight
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. Errors during a walk are never cached; the next request retries and succeeds.
+    let proj_err = unique("proj-sf-err");
+    let (root_err, _sub_err, blob_err) =
+        seed_nested_project(&h.store, &proj_err, b"after-transient-err").await;
+    let (tok_err, _) = authority
+        .mint(
+            &proj_err,
+            &root_hex,
+            Some(&hex::encode(&root_err)),
+            None,
+            Some(300),
+            "bot",
+        )
+        .unwrap();
+    let scope_err = CommitTokenScope::from(&authority.verify(&tok_err).unwrap());
+
+    meta.fail_next_fetch.store(true, Ordering::SeqCst);
+    let mut first_req = Request::new(ReadBlobRequest {
+        project_id: proj_err.clone(),
+        object_id: hex::encode(&blob_err),
+        offset: 0,
+        length: 0,
+        path: None,
+    });
+    first_req.extensions_mut().insert(scope_err.clone());
+    assert_eq!(
+        h.svc.read_blob(first_req).await.unwrap_err().code(),
+        Code::Unavailable
+    );
+
+    let mut retry_req = Request::new(ReadBlobRequest {
+        project_id: proj_err,
+        object_id: hex::encode(&blob_err),
+        offset: 0,
+        length: 0,
+        path: None,
+    });
+    retry_req.extensions_mut().insert(scope_err);
+    let mut s = h.svc.read_blob(retry_req).await.unwrap().into_inner();
+    assert_eq!(
+        s.next().await.unwrap().unwrap().chunk,
+        b"after-transient-err"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_tree_rejects_repeated_symlink_amplification_under_max_message_bytes() {
+    use jj_server_common::backend::{TreeEntry, TreeValue, tree_value};
+    use jj_server_common::v1::ReadTreeRequest;
+
+    use crate::hash_utils::try_compute_git_blob_hash;
+
+    let store = Arc::new(CompositeStore::in_memory());
+    let index_dir = tempfile::tempdir().unwrap();
+    let svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            index_dir: Some(index_dir.path().to_path_buf()),
+            max_message_bytes: 2048,
+            ..WorkspacesConfig::default()
+        },
+    );
+
+    let project = unique("proj-rt-sym-cap");
+    store.register_project(&project, None).await.unwrap();
+
+    let target = "t".repeat(1024);
+    let sym_id = try_compute_git_blob_hash(target.as_bytes()).unwrap();
+    store.put_symlink(&project, &sym_id, &target).await.unwrap();
+
+    // A single symlink entry fits comfortably inside the 2048-byte limit.
+    let small_tree_id = vec![0x61; jj_server_common::TREE_ID_LENGTH];
+    store
+        .put_tree(
+            &project,
+            &small_tree_id,
+            &[TreeEntry {
+                name: "one".into(),
+                value: Some(TreeValue {
+                    value: Some(tree_value::Value::SymlinkId(sym_id.clone())),
+                }),
+            }],
+        )
+        .await
+        .unwrap();
+    let ok = svc
+        .read_tree(Request::new(ReadTreeRequest {
+            project_id: project.clone(),
+            tree_id: hex::encode(&small_tree_id),
+            path: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ok.entries.len(), 1);
+    assert_eq!(ok.entries[0].symlink_target.len(), 1024);
+
+    // Repeated references to the same symlink target must fail fast with ResourceExhausted.
+    let big_tree_id = vec![0x62; jj_server_common::TREE_ID_LENGTH];
+    let repeated_entries: Vec<TreeEntry> = (0..8)
+        .map(|i| TreeEntry {
+            name: format!("link-{i}"),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::SymlinkId(sym_id.clone())),
+            }),
+        })
+        .collect();
+    store
+        .put_tree(&project, &big_tree_id, &repeated_entries)
+        .await
+        .unwrap();
+
+    let err = svc
+        .read_tree(Request::new(ReadTreeRequest {
+            project_id: project.clone(),
+            tree_id: hex::encode(&big_tree_id),
+            path: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+
+    // Distinct large symlinks (>32) must also fail fast with ResourceExhausted during incremental
+    // prefetch and short-circuit before fetching every symlink.
+    let meta = Arc::new(GatedWalkMeta::new());
+    let counted_store = Arc::new(CompositeStore::new(
+        meta.clone(),
+        Arc::new(MemoryBlobStore::new()),
+    ));
+    let counted_index_dir = tempfile::tempdir().unwrap();
+    let counted_svc = JjServerWorkspacesService::new(
+        AuthorizedStoreFactory::new(counted_store.clone()),
+        ServerMetrics::new(),
+        WorkspacesConfig {
+            index_dir: Some(counted_index_dir.path().to_path_buf()),
+            max_message_bytes: 10_000,
+            ..WorkspacesConfig::default()
+        },
+    );
+    let distinct_project = unique("proj-rt-distinct-sym-cap");
+    counted_store
+        .register_project(&distinct_project, None)
+        .await
+        .unwrap();
+
+    const NUM_DISTINCT_SYMLINKS: usize = 80;
+    let mut distinct_entries = Vec::with_capacity(NUM_DISTINCT_SYMLINKS);
+    for i in 0..NUM_DISTINCT_SYMLINKS {
+        let distinct_target = format!("target-{i:04}-{}", "z".repeat(1024));
+        let distinct_sym_id = try_compute_git_blob_hash(distinct_target.as_bytes()).unwrap();
+        counted_store
+            .put_symlink(&distinct_project, &distinct_sym_id, &distinct_target)
+            .await
+            .unwrap();
+        distinct_entries.push(TreeEntry {
+            name: format!("sym-{i:02}"),
+            value: Some(TreeValue {
+                value: Some(tree_value::Value::SymlinkId(distinct_sym_id)),
+            }),
+        });
+    }
+    let distinct_tree_id = vec![0x63; jj_server_common::TREE_ID_LENGTH];
+    counted_store
+        .put_tree(&distinct_project, &distinct_tree_id, &distinct_entries)
+        .await
+        .unwrap();
+
+    meta.symlink_fetches
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    let distinct_err = counted_svc
+        .read_tree(Request::new(ReadTreeRequest {
+            project_id: distinct_project,
+            tree_id: hex::encode(&distinct_tree_id),
+            path: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(distinct_err.code(), Code::ResourceExhausted);
+    let fetches = meta
+        .symlink_fetches
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        fetches > 0 && fetches < NUM_DISTINCT_SYMLINKS,
+        "expected incremental symlink prefetch to short-circuit before all {NUM_DISTINCT_SYMLINKS} fetches, got {fetches}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_scoped_caller_without_scope_rejected_on_read_rpcs() {
+    use jj_server_common::v1::{ReadBlobRequest, ReadTreeRequest};
+
+    let h = harness(Arc::new(CompositeStore::in_memory()));
+    let project = unique("proj-missing-scope");
+    h.store.register_project(&project, None).await.unwrap();
+
+    let commit_identity = CallerIdentity {
+        subject: "bot".into(),
+        actor_uid: None,
+        actor_name: None,
+        atespace: None,
+        is_worker_for_actor: true,
+        kind: CallerKind::CommitScoped,
+    };
+
+    let mut tree_req = Request::new(ReadTreeRequest {
+        project_id: project.clone(),
+        tree_id: jj_server_common::EMPTY_TREE_ID_HEX.to_string(),
+        path: None,
+    });
+    tree_req.extensions_mut().insert(commit_identity.clone());
+    assert_eq!(
+        h.svc.read_tree(tree_req).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+
+    let mut blob_req = Request::new(ReadBlobRequest {
+        project_id: project.clone(),
+        object_id: "aa".repeat(jj_server_common::FILE_ID_LENGTH),
+        offset: 0,
+        length: 0,
+        path: None,
+    });
+    blob_req.extensions_mut().insert(commit_identity.clone());
+    assert_eq!(
+        h.svc.read_blob(blob_req).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+
+    let mut checkout_req = Request::new(CheckoutRequest {
+        project_id: project,
+        repo_id: String::new(),
+        from_tree_id: String::new(),
+        to_commit_id: hex::encode(jj_server_common::ROOT_COMMIT_ID_BYTES),
+    });
+    checkout_req.extensions_mut().insert(commit_identity);
+    assert_eq!(
+        h.svc.checkout(checkout_req).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+}

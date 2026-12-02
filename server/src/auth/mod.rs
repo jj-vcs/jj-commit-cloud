@@ -556,6 +556,8 @@ pub fn is_read_only_grpc_path(path: &str) -> bool {
             | "/jj_server.workspace.WorkspaceService/CheckWorkingCopyChanges"
             | "/jj_server.v1.Workspaces/Query"
             | "/jj_server.v1.Workspaces/Checkout"
+            | "/jj_server.v1.Workspaces/ReadTree"
+            | "/jj_server.v1.Workspaces/ReadBlob"
             | "/jj_server.v1.Admin/GetStats"
     )
 }

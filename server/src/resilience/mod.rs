@@ -53,8 +53,8 @@ pub const MAX_GRPC_ERROR_MESSAGE_BYTES: usize = 2048;
 /// Default server-side deadline in seconds for unary gRPC RPCs (`0` disables).
 pub const DEFAULT_RPC_TIMEOUT_SECS: u64 = 60;
 
-/// Default server-side deadline in seconds for large streaming gRPC RPCs (`ReadFile` and
-/// `WriteFileStream`; `0` disables).
+/// Default server-side deadline in seconds for large streaming gRPC RPCs (`ReadFile`,
+/// `WriteFileStream`, and `ReadBlob`; `0` disables).
 pub const DEFAULT_STREAM_RPC_TIMEOUT_SECS: u64 = 600;
 
 /// Correlation ID HTTP/2 metadata header accepted (when valid) or generated per gRPC request.
@@ -66,9 +66,10 @@ const MAX_REQUEST_ID_BYTES: usize = 128;
 const TRUNCATION_SUFFIX: &str = "...";
 const GRPC_MESSAGE_HEADER: &str = "grpc-message";
 const GRPC_TIMEOUT_HEADER: &str = "grpc-timeout";
-const STREAMING_RPC_PATHS: [&str; 2] = [
+const STREAMING_RPC_PATHS: [&str; 3] = [
     "/jj_server.backend.BackendService/ReadFile",
     "/jj_server.backend.BackendService/WriteFileStream",
+    "/jj_server.v1.Workspaces/ReadBlob",
 ];
 // Long-lived watch streams stay open until client cancellation unless the client supplies an
 // explicit `grpc-timeout` header.

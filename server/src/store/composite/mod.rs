@@ -956,4 +956,159 @@ mod tests {
             "proj-b"
         );
     }
+
+    #[tokio::test]
+    async fn get_file_range_stream_with_size_preserves_none_at_or_past_eof() {
+        use std::sync::Mutex;
+
+        use bytes::Bytes;
+        use tokio::sync::mpsc;
+
+        use crate::store::BlobRecord;
+
+        struct RecordingBlobStore {
+            inner: Arc<MemoryBlobStore>,
+            recorded_lengths: Mutex<Vec<(u64, Option<u64>)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for RecordingBlobStore {
+            fn location_id(&self) -> &str {
+                self.inner.location_id()
+            }
+            async fn put_blob(&self, blob_id: &[u8], data: Bytes) -> StoreResult<()> {
+                self.inner.put_blob(blob_id, data).await
+            }
+            async fn get_blob(&self, blob_id: &[u8]) -> StoreResult<Option<Bytes>> {
+                self.inner.get_blob(blob_id).await
+            }
+            async fn get_blob_range_stream(
+                self: Arc<Self>,
+                record: BlobRecord,
+                offset: u64,
+                length: Option<u64>,
+            ) -> StoreResult<Option<mpsc::Receiver<StoreResult<Bytes>>>> {
+                self.recorded_lengths.lock().unwrap().push((offset, length));
+                Arc::clone(&self.inner)
+                    .get_blob_range_stream(record, offset, length)
+                    .await
+            }
+        }
+
+        let meta = Arc::new(MemoryMetadataStore::new());
+        let blobs = Arc::new(RecordingBlobStore {
+            inner: Arc::new(MemoryBlobStore::new()),
+            recorded_lengths: Mutex::new(Vec::new()),
+        });
+        let store = CompositeStore::with_config(
+            meta.clone(),
+            blobs.clone(),
+            CompositeStoreConfig {
+                inline_blob_threshold: 0,
+                ..Default::default()
+            },
+        );
+        store.register_project("proj-eof", None).await.unwrap();
+        let file_id = vec![0x42; jj_server_common::FILE_ID_LENGTH];
+        let payload = b"0123456789abcdefghij";
+        store
+            .put_file("proj-eof", &file_id, Bytes::from_static(payload))
+            .await
+            .unwrap();
+
+        // Strictly before EOF passes Some(len).
+        let (total, rx) = store
+            .get_file_range_stream_with_size("proj-eof", &file_id, 0, Some(10))
+            .await
+            .unwrap();
+        assert_eq!(total, 20);
+        assert!(rx.is_some());
+
+        // Reaching exact EOF, exceeding EOF, or overflowing u64::MAX must pass `None` so backing
+        // stores keep full-object CRC32C and oversized-blob corruption checks.
+        for (offset, max_bytes) in [
+            (0, Some(20)),
+            (5, Some(15)),
+            (5, Some(100)),
+            (5, Some(u64::MAX)),
+        ] {
+            let (total, rx) = store
+                .get_file_range_stream_with_size("proj-eof", &file_id, offset, max_bytes)
+                .await
+                .unwrap();
+            assert_eq!(total, 20);
+            let mut rx = rx.expect("non-empty tail must return a stream");
+            let mut got = Vec::new();
+            while let Some(chunk) = rx.recv().await {
+                got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, &payload[offset as usize..]);
+        }
+
+        // Empty range or offset >= total_size returns None without hitting BlobStore.
+        let (total, rx) = store
+            .get_file_range_stream_with_size("proj-eof", &file_id, 20, Some(10))
+            .await
+            .unwrap();
+        assert_eq!(total, 20);
+        assert!(rx.is_none());
+        let (total, rx) = store
+            .get_file_range_stream_with_size("proj-eof", &file_id, 5, Some(0))
+            .await
+            .unwrap();
+        assert_eq!(total, 20);
+        assert!(rx.is_none());
+
+        assert_eq!(
+            *blobs.recorded_lengths.lock().unwrap(),
+            vec![(0, Some(10)), (0, None), (5, None), (5, None), (5, None),]
+        );
+
+        // Oversized backing blob is still detected as Corruption when explicit length hits or
+        // exceeds EOF.
+        let corrupt_id = vec![0x99; jj_server_common::FILE_ID_LENGTH];
+        let mem_meta = Arc::new(MemoryMetadataStore::new());
+        let mem_blobs = Arc::new(MemoryBlobStore::new());
+        let corrupt_store = CompositeStore::with_config(
+            mem_meta.clone(),
+            mem_blobs.clone(),
+            CompositeStoreConfig {
+                inline_blob_threshold: 0,
+                ..Default::default()
+            },
+        );
+        corrupt_store
+            .register_project("proj-over", None)
+            .await
+            .unwrap();
+        mem_blobs
+            .put_blob(&corrupt_id, Bytes::from(vec![b'x'; 30]))
+            .await
+            .unwrap();
+        mem_meta
+            .put_blob_record(
+                "proj-over",
+                &BlobRecord {
+                    blob_id: corrupt_id.clone(),
+                    content_size: 20,
+                    inline_content: None,
+                    primary_location: Some("memory://default".to_string()),
+                    replicated_locations: vec!["memory://default".to_string()],
+                },
+            )
+            .await
+            .unwrap();
+
+        for (offset, max_bytes) in [(0, Some(20)), (0, Some(25)), (5, Some(15)), (5, Some(100))] {
+            let err = corrupt_store
+                .get_file_range_stream_with_size("proj-over", &corrupt_id, offset, max_bytes)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::Corruption(_)),
+                "offset={offset} max_bytes={max_bytes:?} expected Corruption, got {err:?}"
+            );
+            assert_eq!(tonic::Status::from(err).code(), tonic::Code::DataLoss);
+        }
+    }
 }
