@@ -28,9 +28,10 @@
 //! `x-request-id` correlation, and client/server-default deadline propagation) outside
 //! [`MetricsLayer`] and [`ServerAuthLayer`] (static Bearer tokens, OIDC JWT verification,
 //! Kubernetes `TokenReview`). Fails closed on empty or partial auth specs and
-//! unauthenticated non-loopback binds (unless `--allow-unauthenticated`), while keeping
-//! gRPC health probes and optional HTTP `--metrics-listen` (`/healthz`, `/statz`,
-//! `/metrics`) open for readiness and scraping.
+//! unauthenticated non-loopback `--host` and `--metrics-listen` binds (unless
+//! `--allow-unauthenticated`), while keeping gRPC health probes and HTTP `/healthz`, `/statz`,
+//! `/perfz`, and `/metrics` open for readiness and scraping (`jj_server.v1.Admin` gRPC on
+//! `--metrics-listen` uses the server auth layer and the same 64 KiB HTTP/2 header limit).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -45,14 +46,17 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use jj_server::auth::{
     AuthorizedStoreFactory, BearerAuthInterceptor, CommitTokenAuthority,
     DEFAULT_COMMIT_TOKEN_TTL_SECONDS, K8sTokenReviewConfig, MAX_COMMIT_TOKEN_TTL_SECONDS,
-    OidcAuthConfig, ProjectAccessPolicy, ServerAuthConfig, ServerAuthLayer, load_tokens_from_file,
-    resolve_listen_addrs, scrub_tokens,
+    OidcAuthConfig, ProjectAccessPolicy, ServerAuthConfig, ServerAuthLayer,
+    enforce_bind_auth_policy, load_tokens_from_file, resolve_listen_addrs, scrub_tokens,
 };
 use jj_server::backend::{
     DEFAULT_STREAM_SPILL_BUDGET_BYTES, DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
     JjServerBackendService, MAX_STREAM_FILE_BYTES,
 };
-use jj_server::metrics::{MetricsLayer, ServerMetrics, bind_and_serve_metrics};
+use jj_server::metrics::{
+    GRPC_HTTP2_MAX_HEADER_LIST_SIZE, Http2GrpcOnlyLayer, MetricsLayer, ServerMetrics,
+    bind_and_serve_metrics_with_router,
+};
 use jj_server::op_store::JjServerOpStoreService;
 use jj_server::reconcile_op_heads::ReconcileKillSwitch;
 use jj_server::resilience::{
@@ -411,8 +415,8 @@ struct Args {
     #[arg(long = "auth-token-file", env = "JJ_SERVER_AUTH_TOKEN_FILE")]
     auth_token_file: Option<std::path::PathBuf>,
 
-    /// Allow binding to a non-loopback `--host` without authentication (for example
-    /// behind Cloud Run IAM, Identity-Aware Proxy, or an isolated container network)
+    /// Allow binding to a non-loopback `--host` or `--metrics-listen` without authentication
+    /// (for example behind Cloud Run IAM, Identity-Aware Proxy, or an isolated container network)
     #[arg(long, env = "JJ_SERVER_ALLOW_UNAUTHENTICATED")]
     allow_unauthenticated: bool,
 
@@ -522,8 +526,10 @@ struct Args {
     #[arg(long = "project-sa-allowlist", env = "JJ_SERVER_PROJECT_SA_ALLOWLIST")]
     project_sa_allowlist: Option<String>,
 
-    /// Optional HTTP listen address for unauthenticated observability endpoints
-    /// (`/healthz`, `/statz`, `/perfz`, `/metrics`, plus loopback-only `POST /perfz/reset`),
+    /// Optional HTTP/h2c listen address for unauthenticated observability endpoints
+    /// (`/healthz`, `/statz`, `/perfz`, `/metrics`, plus loopback-only `POST /perfz/reset`)
+    /// and authenticated `jj_server.v1.Admin` gRPC (64 KiB HTTP/2 header limit matching the main
+    /// gRPC port; non-loopback binds fail closed without auth unless `--allow-unauthenticated`),
     /// e.g. `127.0.0.1:9090` (disabled when unset or blank)
     #[arg(long, env = "METRICS_LISTEN")]
     metrics_listen: Option<String>,
@@ -675,6 +681,21 @@ fn is_storage_emulator_env_endpoint(
 /// retries enabled on the inner client preserves a single retry owner.
 fn should_disable_primary_read_retries(has_distinct_peer: bool, replication_retry_ms: u64) -> bool {
     has_distinct_peer || replication_retry_ms > 0
+}
+
+/// Refuses to bind `--metrics-listen` to a non-loopback interface without authentication unless
+/// `--allow-unauthenticated` is set, because `--metrics-listen` also serves `jj_server.v1.Admin`
+/// gRPC (`RegisterProject`, `DeleteRepository`, `MirrorTree`, `GetStats`).
+fn enforce_metrics_listen_auth_policy(
+    metrics_listen_addr: Option<std::net::SocketAddr>,
+    auth_enabled: bool,
+    allow_unauthenticated: bool,
+) -> Result<(), String> {
+    let Some(addr) = metrics_listen_addr else {
+        return Ok(());
+    };
+    enforce_bind_auth_policy(&addr.ip().to_string(), auth_enabled, allow_unauthenticated)
+        .map_err(|err| format!("--metrics-listen '{addr}' serves jj_server.v1.Admin gRPC: {err}"))
 }
 
 fn parse_grpc_max_message_bytes(raw: &str) -> Result<usize, String> {
@@ -1462,13 +1483,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let enforce_actor_repo_suffix = auth_layer.enforce_actor_repo_suffix();
 
+    let strict_auth_enabled = auth_layer.is_enabled();
     let listen_addrs = resolve_listen_addrs(
         &args.host,
         args.port,
-        auth_layer.is_enabled(),
+        strict_auth_enabled,
         args.allow_unauthenticated,
     )
     .await?;
+    enforce_metrics_listen_auth_policy(
+        metrics_listen_addr,
+        strict_auth_enabled,
+        args.allow_unauthenticated,
+    )?;
     if auth_layer.is_enabled() {
         let mut modes = Vec::new();
         if static_auth_enabled {
@@ -2006,46 +2033,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(listen_addrs.as_slice()).await?;
     let local_addr = listener.local_addr()?;
 
-    let (shutdown_tx, mut grpc_shutdown_rx) = tokio::sync::watch::channel(false);
-    let (bound_metrics_addr, metrics_task) = if let Some(metrics_addr) = metrics_listen_addr {
-        let mut metrics_shutdown_rx = grpc_shutdown_rx.clone();
-        let (bound, handle) = bind_and_serve_metrics(metrics_addr, metrics.clone(), async move {
-            let _ = metrics_shutdown_rx.wait_for(|&stopped| stopped).await;
-        })
-        .await?;
-        (Some(bound), Some(handle))
-    } else {
-        (None, None)
-    };
-
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        let _ = shutdown_tx.send(true);
-    });
-
-    if let Some(bound) = bound_metrics_addr {
-        if !bound.ip().is_loopback() {
-            warn!(
-                "Observability HTTP server (--metrics-listen) bound to non-loopback address {}; \
-                 /healthz, /statz, /perfz, and /metrics are unauthenticated (read-only)",
-                bound
-            );
-        }
-        info!("jj-server metrics server bound to {}", bound);
-    }
-    info!("jj-server listening on {}", local_addr);
-
-    // `Server::builder().tcp_nodelay(true)` is ignored by `serve_with_incoming_shutdown`,
-    // so enable TCP_NODELAY directly on every accepted socket to avoid 40ms delayed-ACK
-    // stalls on short-lived CLI connections.
-    let incoming = tokio_stream::StreamExt::map(
-        tokio_stream::wrappers::TcpListenerStream::new(listener),
-        |res| {
-            res.inspect(|stream| {
-                let _ = stream.set_nodelay(true);
-            })
-        },
-    );
     let authorizer = AuthorizedStoreFactory::new(store)
         .with_actor_repo_suffix_enforcement(enforce_actor_repo_suffix)
         .with_project_access_policy(project_access_policy);
@@ -2081,6 +2068,80 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let default_stream_rpc_timeout = (args.default_stream_rpc_timeout_secs > 0)
         .then(|| Duration::from_secs(args.default_stream_rpc_timeout_secs));
 
+    // Cap Admin control-plane RPC payloads at 4 MiB while still honoring tighter --grpc-max-message-bytes.
+    let admin_max_message_bytes = grpc_max_message_bytes.min(4 * 1024 * 1024);
+
+    let (shutdown_tx, mut grpc_shutdown_rx) = tokio::sync::watch::channel(false);
+    let (bound_metrics_addr, metrics_task) = if let Some(metrics_addr) = metrics_listen_addr {
+        let mut metrics_shutdown_rx = grpc_shutdown_rx.clone();
+        // Also serve authenticated `jj_server.v1.Admin` gRPC on the metrics/admin listener so
+        // callers targeting the admin port share the HTTP/1.1 + h2c listener with `/healthz`,
+        // `/statz`, `/perfz`, and `/metrics`. `Http2GrpcOnlyLayer` rejects HTTP/1.1, non-POST,
+        // and non-gRPC requests before auth, metrics, or handler dispatch.
+        let admin_grpc = tower::ServiceBuilder::new()
+            .map_response(|res: http::Response<_>| res.map(axum::body::Body::new))
+            .layer(Http2GrpcOnlyLayer)
+            .layer(
+                ResilienceLayer::new(metrics.clone())
+                    .with_default_timeouts(default_rpc_timeout, default_stream_rpc_timeout),
+            )
+            .layer(MetricsLayer::new(metrics.clone()))
+            .layer(auth_layer.clone())
+            .service(
+                AdminServer::new(admin_service.clone())
+                    .max_decoding_message_size(admin_max_message_bytes)
+                    .max_encoding_message_size(admin_max_message_bytes),
+            );
+        let admin_router =
+            axum::Router::new().route_service("/jj_server.v1.Admin/*rest", admin_grpc);
+        let (bound, handle) = bind_and_serve_metrics_with_router(
+            metrics_addr,
+            metrics.clone(),
+            Some(admin_router),
+            async move {
+                let _ = metrics_shutdown_rx.wait_for(|&stopped| stopped).await;
+            },
+        )
+        .await?;
+        (Some(bound), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    if let Some(bound) = bound_metrics_addr {
+        if !bound.ip().is_loopback() {
+            let admin_auth_status = if strict_auth_enabled {
+                "jj_server.v1.Admin gRPC requires authentication"
+            } else {
+                "jj_server.v1.Admin gRPC is UNAUTHENTICATED (--allow-unauthenticated)"
+            };
+            warn!(
+                "Observability/admin server (--metrics-listen) bound to non-loopback address {}; \
+                 observability endpoints /healthz, /statz, /perfz, and /metrics are unauthenticated (read-only); \
+                 {}",
+                bound, admin_auth_status
+            );
+        }
+        info!("jj-server metrics server bound to {}", bound);
+    }
+    info!("jj-server listening on {}", local_addr);
+
+    // `Server::builder().tcp_nodelay(true)` is ignored by `serve_with_incoming_shutdown`,
+    // so enable TCP_NODELAY directly on every accepted socket to avoid 40ms delayed-ACK
+    // stalls on short-lived CLI connections.
+    let incoming = tokio_stream::StreamExt::map(
+        tokio_stream::wrappers::TcpListenerStream::new(listener),
+        |res| {
+            res.inspect(|stream| {
+                let _ = stream.set_nodelay(true);
+            })
+        },
+    );
     // Layer ordering (outermost -> innermost):
     // 1. `ResilienceLayer`: catches panics across metrics, auth, and handlers, attaches
     //    `x-request-id` correlation spans/headers, enforces server default and client
@@ -2093,7 +2154,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // 3. `ServerAuthLayer`: validates credentials and injects `CallerIdentity` before services.
     Server::builder()
         .tcp_nodelay(true)
-        .http2_max_header_list_size(64 * 1024)
+        .http2_max_header_list_size(GRPC_HTTP2_MAX_HEADER_LIST_SIZE)
         .layer(
             ResilienceLayer::new(metrics.clone())
                 .with_default_timeouts(default_rpc_timeout, default_stream_rpc_timeout),
@@ -2121,7 +2182,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .max_decoding_message_size(grpc_max_message_bytes)
                 .max_encoding_message_size(grpc_max_message_bytes),
         )
-        .add_service(AdminServer::new(admin_service))
+        .add_service(
+            AdminServer::new(admin_service)
+                .max_decoding_message_size(admin_max_message_bytes)
+                .max_encoding_message_size(admin_max_message_bytes),
+        )
         .serve_with_incoming_shutdown(incoming, async move {
             let _ = grpc_shutdown_rx.wait_for(|&stopped| stopped).await;
         })
@@ -3764,5 +3829,25 @@ mod tests {
         assert!(policy.is_service_account_allowed("proj-a", "system:serviceaccount:ns1:sa1"));
         assert!(!policy.is_service_account_allowed("proj-b", "system:serviceaccount:ns1:sa1"));
         assert!(policy.is_service_account_allowed("proj-b", "system:serviceaccount:sys:admin"));
+    }
+
+    #[test]
+    fn test_enforce_metrics_listen_auth_policy() {
+        assert!(enforce_metrics_listen_auth_policy(None, false, false).is_ok());
+
+        for loopback in ["127.0.0.1:0", "127.0.1.1:50052", "[::1]:50052"] {
+            let addr: std::net::SocketAddr = loopback.parse().unwrap();
+            assert!(enforce_metrics_listen_auth_policy(Some(addr), false, false).is_ok());
+        }
+
+        for remote in ["0.0.0.0:0", "0.0.0.0:50052", "[::]:50052", "10.0.0.5:50052"] {
+            let addr: std::net::SocketAddr = remote.parse().unwrap();
+            let err = enforce_metrics_listen_auth_policy(Some(addr), false, false)
+                .expect_err("non-loopback --metrics-listen without auth must fail closed");
+            assert!(err.contains("--metrics-listen"));
+            assert!(err.contains("jj_server.v1.Admin"));
+            assert!(enforce_metrics_listen_auth_policy(Some(addr), true, false).is_ok());
+            assert!(enforce_metrics_listen_auth_policy(Some(addr), false, true).is_ok());
+        }
     }
 }

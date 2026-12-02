@@ -202,7 +202,7 @@ Read-only `worker-for-actor` credentials are limited to read RPCs. Enabling `--a
 
 Stateless jj-server replicas scale horizontally in front of shared storage. They batch tree dependency checks into constant query rounds, stream large files in 64 KiB chunks, and sync client commit indexes incrementally from persisted watermarks instead of rescanning full history.
 
-Enabling `--metrics-listen` (`METRICS_LISTEN`) starts an unauthenticated HTTP listener ([server/src/metrics.rs](../server/src/metrics.rs)) serving `/healthz`, JSON `/statz`, and Prometheus `/metrics` (`jj_server_*`). The `/statz` endpoint reports cumulative commits, trailing 10-second commit rate, active workspaces, rolling RPC p50 and p95 latency, database transaction retries, reconciliation counts, and blob cache hits and misses.
+Enabling `--metrics-listen` (`METRICS_LISTEN`) starts an HTTP/h2c listener ([server/src/metrics.rs](../server/src/metrics.rs)) serving unauthenticated `/healthz`, JSON `/statz`, `/perfz` (plus loopback-only `POST /perfz/reset`), and Prometheus `/metrics` (`jj_server_*`) alongside authenticated `jj_server.v1.Admin` gRPC (failing closed on non-loopback binds without auth unless `--allow-unauthenticated` is set). The `/statz` endpoint reports cumulative commits, trailing 10-second commit rate, active workspaces, rolling RPC p50 and p95 latency, database transaction retries, reconciliation counts, and blob cache hits and misses.
 
 ### Testability
 

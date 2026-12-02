@@ -334,14 +334,14 @@ jj-server \
   --s3-endpoint=https://minio.internal:9000
 ```
 
-Binding jj-server to a non-loopback `--host` (such as `0.0.0.0`) fails closed at startup unless one of the following modes is configured:
+Binding jj-server to a non-loopback `--host` or `--metrics-listen` address (such as `0.0.0.0`) fails closed at startup unless one of the following modes is configured:
 
 * **Static Bearer Tokens:** Pass `--auth-token-file` (`JJ_SERVER_AUTH_TOKEN_FILE`), which keeps secrets out of process arguments, or `--auth-token` (`JJ_SERVER_AUTH_TOKEN`).
 * **OIDC JWT Validation:** Pass `--auth-oidc-issuer` (`JJ_SERVER_AUTH_OIDC_ISSUER`) and `--auth-oidc-audience` (`JJ_SERVER_AUTH_OIDC_AUDIENCE`), with optional `--auth-oidc-jwks-uri`, `--auth-oidc-ca-cert`, and `--auth-enforce-actor-repo-suffix`.
 * **Kubernetes `TokenReview`:** Pass `--auth-k8s-tokenreview-url` (`JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL`) and `--auth-k8s-tokenreview-aud` (`JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD`), with optional `--auth-k8s-ca-cert` and `--auth-k8s-sa-token-file`.
 * **Explicit Unauthenticated Mode:** Set `--allow-unauthenticated` (`JJ_SERVER_ALLOW_UNAUTHENTICATED=true`) behind an authenticating proxy such as Cloud Run IAM or an isolated container network.
 
-Clients authenticate by setting `JJ_SERVER_CLIENT_AUTH_TOKEN`. gRPC health probes and optional HTTP observability endpoints (`--metrics-listen` / `METRICS_LISTEN` serving `/healthz`, `/statz`, and Prometheus `/metrics`) stay open for probes and scrapers.
+Clients authenticate by setting `JJ_SERVER_CLIENT_AUTH_TOKEN`. gRPC health probes and the observability endpoints on `--metrics-listen` (`METRICS_LISTEN`: `/healthz`, `/statz`, `/perfz`, and Prometheus `/metrics`, plus loopback-only `POST /perfz/reset`) stay open for probes and scrapers, while `jj_server.v1.Admin` gRPC on `--metrics-listen` uses the server authentication layer. When `--allow-unauthenticated` is set, `jj_server.v1.Admin` on `--metrics-listen` also runs without authentication, so isolate `--metrics-listen` behind the same authenticating proxy or a strict network policy.
 
 ## Self-Hosted PostgreSQL, S3-Compatible Storage, and Multi-Agent GKE Profiles
 
