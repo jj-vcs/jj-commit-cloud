@@ -17,9 +17,11 @@
 //! # Authority and Crash-Safety Ordering
 //! File payloads stream through `WriteFileStream` in 64 KiB chunks (`FILE_STREAM_CHUNK_SIZE`)
 //! and symlink targets persist via `WriteSymlink` before referencing `Tree` and `Commit`
-//! records are uploaded. Repository attachment (`init_in_project` with `create = false`)
-//! validates remote `repo_id` registration (and optional `project_id` binding) before
-//! writing `.jj/repo/store/config.toml`.
+//! records are uploaded. When a [`WriteBatcher`] is attached, small files (up to 1 MiB),
+//! symlinks, trees, and commits stage in memory and flush synchronously before operation
+//! publish (`BatchWrite` / `WriteFiles`). Repository attachment (`init_in_project` with
+//! `create = false`) validates remote `repo_id` registration (and optional `project_id`
+//! binding) before writing `.jj/repo/store/config.toml`.
 //!
 //! # Concurrency and Merge Invariants
 //! All `Backend` writes are immutable, content-addressed, and safe under concurrent
@@ -39,6 +41,7 @@
 use std::fmt::Debug;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
@@ -50,6 +53,7 @@ use jj_lib::object_id::ObjectId;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 
 use crate::util::{JjServerConfig, run_async, run_on_tokio};
+use crate::write_batcher::WriteBatcher;
 
 pub(crate) mod codec;
 mod streaming;
@@ -67,6 +71,7 @@ pub struct JjServerBackend {
     repo_id: String,
     project_id: String,
     prefer_unary_write_file: AtomicBool,
+    batcher: Option<Arc<WriteBatcher>>,
     root_commit_id: CommitId,
     root_change_id: ChangeId,
     empty_tree_id: TreeId,
@@ -209,6 +214,7 @@ impl JjServerBackend {
             repo_id,
             project_id,
             prefer_unary_write_file: AtomicBool::new(false),
+            batcher: None,
             root_commit_id,
             root_change_id,
             empty_tree_id,
@@ -225,10 +231,16 @@ impl JjServerBackend {
             repo_id: config.repo_id,
             project_id,
             prefer_unary_write_file: AtomicBool::new(false),
+            batcher: None,
             root_commit_id,
             root_change_id,
             empty_tree_id,
         }
+    }
+
+    pub fn with_write_batcher(mut self, batcher: Arc<WriteBatcher>) -> Self {
+        self.batcher = Some(batcher);
+        self
     }
 
     pub fn load(store_path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -342,6 +354,12 @@ impl Backend for JjServerBackend {
             ));
         }
 
+        if let Some(batcher) = &self.batcher
+            && let Some(staged) = batcher.get_staged_commit(id.as_bytes())
+        {
+            return codec::verified_commit_from_proto(id, staged);
+        }
+
         let server_url = self.server_url.clone();
         let project_id = self.project_id.clone();
         let commit_id_bytes = id.to_bytes().to_vec();
@@ -398,7 +416,16 @@ impl Backend for JjServerBackend {
         }
 
         apply_commit_signing(&mut commit, sign_with)?;
-        let proto_commit = commit_to_proto(&commit);
+        let mut proto_commit = commit_to_proto(&commit);
+        if let Some(batcher) = &self.batcher {
+            let commit_id_bytes = codec::compute_git_commit_hash(&proto_commit)?;
+            proto_commit.commit_id = commit_id_bytes.clone();
+            batcher
+                .stage_commit_or_flush(commit_id_bytes.clone(), proto_commit)
+                .await
+                .map_err(BackendError::Other)?;
+            return Ok((CommitId::from_bytes(&commit_id_bytes), commit));
+        }
         let server_url = self.server_url.clone();
         let project_id = self.project_id.clone();
 

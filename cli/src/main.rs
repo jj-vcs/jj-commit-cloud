@@ -101,11 +101,20 @@ async fn run_custom_command(
 
 fn main() -> ExitCode {
     jj_server_lib::index_store::register_cli_commit_hints(std::env::args_os());
-    CliRunner::init()
+    let exit_code: ExitCode = CliRunner::init()
         .add_extra_config(default_jj_server_config())
         .add_store_factories(create_store_factories())
         .add_working_copy_factories(create_working_copy_factories())
         .add_subcommand(run_custom_command)
         .run()
-        .into()
+        .into();
+    if exit_code == ExitCode::SUCCESS {
+        if let Err(err) = jj_server_lib::flush_all_write_batches() {
+            eprintln!("Error: failed to flush staged jj-server writes: {err}");
+            return ExitCode::FAILURE;
+        }
+    } else if let Err(err) = jj_server_lib::flush_all_staged_operations() {
+        eprintln!("Error: failed to flush staged jj-server writes: {err}");
+    }
+    exit_code
 }

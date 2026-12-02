@@ -130,6 +130,14 @@ pub(crate) fn is_on_shared_runtime() -> bool {
         .is_some_and(|handle| handle.id() == shared.handle().id())
 }
 
+pub(crate) fn spawn_on_shared_runtime<Fut>(fut: Fut) -> tokio::task::JoinHandle<Fut::Output>
+where
+    Fut: Future + Send + 'static,
+    Fut::Output: Send + 'static,
+{
+    shared_runtime().spawn(fut)
+}
+
 static CHANNEL_POOL: LazyLock<Mutex<HashMap<String, Channel>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 

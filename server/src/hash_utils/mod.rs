@@ -49,15 +49,6 @@ fn sha1_object_id(id: &[u8], field: &str) -> Result<gix::hash::ObjectId, String>
     gix::hash::ObjectId::try_from(id).map_err(|e| format!("invalid {field}: {e}"))
 }
 
-fn append_length_prefixed_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
-    buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    buf.extend_from_slice(bytes);
-}
-
-fn append_length_prefixed_str(buf: &mut Vec<u8>, s: &str) {
-    append_length_prefixed_bytes(buf, s.as_bytes());
-}
-
 pub fn encode_reverse_hex(data: &[u8]) -> String {
     let encoded: Vec<u8> = data
         .iter()
@@ -642,103 +633,12 @@ pub fn compute_git_tree_hash(
 
 /// Computes a deterministic 16-byte OperationId digest over length-prefixed, sorted fields.
 pub fn hash_operation(op: &jj_server_common::op_store::Operation) -> Result<Vec<u8>, String> {
-    let mut buf = Vec::new();
-    append_length_prefixed_bytes(&mut buf, &op.view_id);
-    buf.extend_from_slice(&(op.parents.len() as u64).to_le_bytes());
-    for p in &op.parents {
-        append_length_prefixed_bytes(&mut buf, p);
-    }
-    if let Some(meta) = &op.metadata {
-        buf.push(1);
-        buf.extend_from_slice(&meta.start_time_millis.to_le_bytes());
-        buf.extend_from_slice(&meta.end_time_millis.to_le_bytes());
-        append_length_prefixed_str(&mut buf, &meta.description);
-        append_length_prefixed_str(&mut buf, &meta.hostname);
-        append_length_prefixed_str(&mut buf, &meta.username);
-        buf.push(meta.is_snapshot as u8);
-        if let Some(ws) = &meta.workspace_name {
-            buf.push(1);
-            append_length_prefixed_str(&mut buf, ws);
-        } else {
-            buf.push(0);
-        }
-        let sorted_attrs: std::collections::BTreeMap<_, _> = meta.attributes.iter().collect();
-        buf.extend_from_slice(&(sorted_attrs.len() as u64).to_le_bytes());
-        for (k, v) in sorted_attrs {
-            append_length_prefixed_str(&mut buf, k);
-            append_length_prefixed_str(&mut buf, v);
-        }
-    } else {
-        buf.push(0);
-    }
-    buf.push(op.commit_predecessors_set as u8);
-    let mut sorted_preds: Vec<_> = op.commit_predecessors.iter().collect();
-    sorted_preds.sort_by(|a, b| a.commit_id.cmp(&b.commit_id));
-    buf.extend_from_slice(&(sorted_preds.len() as u64).to_le_bytes());
-    for pred in sorted_preds {
-        append_length_prefixed_bytes(&mut buf, &pred.commit_id);
-        buf.extend_from_slice(&(pred.predecessor_ids.len() as u64).to_le_bytes());
-        for p_id in &pred.predecessor_ids {
-            append_length_prefixed_bytes(&mut buf, p_id);
-        }
-    }
-    let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &buf)
-        .map_err(|e| format!("SHA-1 digest computation error: {e}"))?;
-    Ok(hash.as_bytes()[..jj_server_common::OPERATION_ID_LENGTH].to_vec())
+    jj_server_lib::op_store::hash_operation(op)
 }
 
 /// Computes a deterministic 16-byte ViewId digest over length-prefixed, sorted fields.
 pub fn hash_view(view: &jj_server_common::op_store::View) -> Result<Vec<u8>, String> {
-    let mut buf = Vec::new();
-    let mut head_ids = view.head_ids.clone();
-    head_ids.sort();
-    head_ids.dedup();
-    buf.extend_from_slice(&(head_ids.len() as u64).to_le_bytes());
-    for head in &head_ids {
-        append_length_prefixed_bytes(&mut buf, head);
-    }
-
-    let sorted_wc: std::collections::BTreeMap<_, _> = view.wc_commit_ids.iter().collect();
-    buf.extend_from_slice(&(sorted_wc.len() as u64).to_le_bytes());
-    for (k, v) in sorted_wc {
-        append_length_prefixed_str(&mut buf, k);
-        append_length_prefixed_bytes(&mut buf, v);
-    }
-
-    let append_ref_target = |buf: &mut Vec<u8>, target: &jj_server_common::op_store::RefTarget| {
-        buf.extend_from_slice(&(target.removes.len() as u64).to_le_bytes());
-        for term in &target.removes {
-            append_length_prefixed_bytes(buf, &term.commit_id);
-        }
-        buf.extend_from_slice(&(target.adds.len() as u64).to_le_bytes());
-        for term in &target.adds {
-            append_length_prefixed_bytes(buf, &term.commit_id);
-        }
-    };
-
-    let sorted_bookmarks: std::collections::BTreeMap<_, _> = view.local_bookmarks.iter().collect();
-    buf.extend_from_slice(&(sorted_bookmarks.len() as u64).to_le_bytes());
-    for (name, target) in sorted_bookmarks {
-        append_length_prefixed_str(&mut buf, name);
-        append_ref_target(&mut buf, target);
-    }
-
-    let sorted_remotes: std::collections::BTreeMap<_, _> = view.remote_bookmarks.iter().collect();
-    buf.extend_from_slice(&(sorted_remotes.len() as u64).to_le_bytes());
-    for (name, remote_ref) in sorted_remotes {
-        append_length_prefixed_str(&mut buf, name);
-        buf.push(remote_ref.is_tracked as u8);
-        if let Some(target) = &remote_ref.target {
-            buf.push(1);
-            append_ref_target(&mut buf, target);
-        } else {
-            buf.push(0);
-        }
-    }
-
-    let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &buf)
-        .map_err(|e| format!("SHA-1 digest computation error: {e}"))?;
-    Ok(hash.as_bytes()[..jj_server_common::VIEW_ID_LENGTH].to_vec())
+    jj_server_lib::op_store::hash_view(view)
 }
 
 #[cfg(test)]

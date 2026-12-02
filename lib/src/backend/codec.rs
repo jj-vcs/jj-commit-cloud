@@ -243,6 +243,20 @@ pub(crate) fn canonical_git_commit_bytes(
     Ok(bytes)
 }
 
+pub(crate) fn compute_git_commit_hash(
+    proto: &jj_server_common::backend::Commit,
+) -> BackendResult<Vec<u8>> {
+    let sig_override = proto
+        .secure_sig
+        .as_ref()
+        .map(|s| s.sig.as_slice())
+        .filter(|s| !s.is_empty());
+    let bytes = canonical_git_commit_bytes(proto, sig_override, true)?;
+    let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Commit, &bytes)
+        .map_err(|e| BackendError::Other(format!("SHA-1 digest error: {e}").into()))?;
+    Ok(hash.as_bytes().to_vec())
+}
+
 fn raw_signature_matches(
     sig: Option<&jj_server_common::backend::Signature>,
     raw: gix::actor::SignatureRef<'_>,

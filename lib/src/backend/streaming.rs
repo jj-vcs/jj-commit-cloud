@@ -318,6 +318,18 @@ impl JjServerBackend {
         id: &FileId,
         max_bytes: usize,
     ) -> BackendResult<Vec<u8>> {
+        if let Some(batcher) = &self.batcher
+            && let Some(staged) = batcher.get_staged_file(id.as_bytes())
+        {
+            if staged.len() > max_bytes {
+                return Err(BackendError::Other(
+                    format!("ReadFile exceeded maximum allowed size of {max_bytes} bytes").into(),
+                ));
+            }
+            verify_git_blob_digest(&staged, id.as_bytes(), "ReadFile")?;
+            return Ok(staged.to_vec());
+        }
+
         let server_url = self.server_url.clone();
         let project_id = self.project_id.clone();
         let file_id_bytes = id.to_bytes().to_vec();
@@ -431,10 +443,25 @@ impl JjServerBackend {
             raw_bytes.extend_from_slice(&scratch[..n]);
         }
         let raw_bytes = bytes::Bytes::from(raw_bytes);
+        let path_str = optional_repo_path_hint(path);
+
+        if let Some(batcher) = &self.batcher
+            && raw_bytes.len() <= crate::write_batcher::INLINE_BATCH_FILE_MAX_BYTES
+        {
+            let file_id =
+                gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &raw_bytes)
+                    .map_err(|e| BackendError::Other(format!("SHA-1 digest error: {e}").into()))?
+                    .as_bytes()
+                    .to_vec();
+            batcher
+                .stage_file_or_flush(file_id.clone(), path_str, raw_bytes)
+                .await
+                .map_err(BackendError::Other)?;
+            return Ok(FileId::from_bytes(&file_id));
+        }
 
         let server_url = self.server_url.clone();
         let project_id = self.project_id.clone();
-        let path_str = optional_repo_path_hint(path);
         let try_unary_first = self.prefer_unary_write_file.load(Ordering::Relaxed);
 
         let (file_id_bytes, switched_to_unary) = run_on_tokio(async move {
@@ -495,6 +522,13 @@ impl JjServerBackend {
         path: &RepoPath,
         id: &SymlinkId,
     ) -> BackendResult<String> {
+        if let Some(batcher) = &self.batcher
+            && let Some(staged) = batcher.get_staged_symlink(id.as_bytes())
+        {
+            verify_git_blob_digest(staged.as_bytes(), id.as_bytes(), "ReadSymlink")?;
+            return Ok(staged);
+        }
+
         let server_url = self.server_url.clone();
         let project_id = self.project_id.clone();
         let symlink_id_bytes = id.to_bytes().to_vec();
@@ -550,10 +584,31 @@ impl JjServerBackend {
         path: &RepoPath,
         target: &str,
     ) -> BackendResult<SymlinkId> {
+        let path_str = optional_repo_path_hint(path);
+        if let Some(batcher) = &self.batcher {
+            if target.as_bytes().contains(&0) {
+                return Err(BackendError::Other(
+                    "symlink target must not contain NUL bytes".into(),
+                ));
+            }
+            let symlink_id = gix::objs::compute_hash(
+                gix::hash::Kind::Sha1,
+                gix::objs::Kind::Blob,
+                target.as_bytes(),
+            )
+            .map_err(|e| BackendError::Other(format!("SHA-1 digest error: {e}").into()))?
+            .as_bytes()
+            .to_vec();
+            batcher
+                .stage_symlink_or_flush(symlink_id.clone(), path_str, target.to_string())
+                .await
+                .map_err(BackendError::Other)?;
+            return Ok(SymlinkId::from_bytes(&symlink_id));
+        }
+
         let server_url = self.server_url.clone();
         let project_id = self.project_id.clone();
         let target_owned = target.to_string();
-        let path_str = optional_repo_path_hint(path);
 
         let symlink_id_bytes = run_on_tokio(async move {
             let mut client = crate::util::connect_backend_client(server_url).await?;
@@ -586,6 +641,14 @@ impl JjServerBackend {
     ) -> BackendResult<Tree> {
         if *id == self.empty_tree_id {
             return Ok(Tree::from_sorted_entries(vec![]));
+        }
+
+        if let Some(batcher) = &self.batcher
+            && let Some(staged_entries) = batcher.get_staged_tree(id.as_bytes())
+        {
+            let tree = tree_from_proto_entries(staged_entries)?;
+            verify_git_tree_digest(&tree, id)?;
+            return Ok(tree);
         }
 
         let server_url = self.server_url.clone();
@@ -681,10 +744,19 @@ impl JjServerBackend {
         let proto_entries: Result<Vec<_>, _> =
             tree.entries().map(|e| tree_entry_to_proto(&e)).collect();
         let proto_entries = proto_entries?;
+        let path_str = optional_repo_path_hint(path);
+
+        if let Some(batcher) = &self.batcher {
+            let tree_id = compute_git_tree_hash(tree)?.as_bytes().to_vec();
+            batcher
+                .stage_tree_or_flush(tree_id.clone(), path_str, proto_entries)
+                .await
+                .map_err(BackendError::Other)?;
+            return Ok(TreeId::from_bytes(&tree_id));
+        }
 
         let server_url = self.server_url.clone();
         let project_id = self.project_id.clone();
-        let path_str = optional_repo_path_hint(path);
 
         let tree_id_bytes = run_on_tokio(async move {
             let mut client = crate::util::connect_backend_client(server_url).await?;
