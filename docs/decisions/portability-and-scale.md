@@ -96,7 +96,7 @@ flowchart TD
     end
 
     subgraph Server["Multi-Backend jj-server<br/>(Milestone 1 Target)"]
-        Edge("Fail-Closed Auth + gRPC Services<br/>+ M1 /healthz, /statz, /metrics"):::server
+        Edge("Fail-Closed Auth + gRPC Services<br/>+ M1 /healthz, /statz, /perfz, /metrics"):::server
         Comp("M1 CompositeStore<br/>Write-Before-Publish + Spill Budgets"):::core
         Edge --> Comp
     end
@@ -135,7 +135,7 @@ Past 1,000 concurrent agents, deployments face ID hotspots, cross-repo indexing 
 
 **Soft delete and garbage collection (planned).** Repository deletion starts as a soft delete with a bounded recovery hold after reference verification, then rate-capped, version-checked physical erasure (see [Hierarchy](hierarchy.md)). Plain row-deletion TTLs belong only on ephemeral auxiliary tables, never on `Operations` or core history tables, where blind expiry deletes live heads of idle repositories or breaks `jj undo`. Any future collector must reclaim core history by reachability, using a grace window longer than the maximum staged write or a reachability re-check inside the write transaction so lock-free write validation never races with deletion.
 
-**Observability, auth, and service scope.** On `main`, auth fails closed on empty or partial configs, blocks unauthenticated non-loopback binds unless `--allow-unauthenticated` is passed, and restricts `worker-for-actor` credentials to read-only RPCs. The server instruments non-health gRPC calls with lock-free counters, Prometheus histograms, and *O*(1)-memory latency rings on `/healthz`, `/statz`, and `/metrics` via `--metrics-listen` (warning on unauthenticated non-loopback binds). Production manifests exclude `--allow-unauthenticated`, placeholder tokens, `synchronous_commit=off`, and unsized `POSTGRES_MAX_CONNS` pools exceeding `max_connections`. Core crates stay scoped to VCS storage, wire contracts, caching, observability, and base manifests. Remote build execution, build-cache mirroring, provenance databases, workflow operators, and web consoles deploy outside core crates.
+**Observability, auth, and service scope.** On `main`, auth fails closed on empty or partial configs, blocks unauthenticated non-loopback binds unless `--allow-unauthenticated` is passed, and restricts `worker-for-actor` credentials to read-only RPCs. The server instruments non-health gRPC calls with lock-free counters, Prometheus histograms, and *O*(1)-memory latency rings on `/healthz`, `/statz`, `/perfz`, and `/metrics` via `--metrics-listen` (which also serves authenticated `jj_server.v1.Admin` gRPC and fails closed on unauthenticated non-loopback binds unless `--allow-unauthenticated` is set). Production manifests exclude `--allow-unauthenticated`, placeholder tokens, `synchronous_commit=off`, and unsized `POSTGRES_MAX_CONNS` pools exceeding `max_connections`. Core crates stay scoped to VCS storage, wire contracts, caching, observability, and base manifests. Remote build execution, build-cache mirroring, provenance databases, workflow operators, and web consoles deploy outside core crates.
 
 ## Considered Options and Trade-Offs
 
@@ -154,7 +154,7 @@ Past 1,000 concurrent agents, deployments face ID hotspots, cross-repo indexing 
 
 * Storage backends: All drivers compile into jj-server with no Cargo storage feature flags: Cloud Spanner, Spanner Omni, Spanner Emulator, PostgreSQL 17 (`deadpool-postgres`, `tokio-postgres`, `rustls`), WAL-mode SQLite (8-reader pool), in-memory, Cloud Storage, SigV4 S3 (redirects disabled), LocalFS, and `ReplicatedBlobStore`.
 * Concurrency and batching: PostgreSQL `READ COMMITTED` narrow locks, `REPEATABLE READ` commit-sync reads, advisory locks, and 5-attempt `40001`/`40P01` retries. Spanner interleaving, serializable read-write `Ready = FALSE` tree staging above 4,000 entries or 8 MiB (unproven), and 5,000-row delete batches.
-* Blobs, swarms, auth, and metrics: 64 KiB framing, 4/256 MiB RAM and 1 GiB upload spill budgets (plus a separate 1 GiB spill budget for async write fan-out in `--spill-dir`) with a 512 MiB per-stream cap, byte-range reads, mountless direct CLI gRPC, optional jj-server-daemon L1/L2 cache, `jj-server.sync-project-commits = false`, fail-closed Bearer/OIDC/TokenReview auth, and `/healthz`, `/statz`, `/metrics`.
+* Blobs, swarms, auth, and metrics: 64 KiB framing, 4/256 MiB RAM and 1 GiB upload spill budgets (plus a separate 1 GiB spill budget for async write fan-out in `--spill-dir`) with a 512 MiB per-stream cap, byte-range reads, mountless direct CLI gRPC, optional jj-server-daemon L1/L2 cache, `jj-server.sync-project-commits = false`, fail-closed Bearer/OIDC/TokenReview auth (including non-loopback `--metrics-listen` binds serving `jj_server.v1.Admin` gRPC), and `/healthz`, `/statz`, `/perfz`, `/metrics`.
 
 ### Planned Evolution
 
@@ -182,7 +182,7 @@ Past 1,000 concurrent agents, deployments face ID hotspots, cross-repo indexing 
 * Keep Spanner mutations under the 80,000-cell ceiling with bounded tree-entry and 5,000-row delete batches.
 * Run PostgreSQL 17 on `READ COMMITTED` with `FOR NO KEY UPDATE` and `FOR KEY SHARE` parent locks, targeted `FOR UPDATE` locks, `REPEATABLE READ` watermarked commit-sync reads, and connection-releasing `40001`/`40P01` retries.
 * Keep blobs whole-file with write-once creates (`ifGenerationMatch=0`, `If-None-Match: *` with `412`/`409` handling), disabled S3 redirects, byte-range reads, 4/256 MiB RAM and 1 GiB spill budgets, and a 512 MiB per-stream upload cap.
-* Set `jj-server.sync-project-commits = false` for swarms, and serve `/healthz`, `/statz`, and `/metrics`.
+* Set `jj-server.sync-project-commits = false` for swarms, and serve `/healthz`, `/statz`, `/perfz`, and `/metrics` (with authenticated `jj_server.v1.Admin` gRPC on `--metrics-listen`).
 * Separate retryable `UNAVAILABLE` and expected-heads `ABORTED` from non-retryable `FAILED_PRECONDITION` and `RESOURCE_EXHAUSTED`, and map caller-recoverable errors to client status codes rather than `INTERNAL`.
 
 **Milestone 2+ (once daemon retries are added):**

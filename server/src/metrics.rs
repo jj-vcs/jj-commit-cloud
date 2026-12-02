@@ -13,8 +13,9 @@
 // limitations under the License.
 
 //! Server observability primitives: lock-free counters, latency histograms, Tonic
-//! instrumentation middleware, and the unauthenticated HTTP `/healthz`, `/statz`, `/perfz`
-//! (with loopback-only `POST /perfz/reset`), and Prometheus `/metrics` listener.
+//! instrumentation middleware, and the HTTP/h2c listener for unauthenticated `/healthz`,
+//! `/statz`, `/perfz` (plus loopback-only `POST /perfz/reset`), and Prometheus `/metrics`,
+//! with optional merged routes such as authenticated `jj_server.v1.Admin` gRPC.
 //!
 //! # Concurrency and Merge Invariants
 //! Counters, sliding-window commit-rate buckets, and Prometheus latency histogram buckets
@@ -27,10 +28,12 @@
 //! [`MetricsLayer`] measures authenticated gRPC calls on the five JJ Server services
 //! (`BackendService`, `OpStoreService`, `WorkspaceService`, `jj_server.v1.Workspaces`, and
 //! `jj_server.v1.Admin`), excluding `/grpc.health.v1.Health/*` probes, unknown paths, and
-//! `UNAUTHENTICATED` rejections (`grpc-status: 16`).
-//! For server-streaming RPCs (such as `ReadFile`), recorded duration reflects time-to-headers.
-//! [`bind_and_serve_metrics`] binds its TCP listener before returning so port conflicts fail
-//! server startup immediately.
+//! `UNAUTHENTICATED` rejections (`grpc-status: 16`). For server-streaming RPCs (such as
+//! `ReadFile`), recorded duration reflects time-to-headers. [`bind_and_serve_metrics`] and
+//! [`bind_and_serve_metrics_with_router`] bind their TCP listener before returning so port
+//! conflicts fail startup immediately, enable `TCP_NODELAY`, and serve HTTP/1.1 + h2c with
+//! bounded HTTP/2 streams and [`GRPC_HTTP2_MAX_HEADER_LIST_SIZE`]; wrap gRPC routes on that
+//! listener in [`Http2GrpcOnlyLayer`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -44,13 +47,18 @@ use std::time::{Duration, Instant};
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, Either};
 use serde::{Deserialize, Serialize};
 use tower::{Layer, Service};
 
 use crate::reconcile_op_heads::ReconcileKillSwitch;
 use crate::store::ReplicationStats;
 
+/// Maximum HTTP/2 header-list size (64 KiB) accepted on both the main gRPC listener and the
+/// `--metrics-listen` HTTP/h2c listener, accommodating 16 KiB auth tokens plus gRPC metadata.
+pub const GRPC_HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
+
+const METRICS_HTTP2_MAX_CONCURRENT_STREAMS: u32 = 256;
 const COMMIT_RATE_WINDOW_SECS: usize = 10;
 const COMMIT_BUCKET_COUNT_MASK: u64 = (1 << 24) - 1;
 const LATENCY_WINDOW_CAPACITY: usize = 4_096;
@@ -1020,6 +1028,125 @@ where
     }
 }
 
+/// Tower layer that restricts a gRPC route on a mixed HTTP/1.1 + h2c listener to
+/// HTTP/2 `POST` requests with an `application/grpc` (or `application/grpc+<subtype>`)
+/// `Content-Type` header.
+///
+/// Rejects non-HTTP/2 requests with `426 Upgrade Required` (`Upgrade: h2c`), non-`POST`
+/// requests with `405 Method Not Allowed` (`Allow: POST`), and non-gRPC media types with
+/// `415 Unsupported Media Type` before reaching auth, metrics, or the gRPC service.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Http2GrpcOnlyLayer;
+
+impl<S> Layer<S> for Http2GrpcOnlyLayer {
+    type Service = Http2GrpcOnlyService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        Http2GrpcOnlyService { inner }
+    }
+}
+
+/// `tower::Service` produced by [`Http2GrpcOnlyLayer`].
+#[derive(Clone, Debug)]
+pub struct Http2GrpcOnlyService<S> {
+    inner: S,
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_valid_grpc_content_type(headers: &http::HeaderMap) -> bool {
+    let mut values = headers.get_all(http::header::CONTENT_TYPE).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    let Ok(raw) = value.to_str() else {
+        return false;
+    };
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    if media_type.eq_ignore_ascii_case("application/grpc") {
+        return true;
+    }
+    const PREFIX: &[u8] = b"application/grpc+";
+    let Some((prefix, suffix)) = media_type.as_bytes().split_at_checked(PREFIX.len()) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(PREFIX)
+        && !suffix.is_empty()
+        && suffix.iter().copied().all(is_http_token_byte)
+}
+
+fn empty_http_response(
+    status: http::StatusCode,
+    header: Option<(http::header::HeaderName, http::header::HeaderValue)>,
+) -> http::Response<tonic::body::BoxBody> {
+    let mut resp = http::Response::new(tonic::body::empty_body());
+    *resp.status_mut() = status;
+    if let Some((name, value)) = header {
+        resp.headers_mut().insert(name, value);
+    }
+    resp
+}
+
+impl<S, ReqBody> Service<http::Request<ReqBody>> for Http2GrpcOnlyService<S>
+where
+    S: Service<http::Request<ReqBody>, Response = http::Response<tonic::body::BoxBody>>,
+{
+    type Response = http::Response<tonic::body::BoxBody>;
+    type Error = S::Error;
+    type Future = Either<std::future::Ready<Result<Self::Response, Self::Error>>, S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: http::Request<ReqBody>) -> Self::Future {
+        if req.version() != http::Version::HTTP_2 {
+            return Either::Left(std::future::ready(Ok(empty_http_response(
+                http::StatusCode::UPGRADE_REQUIRED,
+                Some((
+                    http::header::UPGRADE,
+                    http::header::HeaderValue::from_static("h2c"),
+                )),
+            ))));
+        }
+        if req.method() != http::Method::POST {
+            return Either::Left(std::future::ready(Ok(empty_http_response(
+                http::StatusCode::METHOD_NOT_ALLOWED,
+                Some((
+                    http::header::ALLOW,
+                    http::header::HeaderValue::from_static("POST"),
+                )),
+            ))));
+        }
+        if !is_valid_grpc_content_type(req.headers()) {
+            return Either::Left(std::future::ready(Ok(empty_http_response(
+                http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                None,
+            ))));
+        }
+        Either::Right(self.inner.call(req))
+    }
+}
+
 async fn healthz_handler() -> ([(http::header::HeaderName, &'static str); 1], &'static str) {
     (
         [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -1076,7 +1203,7 @@ pub fn metrics_router(metrics: ServerMetrics) -> Router {
     metrics_router_with_reset(metrics, false)
 }
 
-/// Binds the observability HTTP listener synchronously before spawning the Axum server task,
+/// Binds the observability HTTP/h2c listener synchronously before spawning the server task,
 /// failing fast on port-in-use errors and returning the bound address (supporting port `0`)
 /// together with the server task handle for graceful shutdown draining. Non-loopback binds stay
 /// strictly read-only (`POST /perfz/reset` is mounted only on loopback).
@@ -1088,12 +1215,45 @@ pub async fn bind_and_serve_metrics<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    bind_and_serve_metrics_with_router(addr, metrics, None, shutdown).await
+}
+
+/// Like [`bind_and_serve_metrics`], optionally merging an additional `axum::Router` (for example
+/// an authenticated gRPC `jj_server.v1.Admin` route on the same HTTP/1.1+h2c admin port).
+pub async fn bind_and_serve_metrics_with_router<F>(
+    addr: SocketAddr,
+    metrics: ServerMetrics,
+    extra_router: Option<Router>,
+    shutdown: F,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
-    let app = metrics_router_with_reset(metrics, local_addr.ip().is_loopback());
+    let mut app = metrics_router_with_reset(metrics, local_addr.ip().is_loopback());
+    if let Some(extra) = extra_router {
+        app = app.merge(extra);
+    }
+    // `Server::builder().tcp_nodelay(true)` is ignored by `serve_with_incoming_shutdown`,
+    // so enable TCP_NODELAY on every accepted socket here. Serving through Tonic with
+    // `accept_http1(true)` preserves HTTP/1.1 observability routes while matching the main
+    // gRPC listener's HTTP/2 header-list cap and bounding concurrent HTTP/2 streams.
+    let incoming = tokio_stream::StreamExt::map(
+        tokio_stream::wrappers::TcpListenerStream::new(listener),
+        |res| {
+            res.inspect(|stream| {
+                let _ = stream.set_nodelay(true);
+            })
+        },
+    );
     let handle = tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown)
+        if let Err(err) = tonic::transport::Server::builder()
+            .accept_http1(true)
+            .max_concurrent_streams(Some(METRICS_HTTP2_MAX_CONCURRENT_STREAMS))
+            .http2_max_header_list_size(GRPC_HTTP2_MAX_HEADER_LIST_SIZE)
+            .add_routes(tonic::service::Routes::from(app))
+            .serve_with_incoming_shutdown(incoming, shutdown)
             .await
         {
             tracing::warn!("Observability HTTP server exited with error: {err}");
@@ -1618,5 +1778,141 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http2_grpc_only_layer_enforces_version_method_and_content_type() {
+        use std::sync::atomic::AtomicUsize;
+        use tower::ServiceExt as _;
+
+        #[derive(Clone)]
+        struct CountingOkService(Arc<AtomicUsize>);
+
+        impl Service<http::Request<()>> for CountingOkService {
+            type Response = http::Response<tonic::body::BoxBody>;
+            type Error = std::convert::Infallible;
+            type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _req: http::Request<()>) -> Self::Future {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok(http::Response::new(tonic::body::empty_body())))
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let svc = Http2GrpcOnlyLayer.layer(CountingOkService(Arc::clone(&calls)));
+
+        // HTTP/1.1 is always rejected with 426 Upgrade Required.
+        for (method, ct) in [
+            (http::Method::POST, "application/grpc"),
+            (http::Method::POST, "text/plain"),
+            (http::Method::GET, "application/grpc"),
+        ] {
+            let req = http::Request::builder()
+                .version(http::Version::HTTP_11)
+                .method(method)
+                .uri("/jj_server.v1.Admin/RegisterProject")
+                .header(http::header::CONTENT_TYPE, ct)
+                .body(())
+                .unwrap();
+            let resp = svc.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::UPGRADE_REQUIRED);
+            assert_eq!(resp.headers().get(http::header::UPGRADE).unwrap(), "h2c");
+        }
+
+        // HTTP/2 non-POST is rejected with 405 Method Not Allowed.
+        for method in [http::Method::GET, http::Method::PUT, http::Method::OPTIONS] {
+            let req = http::Request::builder()
+                .version(http::Version::HTTP_2)
+                .method(method)
+                .uri("/jj_server.v1.Admin/GetStats")
+                .header(http::header::CONTENT_TYPE, "application/grpc")
+                .body(())
+                .unwrap();
+            let resp = svc.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(resp.headers().get(http::header::ALLOW).unwrap(), "POST");
+        }
+
+        // HTTP/2 POST without a valid application/grpc media type is rejected with 415.
+        let missing_ct = http::Request::builder()
+            .version(http::Version::HTTP_2)
+            .method(http::Method::POST)
+            .uri("/jj_server.v1.Admin/RegisterProject")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            svc.clone().oneshot(missing_ct).await.unwrap().status(),
+            http::StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+
+        for bad_ct in [
+            "text/plain",
+            "text/plain; charset=utf-8",
+            "application/grpc-web",
+            "application/grpc+",
+            "application/grpc+ ",
+            "application/grpc+proto, text/plain",
+            "application/grpc+a/b",
+        ] {
+            let req = http::Request::builder()
+                .version(http::Version::HTTP_2)
+                .method(http::Method::POST)
+                .uri("/jj_server.v1.Admin/RegisterProject")
+                .header(http::header::CONTENT_TYPE, bad_ct)
+                .body(())
+                .unwrap();
+            assert_eq!(
+                svc.clone().oneshot(req).await.unwrap().status(),
+                http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "expected 415 for Content-Type: {bad_ct:?}"
+            );
+        }
+
+        // Duplicate Content-Type headers are rejected even when one is application/grpc.
+        let dup_ct = http::Request::builder()
+            .version(http::Version::HTTP_2)
+            .method(http::Method::POST)
+            .uri("/jj_server.v1.Admin/RegisterProject")
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .header(http::header::CONTENT_TYPE, "text/plain")
+            .body(())
+            .unwrap();
+        assert_eq!(
+            svc.clone().oneshot(dup_ct).await.unwrap().status(),
+            http::StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "rejected requests must never reach inner service"
+        );
+
+        // Valid HTTP/2 POST with application/grpc or application/grpc+<subtype> passes through.
+        for good_ct in [
+            "application/grpc",
+            "application/grpc+proto",
+            "Application/gRPC+proto; charset=utf-8",
+            "application/grpc; charset=utf-8",
+        ] {
+            let req = http::Request::builder()
+                .version(http::Version::HTTP_2)
+                .method(http::Method::POST)
+                .uri("/jj_server.v1.Admin/RegisterProject")
+                .header(http::header::CONTENT_TYPE, good_ct)
+                .body(())
+                .unwrap();
+            assert_eq!(
+                svc.clone().oneshot(req).await.unwrap().status(),
+                http::StatusCode::OK,
+                "expected 200 for Content-Type: {good_ct:?}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 }

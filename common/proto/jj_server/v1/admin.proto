@@ -24,8 +24,8 @@ enum ObjectFormat {
 }
 
 // Control-plane RPCs for operators, consoles, and deployment checks, served on
-// jj-server's main gRPC port behind the same authentication as the data
-// plane.
+// jj-server's main gRPC port and (when configured) the `--metrics-listen`
+// HTTP/h2c admin port behind the same authentication as the data plane.
 service Admin {
   // RegisterProject registers a project. Idempotent: registering an existing
   // project succeeds with `created = false`. Only SHA-1 is supported;
