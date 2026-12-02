@@ -15,7 +15,8 @@
 //! Tests for `scripts/check-git-import.sh`, the import check run after `jj cc import-git`.
 //!
 //! Each scenario imports a small fixture repository into a SQLite server and runs the script
-//! against the original fixture: a correct import, one changed byte, a failed export, and bad
+//! against the original fixture: a correct import, one changed byte in a root or a later commit,
+//! a missing commit, an exported commit outside the compared refs, a failed export, and bad
 //! arguments.
 
 #![cfg(unix)]
@@ -179,7 +180,7 @@ async fn test_check_git_import_passes_on_a_correct_import() {
 }
 
 #[tokio::test]
-async fn test_check_git_import_fails_on_a_changed_byte() {
+async fn test_check_git_import_names_the_commit_and_path_of_a_changed_byte() {
     let env = Env::new().await;
     let source = env.path("source");
     let altered = env.path("altered");
@@ -190,7 +191,38 @@ async fn test_check_git_import_fails_on_a_changed_byte() {
     let out = env.check("repo-altered", &source);
 
     assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
-    assert!(stderr(&out).contains("FAIL: the import does not match the Git source."));
+    let c2 = git(&source, &["rev-parse", "main~1~1"]);
+    let err = stderr(&out);
+    assert!(err.contains(&format!("commit {c2} (c2) differs")), "{err}");
+    assert!(err.contains("M\tb.txt"), "{err}");
+    assert!(
+        err.contains("2 more source commits differ only through an ancestor."),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn test_check_git_import_names_a_missing_commit() {
+    let env = Env::new().await;
+    let source = env.path("source");
+    let short = env.path("short");
+    make_fixture(&source, "one\n", "hello\n");
+    git(
+        env.dir.path(),
+        &["clone", "--bare", source.to_str().unwrap(), "short"],
+    );
+    git(&short, &["update-ref", "refs/heads/main", "main^1"]);
+    env.import("repo-short", &short);
+
+    let out = env.check("repo-short", &source);
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let merge = git(&source, &["rev-parse", "main"]);
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!("missing commit {merge} (merge)")),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -201,6 +233,52 @@ async fn test_check_git_import_rejects_a_source_that_is_not_a_git_repository() {
 
     assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
     assert!(stderr(&out).contains("--source is not a usable Git repository"));
+}
+
+#[tokio::test]
+async fn test_check_git_import_names_a_changed_byte_in_a_root_commit() {
+    let env = Env::new().await;
+    let source = env.path("source");
+    let altered = env.path("altered");
+    make_fixture(&source, "one\n", "hello\n");
+    make_fixture(&altered, "onf\n", "hello\n");
+    env.import("repo-root", &altered);
+
+    let out = env.check("repo-root", &source);
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let c1 = git(&source, &["rev-list", "--max-parents=0", "main"]);
+    let err = stderr(&out);
+    assert!(err.contains(&format!("commit {c1} (c1) differs")), "{err}");
+    assert!(err.contains("M\ta.txt"), "{err}");
+    assert!(!err.contains("missing commit"), "{err}");
+}
+
+#[tokio::test]
+async fn test_check_git_import_reports_exported_commits_outside_the_compared_refs() {
+    let env = Env::new().await;
+    let source = env.path("source");
+    make_fixture(&source, "one\n", "hello\n");
+    env.import("repo-ok", &source);
+
+    let out = env.run_script(&[
+        "--server".as_ref(),
+        env.server.url().as_ref(),
+        "--repo-id".as_ref(),
+        "repo-ok".as_ref(),
+        "--source".as_ref(),
+        source.as_os_str(),
+        "--ref".as_ref(),
+        "main~1".as_ref(),
+    ]);
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    let f1 = git(&source, &["rev-parse", "feature"]);
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!("unexpected exported commit {f1} (f1)")),
+        "{err}"
+    );
 }
 
 #[tokio::test]
