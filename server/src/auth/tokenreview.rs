@@ -261,6 +261,7 @@ struct TokenReviewUser {
 
 struct CachedTokenReview {
     identity: CallerIdentity,
+    stable_caller_key: Option<String>,
     expires_at: Instant,
 }
 
@@ -760,8 +761,11 @@ impl K8sTokenReviewValidator {
         let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
         if check_pos && let Some(entry) = caches.positive.get(token_digest) {
             if entry.expires_at > now {
-                let verified =
-                    self.build_verified_auth(entry.identity.clone(), Some(entry.expires_at));
+                let verified = VerifiedAuth {
+                    identity: entry.identity.clone(),
+                    stable_caller_key: entry.stable_caller_key.clone(),
+                    valid_until: Some(entry.expires_at),
+                };
                 caches.negative.pop(token_digest);
                 return Some(Ok(verified));
             }
@@ -1198,13 +1202,15 @@ impl K8sTokenReviewValidator {
                                 self.cache_ttl,
                                 token_exp,
                             );
+                            let verified = self.build_verified_auth(identity, valid_until);
                             let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
                             caches.negative.pop(&token_digest);
                             if let Some(expires_at) = valid_until {
                                 caches.positive.put(
                                     token_digest,
                                     CachedTokenReview {
-                                        identity: identity.clone(),
+                                        identity: verified.identity.clone(),
+                                        stable_caller_key: verified.stable_caller_key.clone(),
                                         expires_at,
                                     },
                                 );
@@ -1212,7 +1218,7 @@ impl K8sTokenReviewValidator {
                                 caches.positive.pop(&token_digest);
                             }
                             drop(caches);
-                            Ok(self.build_verified_auth(identity, valid_until))
+                            Ok(verified)
                         }
                         Err(TokenReviewFailure::InvalidCredential { reason, detail }) => {
                             let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
