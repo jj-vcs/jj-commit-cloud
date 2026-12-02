@@ -31,6 +31,8 @@ use crate::backend::JjServerBackend;
 use crate::index_store::JjServerIndexStore;
 use crate::op_heads_store::JjServerOpHeadsStore;
 use crate::op_store::JjServerOpStore;
+use crate::util::JjServerConfig;
+use crate::write_batcher::{is_batch_writes_enabled, shared_write_batcher};
 use jj_lib::backend::{Backend, BackendLoadError};
 use jj_lib::index_store::IndexStore;
 use jj_lib::op_heads_store::OpHeadsStore;
@@ -46,7 +48,16 @@ impl StoreFactoriesExt for StoreFactories {
         self.add_backend(
             JjServerBackend::name(),
             Box::new(|_settings, store_path| {
-                let backend = JjServerBackend::load(store_path).map_err(BackendLoadError)?;
+                let config =
+                    JjServerConfig::load_from_store(store_path).map_err(BackendLoadError)?;
+                let mut backend = JjServerBackend::from_config(config.clone());
+                if is_batch_writes_enabled() {
+                    backend = backend.with_write_batcher(shared_write_batcher(
+                        &config.server_url,
+                        config.effective_project_id(),
+                        &config.repo_id,
+                    ));
+                }
                 Ok(Box::new(backend) as Box<dyn Backend>)
             }),
         );
@@ -54,7 +65,17 @@ impl StoreFactoriesExt for StoreFactories {
         self.add_op_store(
             JjServerOpStore::name(),
             Box::new(|_settings, store_path, _root_op_data| {
-                let op_store = JjServerOpStore::load(store_path).map_err(BackendLoadError)?;
+                let config =
+                    JjServerConfig::load_from_store(store_path).map_err(BackendLoadError)?;
+                let mut op_store =
+                    JjServerOpStore::new(config.repo_id.clone(), config.server_url.clone());
+                if is_batch_writes_enabled() {
+                    op_store = op_store.with_write_batcher(shared_write_batcher(
+                        &config.server_url,
+                        config.effective_project_id(),
+                        &config.repo_id,
+                    ));
+                }
                 Ok(Box::new(op_store) as Box<dyn OpStore>)
             }),
         );
@@ -62,8 +83,17 @@ impl StoreFactoriesExt for StoreFactories {
         self.add_op_heads_store(
             JjServerOpHeadsStore::name(),
             Box::new(|_settings, store_path| {
-                let op_heads_store =
-                    JjServerOpHeadsStore::load(store_path).map_err(BackendLoadError)?;
+                let config =
+                    JjServerConfig::load_from_store(store_path).map_err(BackendLoadError)?;
+                let mut op_heads_store =
+                    JjServerOpHeadsStore::new(config.repo_id.clone(), config.server_url.clone());
+                if is_batch_writes_enabled() {
+                    op_heads_store = op_heads_store.with_write_batcher(shared_write_batcher(
+                        &config.server_url,
+                        config.effective_project_id(),
+                        &config.repo_id,
+                    ));
+                }
                 Ok(Box::new(op_heads_store) as Box<dyn OpHeadsStore>)
             }),
         );

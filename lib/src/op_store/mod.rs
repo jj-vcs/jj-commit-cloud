@@ -35,6 +35,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Debug;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -48,6 +49,117 @@ use jj_lib::ref_name::{RefNameBuf, RemoteNameBuf, WorkspaceNameBuf};
 use jj_server_common::op_store::*;
 
 use crate::util::{JjServerConfig, run_on_tokio};
+use crate::write_batcher::WriteBatcher;
+
+fn append_length_prefixed_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn append_length_prefixed_str(buf: &mut Vec<u8>, s: &str) {
+    append_length_prefixed_bytes(buf, s.as_bytes());
+}
+
+/// Computes the canonical 16-byte `OperationId` digest matching `server::hash_utils::hash_operation`.
+pub fn hash_operation(op: &jj_server_common::op_store::Operation) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    append_length_prefixed_bytes(&mut buf, &op.view_id);
+    buf.extend_from_slice(&(op.parents.len() as u64).to_le_bytes());
+    for p in &op.parents {
+        append_length_prefixed_bytes(&mut buf, p);
+    }
+    if let Some(meta) = &op.metadata {
+        buf.push(1);
+        buf.extend_from_slice(&meta.start_time_millis.to_le_bytes());
+        buf.extend_from_slice(&meta.end_time_millis.to_le_bytes());
+        append_length_prefixed_str(&mut buf, &meta.description);
+        append_length_prefixed_str(&mut buf, &meta.hostname);
+        append_length_prefixed_str(&mut buf, &meta.username);
+        buf.push(meta.is_snapshot as u8);
+        if let Some(ws) = &meta.workspace_name {
+            buf.push(1);
+            append_length_prefixed_str(&mut buf, ws);
+        } else {
+            buf.push(0);
+        }
+        let sorted_attrs: BTreeMap<_, _> = meta.attributes.iter().collect();
+        buf.extend_from_slice(&(sorted_attrs.len() as u64).to_le_bytes());
+        for (k, v) in sorted_attrs {
+            append_length_prefixed_str(&mut buf, k);
+            append_length_prefixed_str(&mut buf, v);
+        }
+    } else {
+        buf.push(0);
+    }
+    buf.push(op.commit_predecessors_set as u8);
+    let mut sorted_preds: Vec<_> = op.commit_predecessors.iter().collect();
+    sorted_preds.sort_by(|a, b| a.commit_id.cmp(&b.commit_id));
+    buf.extend_from_slice(&(sorted_preds.len() as u64).to_le_bytes());
+    for pred in sorted_preds {
+        append_length_prefixed_bytes(&mut buf, &pred.commit_id);
+        buf.extend_from_slice(&(pred.predecessor_ids.len() as u64).to_le_bytes());
+        for p_id in &pred.predecessor_ids {
+            append_length_prefixed_bytes(&mut buf, p_id);
+        }
+    }
+    let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &buf)
+        .map_err(|e| format!("SHA-1 digest computation error: {e}"))?;
+    Ok(hash.as_bytes()[..jj_server_common::OPERATION_ID_LENGTH].to_vec())
+}
+
+/// Computes the canonical 16-byte `ViewId` digest matching `server::hash_utils::hash_view`.
+pub fn hash_view(view: &jj_server_common::op_store::View) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let mut head_ids = view.head_ids.clone();
+    head_ids.sort();
+    head_ids.dedup();
+    buf.extend_from_slice(&(head_ids.len() as u64).to_le_bytes());
+    for head in &head_ids {
+        append_length_prefixed_bytes(&mut buf, head);
+    }
+
+    let sorted_wc: BTreeMap<_, _> = view.wc_commit_ids.iter().collect();
+    buf.extend_from_slice(&(sorted_wc.len() as u64).to_le_bytes());
+    for (k, v) in sorted_wc {
+        append_length_prefixed_str(&mut buf, k);
+        append_length_prefixed_bytes(&mut buf, v);
+    }
+
+    let append_ref_target = |buf: &mut Vec<u8>, target: &jj_server_common::op_store::RefTarget| {
+        buf.extend_from_slice(&(target.removes.len() as u64).to_le_bytes());
+        for term in &target.removes {
+            append_length_prefixed_bytes(buf, &term.commit_id);
+        }
+        buf.extend_from_slice(&(target.adds.len() as u64).to_le_bytes());
+        for term in &target.adds {
+            append_length_prefixed_bytes(buf, &term.commit_id);
+        }
+    };
+
+    let sorted_bookmarks: BTreeMap<_, _> = view.local_bookmarks.iter().collect();
+    buf.extend_from_slice(&(sorted_bookmarks.len() as u64).to_le_bytes());
+    for (name, target) in sorted_bookmarks {
+        append_length_prefixed_str(&mut buf, name);
+        append_ref_target(&mut buf, target);
+    }
+
+    let sorted_remotes: BTreeMap<_, _> = view.remote_bookmarks.iter().collect();
+    buf.extend_from_slice(&(sorted_remotes.len() as u64).to_le_bytes());
+    for (name, remote_ref) in sorted_remotes {
+        append_length_prefixed_str(&mut buf, name);
+        buf.push(remote_ref.is_tracked as u8);
+        if let Some(target) = &remote_ref.target {
+            buf.push(1);
+            append_ref_target(&mut buf, target);
+        } else {
+            buf.push(0);
+        }
+    }
+
+    let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &buf)
+        .map_err(|e| format!("SHA-1 digest computation error: {e}"))?;
+    Ok(hash.as_bytes()[..jj_server_common::VIEW_ID_LENGTH].to_vec())
+}
 
 fn parse_commit_id(bytes: &[u8], field: &str) -> OpStoreResult<CommitId> {
     if bytes.len() != jj_server_common::COMMIT_ID_LENGTH {
@@ -554,6 +666,7 @@ pub struct JjServerOpStore {
     server_url: String,
     repo_id: String,
     root_operation_id: OperationId,
+    batcher: Option<Arc<WriteBatcher>>,
 }
 
 impl JjServerOpStore {
@@ -566,7 +679,13 @@ impl JjServerOpStore {
             server_url,
             repo_id,
             root_operation_id: OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES),
+            batcher: None,
         }
+    }
+
+    pub fn with_write_batcher(mut self, batcher: Arc<WriteBatcher>) -> Self {
+        self.batcher = Some(batcher);
+        self
     }
 
     pub fn load(store_path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -586,6 +705,12 @@ impl OpStore for JjServerOpStore {
     }
 
     async fn read_view(&self, id: &ViewId) -> OpStoreResult<View> {
+        if let Some(batcher) = &self.batcher
+            && let Some(staged) = batcher.get_staged_view(id.as_bytes())
+        {
+            return view_from_proto(staged);
+        }
+
         let server_url = self.server_url.clone();
         let repo_id = self.repo_id.clone();
         let view_id_bytes = id.as_bytes().to_vec();
@@ -631,9 +756,15 @@ impl OpStore for JjServerOpStore {
     }
 
     async fn write_view(&self, contents: &View) -> OpStoreResult<ViewId> {
+        let proto_view = view_to_proto(contents)?;
+        if let Some(batcher) = &self.batcher {
+            let view_id = hash_view(&proto_view).map_err(|e| OpStoreError::Other(e.into()))?;
+            batcher.stage_view(view_id.clone(), proto_view);
+            return parse_view_id(&view_id, "WriteView local view_id");
+        }
+
         let server_url = self.server_url.clone();
         let repo_id = self.repo_id.clone();
-        let proto_view = view_to_proto(contents)?;
 
         run_on_tokio(async move {
             let mut client = crate::util::connect_op_store_client(server_url).await?;
@@ -651,6 +782,12 @@ impl OpStore for JjServerOpStore {
     }
 
     async fn read_operation(&self, id: &OperationId) -> OpStoreResult<Operation> {
+        if let Some(batcher) = &self.batcher
+            && let Some(staged) = batcher.get_staged_operation(id.as_bytes())
+        {
+            return verified_operation_from_proto(id, staged);
+        }
+
         let server_url = self.server_url.clone();
         let repo_id = self.repo_id.clone();
         let op_id_bytes = id.as_bytes().to_vec();
@@ -691,9 +828,15 @@ impl OpStore for JjServerOpStore {
     }
 
     async fn write_operation(&self, contents: &Operation) -> OpStoreResult<OperationId> {
+        let proto_op = operation_to_proto(contents);
+        if let Some(batcher) = &self.batcher {
+            let op_id = hash_operation(&proto_op).map_err(|e| OpStoreError::Other(e.into()))?;
+            batcher.stage_operation(op_id.clone(), proto_op);
+            return parse_operation_id(&op_id, "WriteOperation local operation_id");
+        }
+
         let server_url = self.server_url.clone();
         let repo_id = self.repo_id.clone();
-        let proto_op = operation_to_proto(contents);
 
         run_on_tokio(async move {
             let mut client = crate::util::connect_op_store_client(server_url).await?;
@@ -717,6 +860,12 @@ impl OpStore for JjServerOpStore {
         &self,
         prefix: &HexPrefix,
     ) -> OpStoreResult<PrefixResolution<OperationId>> {
+        if let Some(batcher) = &self.batcher
+            && batcher.has_pending_writes()
+        {
+            batcher.flush_all().await.map_err(map_op_store_err)?;
+        }
+
         let server_url = self.server_url.clone();
         let repo_id = self.repo_id.clone();
         let hex_prefix = prefix.hex().to_string();

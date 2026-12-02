@@ -262,6 +262,104 @@ fn test_finish_times_out_hung_remote_sync_and_releases_sync_lock() {
     });
 }
 
+#[test]
+fn test_finish_times_out_hung_write_batcher_flush_and_releases_sync_lock() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = TempDirGuard::new("jj-server-wc-flush-timeout");
+        let initial_op = OperationId::from_bytes(&[0x35; 64]);
+        let next_op = OperationId::from_bytes(&[0x45; 64]);
+        let (store, wc_path, state_path, settings, local_wc) =
+            init_local_fixture(&dir.0, initial_op);
+
+        // Accept connections and stall forever without writing HTTP/2 frames.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let batcher = crate::write_batcher::shared_write_batcher(&server_url, "proj-1", "repo-1");
+        batcher.stage_file(
+            vec![0xab; 20],
+            "pending.txt".to_string(),
+            bytes::Bytes::from_static(b"pending"),
+        );
+
+        let config = JjServerConfig {
+            server_url: server_url.clone(),
+            project_id: Some("proj-1".to_string()),
+            repo_id: "repo-1".to_string(),
+        };
+        let wc = JjServerWorkingCopy::new(
+            local_wc,
+            config,
+            state_path.clone(),
+            "alice@example.com".to_string(),
+        )
+        .with_sync_timeout(Duration::from_millis(150));
+
+        let started = Instant::now();
+        let locked = wc.start_mutation().await.unwrap();
+        let finished = locked
+            .finish(next_op.clone())
+            .await
+            .expect("local finish must succeed even if WriteBatcher flush times out");
+        let elapsed = started.elapsed();
+
+        stall_task.abort();
+        crate::write_batcher::remove_shared_write_batcher(&server_url, "proj-1", "repo-1");
+        crate::util::evict_cached_channel(&server_url);
+
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "hung WriteBatcher flush during workspace sync should time out quickly, took {elapsed:?}"
+        );
+        assert_eq!(finished.operation_id(), &next_op);
+        assert!(
+            batcher.has_pending_writes(),
+            "timed-out flush should retain staged writes rather than dropping them"
+        );
+        assert!(
+            !batcher.has_in_flight_writes(),
+            "timed-out flush must restore writes out of in_flight back to staged queues"
+        );
+        assert_eq!(
+            batcher.staged_file_count(),
+            1,
+            "staged file must be restored back to the staged queue after timeout"
+        );
+        assert_eq!(
+            batcher.get_staged_file(&[0xab; 20]),
+            Some(bytes::Bytes::from_static(b"pending")),
+            "restored staged file payload must remain intact"
+        );
+        assert!(
+            batcher.is_flush_lock_free(),
+            "flush_lock must be released before finish() returns after flush timeout"
+        );
+
+        let reloaded =
+            LocalWorkingCopy::load(store, wc_path, state_path.clone(), &settings).unwrap();
+        assert_eq!(reloaded.operation_id(), &next_op);
+        let relock = FileLock::try_lock(state_path.join("jj_server_sync.lock"))
+            .expect("jj_server_sync.lock should be lockable after flush timeout");
+        assert!(
+            relock.is_some(),
+            "jj_server_sync.lock must be released after WriteBatcher flush times out"
+        );
+    });
+}
+
 struct MockWorkspaceService {
     stall_on_op: Option<Vec<u8>>,
     in_flight_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,

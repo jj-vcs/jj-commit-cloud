@@ -34,6 +34,7 @@
 
 use std::fmt::Debug;
 use std::path::Path;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use jj_lib::object_id::ObjectId;
@@ -42,11 +43,13 @@ use jj_lib::op_store::OperationId;
 use jj_server_common::op_store::*;
 
 use crate::util::{JjServerConfig, connect_op_store_client, run_on_tokio};
+use crate::write_batcher::WriteBatcher;
 
 #[derive(Debug)]
 pub struct JjServerOpHeadsStore {
     server_url: String,
     repo_id: String,
+    batcher: Option<Arc<WriteBatcher>>,
 }
 
 struct JjServerOpHeadsStoreNoLock;
@@ -61,7 +64,13 @@ impl JjServerOpHeadsStore {
         Self {
             server_url,
             repo_id,
+            batcher: None,
         }
+    }
+
+    pub fn with_write_batcher(mut self, batcher: Arc<WriteBatcher>) -> Self {
+        self.batcher = Some(batcher);
+        self
     }
 
     pub fn load(store_path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -72,6 +81,11 @@ impl JjServerOpHeadsStore {
     pub async fn get_op_heads_without_reconciliation(
         &self,
     ) -> Result<Vec<OperationId>, OpHeadsStoreError> {
+        if let Some(batcher) = &self.batcher
+            && batcher.has_pending_writes()
+        {
+            batcher.flush_all().await.map_err(OpHeadsStoreError::Read)?;
+        }
         let server_url = self.server_url.clone();
         let repo_id = self.repo_id.clone();
 
@@ -103,6 +117,11 @@ impl JjServerOpHeadsStore {
     pub async fn get_op_heads_with_reconciliation(
         &self,
     ) -> Result<Vec<OperationId>, OpHeadsStoreError> {
+        if let Some(batcher) = &self.batcher
+            && batcher.has_pending_writes()
+        {
+            batcher.flush_all().await.map_err(OpHeadsStoreError::Read)?;
+        }
         let server_url = self.server_url.clone();
         let repo_id = self.repo_id.clone();
 
@@ -198,11 +217,23 @@ impl OpHeadsStore for JjServerOpHeadsStore {
         old_ids: &[OperationId],
         new_id: &OperationId,
     ) -> Result<(), OpHeadsStoreError> {
-        let server_url = self.server_url.clone();
-        let repo_id = self.repo_id.clone();
-        let old_op_head_ids = old_ids.iter().map(|id| id.as_bytes().to_vec()).collect();
+        let old_op_head_ids: Vec<Vec<u8>> =
+            old_ids.iter().map(|id| id.as_bytes().to_vec()).collect();
         let new_op_head_id = new_id.as_bytes().to_vec();
         let target_new_id = new_id.clone();
+
+        if let Some(batcher) = &self.batcher {
+            return batcher
+                .flush_and_publish(old_op_head_ids, new_op_head_id)
+                .await
+                .map_err(|e| OpHeadsStoreError::Write {
+                    new_op_id: target_new_id,
+                    source: e,
+                });
+        }
+
+        let server_url = self.server_url.clone();
+        let repo_id = self.repo_id.clone();
 
         run_on_tokio(async move {
             let mut client = connect_op_store_client(server_url).await?;
@@ -223,6 +254,11 @@ impl OpHeadsStore for JjServerOpHeadsStore {
     }
 
     async fn get_op_heads(&self) -> Result<Vec<OperationId>, OpHeadsStoreError> {
+        if let Some(batcher) = &self.batcher
+            && batcher.has_pending_writes()
+        {
+            batcher.flush_all().await.map_err(OpHeadsStoreError::Read)?;
+        }
         self.get_op_heads_with_reconciliation().await
     }
 

@@ -50,5 +50,7 @@ pub mod op_store;
 pub mod repo;
 pub mod util;
 pub mod working_copy;
+pub mod write_batcher;
 
 pub use repo::StoreFactoriesExt;
+pub use write_batcher::{flush_all_staged_operations, flush_all_write_batches};

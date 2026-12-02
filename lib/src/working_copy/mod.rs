@@ -576,10 +576,23 @@ async fn publish_workspace_state(
         renamed_from,
         sync_timeout,
     } = payload;
+    let project_id = config.effective_project_id().to_string();
     let server_url = config.server_url;
     let repo_id = config.repo_id;
 
-    tokio::time::timeout(sync_timeout, async move {
+    let deadline = tokio::time::Instant::now() + sync_timeout;
+    // Preserve write-before-publish ordering when a command wrote objects or an unpublished
+    // operation (such as `--no-integrate-operation`) without calling `update_op_heads`.
+    if let Some(batcher) =
+        crate::write_batcher::get_shared_write_batcher(&server_url, &project_id, &repo_id)
+        && batcher.has_pending_writes()
+    {
+        batcher
+            .flush_all_with_deadline(deadline, sync_timeout)
+            .await?;
+    }
+
+    tokio::time::timeout_at(deadline, async move {
         let mut client = connect_workspace_client(server_url).await?;
         // Crash-safe rename ordering: publish the new workspace record before removing the
         // old name so an interrupted rename never leaves zero records on WorkspaceService.

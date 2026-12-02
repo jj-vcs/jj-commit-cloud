@@ -4378,6 +4378,7 @@ dependencies = [
  "jj-lib",
  "jj-server-common",
  "libc",
+ "prost 0.13.5",
  "rustls",
  "serde",
  "serde_json",
