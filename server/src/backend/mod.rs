@@ -65,7 +65,9 @@ mod batch;
 
 const MAX_IDENTIFIER_LEN: usize = 128;
 const MAX_DISPLAY_NAME_LEN: usize = 256;
-/// Maximum file upload size accepted by `WriteFileStream` (512 MiB).
+/// Largest file the server accepts through `WriteFile`, `WriteFileStream`, `WriteFiles` or
+/// `BatchWrite` (512 MiB), as `backend.proto` documents.
+/// [`JjServerBackendService::with_max_file_bytes`] can lower it, never raise it.
 pub const MAX_STREAM_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// Uploads exceeding 4 MiB (or arriving while the server-wide streaming memory budget is
 /// saturated) spill automatically to a temporary file on disk to keep peak server RAM bounded.
@@ -155,6 +157,7 @@ pub struct JjServerBackendService {
     stream_spill_budget: Arc<tokio::sync::Semaphore>,
     stream_spill_budget_permits: usize,
     spill_dir: Option<PathBuf>,
+    max_file_bytes: u64,
     metrics: ServerMetrics,
     reconcile_kill_switch: ReconcileKillSwitch,
     workspace_repo_cleanup: Option<WorkspaceRepoCleanup>,
@@ -180,6 +183,7 @@ impl JjServerBackendService {
             stream_spill_budget: Arc::new(tokio::sync::Semaphore::new(stream_spill_budget_permits)),
             stream_spill_budget_permits,
             spill_dir: None,
+            max_file_bytes: MAX_STREAM_FILE_BYTES,
             metrics,
             reconcile_kill_switch: ReconcileKillSwitch::new(),
             workspace_repo_cleanup: None,
@@ -231,6 +235,15 @@ impl JjServerBackendService {
         self
     }
 
+    /// Lowers the largest file the server accepts through `WriteFile`, `WriteFileStream`,
+    /// `WriteFiles` and `BatchWrite`. Values above [`MAX_STREAM_FILE_BYTES`] are clamped to it,
+    /// since `backend.proto` documents that as the cap. The blob store's own cap still applies
+    /// when it is lower.
+    pub fn with_max_file_bytes(mut self, bytes: u64) -> Self {
+        self.max_file_bytes = bytes.min(MAX_STREAM_FILE_BYTES);
+        self
+    }
+
     /// Configures the directory where spilled `WriteFileStream` temporary files are created.
     /// When unset (the default), temporary files are created in the system temp directory.
     pub fn with_spill_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -249,6 +262,14 @@ impl JjServerBackendService {
 
     fn max_spill_budget_bytes(&self) -> u64 {
         (self.stream_spill_budget_permits as u64).saturating_mul(STREAM_SPILL_PERMIT_QUANTUM_BYTES)
+    }
+
+    /// The largest file this server accepts: [`Self::with_max_file_bytes`], or the blob
+    /// store's cap when it is lower.
+    fn max_file_bytes(&self, store: &AuthorizedStore<'_, WriteAccess>) -> u64 {
+        store
+            .max_blob_size_bytes()
+            .map_or(self.max_file_bytes, |cap| cap.min(self.max_file_bytes))
     }
 
     fn max_in_memory_stream_bytes(&self, store: &AuthorizedStore<'_, WriteAccess>) -> u64 {
@@ -1193,9 +1214,7 @@ impl BackendService for JjServerBackendService {
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
         validate_optional_path(&req.path)?;
-        let max_file_bytes = store
-            .max_blob_size_bytes()
-            .map_or(MAX_STREAM_FILE_BYTES, |cap| cap.min(MAX_STREAM_FILE_BYTES));
+        let max_file_bytes = self.max_file_bytes(&store);
         if req.content.len() as u64 > max_file_bytes {
             return Err(tonic::Status::resource_exhausted(format!(
                 "WriteFile payload size {} exceeds maximum allowed size of {max_file_bytes} bytes",
@@ -1215,9 +1234,7 @@ impl BackendService for JjServerBackendService {
         request: tonic::Request<tonic::Streaming<WriteFileChunk>>,
     ) -> Result<tonic::Response<WriteFileResponse>, tonic::Status> {
         let store = self.authorizer.authorize_write(&request)?;
-        let max_file_bytes = store
-            .max_blob_size_bytes()
-            .map_or(MAX_STREAM_FILE_BYTES, |cap| cap.min(MAX_STREAM_FILE_BYTES));
+        let max_file_bytes = self.max_file_bytes(&store);
         let max_in_memory_bytes = self.max_in_memory_stream_bytes(&store);
         let mut stream = request.into_inner();
         let mut project_id: Option<String> = None;

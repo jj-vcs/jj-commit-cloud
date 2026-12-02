@@ -69,11 +69,11 @@ use jj_server::store::s3blob::{
     validate_s3_endpoint, validate_s3_location_id,
 };
 use jj_server::store::{
-    BlobStore, CompositeStore, CompositeStoreConfig, GcsBlobStore, GcsConnectConfig,
-    LocalFsBlobStore, MemoryBlobStore, MemoryMetadataStore, MetadataStore, PostgresConnectConfig,
-    PostgresMetadataStore, ReplicatedBlobStore, ReplicatedBlobStoreConfig, S3BlobStore,
-    S3ConnectConfig, SpannerConnectConfig, SpannerMetadataStore, SqliteMetadataStore,
-    verify_git_blob_sha1,
+    BlobStore, CompositeStore, CompositeStoreConfig, DEFAULT_STREAM_MEMORY_BUDGET_BYTES,
+    GcsBlobStore, GcsConnectConfig, LocalFsBlobStore, MemoryBlobStore, MemoryMetadataStore,
+    MetadataStore, PostgresConnectConfig, PostgresMetadataStore, ReplicatedBlobStore,
+    ReplicatedBlobStoreConfig, S3BlobStore, S3ConnectConfig, SpannerConnectConfig,
+    SpannerMetadataStore, SqliteMetadataStore, verify_git_blob_sha1,
 };
 use jj_server::workspace::JjServerWorkspaceService;
 use jj_server::workspace_actions::{
@@ -110,6 +110,14 @@ const MAX_INLINE_BLOB_THRESHOLD_BYTES: usize = DEFAULT_WRITE_STREAM_SPILL_THRESH
 /// Default value for `--stream-spill-budget-mb` (1024 MiB = 1 GiB).
 const DEFAULT_STREAM_SPILL_BUDGET_MB: u64 = DEFAULT_STREAM_SPILL_BUDGET_BYTES / (1024 * 1024);
 
+/// Default value for `--stream-memory-budget-mb` (256 MiB).
+const DEFAULT_STREAM_MEMORY_BUDGET_MB: u64 =
+    DEFAULT_STREAM_MEMORY_BUDGET_BYTES as u64 / (1024 * 1024);
+
+/// Default and upper bound for `--max-file-mb` (512 MiB), the per-file cap `backend.proto`
+/// documents.
+const MAX_FILE_MB: u64 = MAX_STREAM_FILE_BYTES / (1024 * 1024);
+
 /// Lower bound for `--grpc-max-message-bytes` (1 MiB).
 const MIN_GRPC_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
@@ -140,6 +148,39 @@ fn parse_stream_spill_budget_mb(raw: &str) -> Result<u64, String> {
     if !fits_bytes || !fits_permits {
         return Err(format!(
             "--stream-spill-budget-mb ({value}) exceeds maximum supported spill budget"
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_stream_memory_budget_mb(raw: &str) -> Result<u64, String> {
+    let value: u64 = raw
+        .parse()
+        .map_err(|e| format!("invalid --stream-memory-budget-mb value '{raw}': {e}"))?;
+    // `0` together with `--stream-spill-budget-mb=0` would reject every non-empty upload.
+    if value == 0 {
+        return Err("--stream-memory-budget-mb must be at least 1".to_string());
+    }
+    // The budget is a semaphore with one permit per byte.
+    let fits_permits = value
+        .checked_mul(1024 * 1024)
+        .is_some_and(|bytes| bytes <= tokio::sync::Semaphore::MAX_PERMITS as u64);
+    if !fits_permits {
+        return Err(format!(
+            "--stream-memory-budget-mb ({value}) exceeds maximum supported memory budget"
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_max_file_mb(raw: &str) -> Result<u64, String> {
+    let value: u64 = raw
+        .parse()
+        .map_err(|e| format!("invalid --max-file-mb value '{raw}': {e}"))?;
+    if !(1..=MAX_FILE_MB).contains(&value) {
+        return Err(format!(
+            "--max-file-mb ({value}) must be between 1 and {MAX_FILE_MB}, the per-file cap \
+             backend.proto documents"
         ));
     }
     Ok(value)
@@ -220,6 +261,29 @@ struct Args {
         value_parser = parse_stream_spill_budget_mb
     )]
     stream_spill_budget_mb: u64,
+
+    /// Memory budget in MiB (at least 1) shared by all `WriteFileStream` uploads staged in RAM
+    /// (up to the 4 MiB spill threshold each); an upload that does not fit spills to disk.
+    /// Spilled uploads larger than the budget are not stored inline. The in-memory blob store
+    /// keeps its own fixed 256 MiB budget for storing spilled uploads
+    #[arg(
+        long,
+        env = "STREAM_MEMORY_BUDGET_MB",
+        default_value_t = DEFAULT_STREAM_MEMORY_BUDGET_MB,
+        value_parser = parse_stream_memory_budget_mb
+    )]
+    stream_memory_budget_mb: u64,
+
+    /// Largest file in MiB (1 to 512) the server accepts through `WriteFile`,
+    /// `WriteFileStream`, `WriteFiles` or `BatchWrite`; larger files fail with
+    /// `RESOURCE_EXHAUSTED`. The blob store's own cap applies when it is lower
+    #[arg(
+        long,
+        env = "MAX_FILE_MB",
+        default_value_t = MAX_FILE_MB,
+        value_parser = parse_max_file_mb
+    )]
+    max_file_mb: u64,
 
     /// Optional directory for temporary `WriteFileStream` upload spill files and large-blob
     /// async write fan-out staging files (defaults to the OS temp directory when unset)
@@ -2009,15 +2073,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             primary_blob_store
         };
 
-    let store = Arc::new(CompositeStore::with_config(
-        metadata_store,
-        blob_store,
-        CompositeStoreConfig {
-            inline_blob_threshold: args.inline_blob_threshold_bytes,
-            validate_dependencies: true,
-            registered_projects_cache_capacity: args.server_project_cache_entries,
-        },
-    ));
+    // `parse_stream_memory_budget_mb` keeps this within the semaphore's permit range.
+    let stream_memory_budget_bytes = (args.stream_memory_budget_mb * 1024 * 1024) as usize;
+    let store = Arc::new(
+        CompositeStore::with_config(
+            metadata_store,
+            blob_store,
+            CompositeStoreConfig {
+                inline_blob_threshold: args.inline_blob_threshold_bytes,
+                validate_dependencies: true,
+                registered_projects_cache_capacity: args.server_project_cache_entries,
+            },
+        )
+        .with_stream_memory_budget(stream_memory_budget_bytes),
+    );
 
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
@@ -2042,13 +2111,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(listen_addrs.as_slice()).await?;
     let local_addr = listener.local_addr()?;
 
+    let max_file_bytes = args.max_file_mb * 1024 * 1024;
+    // The blob store may cap files lower than the flag (the in-memory store at 256 MiB).
+    let effective_max_file_bytes = store
+        .max_blob_size_bytes()
+        .map_or(max_file_bytes, |cap| cap.min(max_file_bytes));
     let authorizer = AuthorizedStoreFactory::new(store)
         .with_actor_repo_suffix_enforcement(enforce_actor_repo_suffix)
         .with_project_access_policy(project_access_policy);
     let mut backend_service =
         JjServerBackendService::with_authorized_store(authorizer.clone(), metrics.clone())
             .with_stream_spill_budget_bytes(stream_spill_budget_bytes)
+            .with_max_file_bytes(max_file_bytes)
             .with_reconcile_kill_switch(reconcile_kill_switch.clone());
+    info!(
+        "File write limits: stream memory budget {} MiB, max file {} bytes",
+        args.stream_memory_budget_mb, effective_max_file_bytes
+    );
     if let Some(spill_dir) = args.spill_dir {
         info!(
             "Using upload spill directory {} (budget: {} MiB)",
@@ -3160,6 +3239,54 @@ mod tests {
         assert!(should_disable_primary_read_retries(true, 0));
         assert!(should_disable_primary_read_retries(false, 250));
         assert!(should_disable_primary_read_retries(true, 250));
+    }
+
+    #[test]
+    fn test_cli_stream_memory_budget_mb_defaults_and_validates() {
+        let default_args = Args::try_parse_from(["jj-server"]).unwrap();
+        assert_eq!(default_args.stream_memory_budget_mb, 256);
+
+        let custom_args =
+            Args::try_parse_from(["jj-server", "--stream-memory-budget-mb=64"]).unwrap();
+        assert_eq!(custom_args.stream_memory_budget_mb, 64);
+
+        let err = Args::try_parse_from(["jj-server", "--stream-memory-budget-mb=0"])
+            .err()
+            .expect("a zero memory budget must be rejected");
+        assert!(
+            err.to_string().contains("must be at least 1"),
+            "unexpected error: {err}"
+        );
+
+        let overflow_arg = format!("--stream-memory-budget-mb={}", u64::MAX);
+        let err = Args::try_parse_from(["jj-server", &overflow_arg])
+            .err()
+            .expect("a budget past the semaphore's permit range must be rejected");
+        assert!(
+            err.to_string()
+                .contains("exceeds maximum supported memory budget"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_cli_max_file_mb_defaults_to_512_and_cannot_exceed_it() {
+        let default_args = Args::try_parse_from(["jj-server"]).unwrap();
+        assert_eq!(default_args.max_file_mb, 512);
+
+        let lower_args = Args::try_parse_from(["jj-server", "--max-file-mb=64"]).unwrap();
+        assert_eq!(lower_args.max_file_mb, 64);
+
+        for bad in ["0", "513"] {
+            let arg = format!("--max-file-mb={bad}");
+            let err = Args::try_parse_from(["jj-server", &arg])
+                .err()
+                .unwrap_or_else(|| panic!("--max-file-mb={bad} must be rejected"));
+            assert!(
+                err.to_string().contains("must be between 1 and 512"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
     }
 
     #[test]
