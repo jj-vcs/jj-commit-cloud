@@ -48,7 +48,7 @@ use jj_server::auth::{
 };
 use jj_server::backend::{
     DEFAULT_STREAM_SPILL_BUDGET_BYTES, DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
-    JjServerBackendService,
+    JjServerBackendService, MAX_STREAM_FILE_BYTES,
 };
 use jj_server::metrics::{MetricsLayer, ServerMetrics, bind_and_serve_metrics};
 use jj_server::op_store::JjServerOpStoreService;
@@ -98,6 +98,12 @@ const MAX_INLINE_BLOB_THRESHOLD_BYTES: usize = DEFAULT_WRITE_STREAM_SPILL_THRESH
 
 /// Default value for `--stream-spill-budget-mb` (1024 MiB = 1 GiB).
 const DEFAULT_STREAM_SPILL_BUDGET_MB: u64 = DEFAULT_STREAM_SPILL_BUDGET_BYTES / (1024 * 1024);
+
+/// Lower bound for `--grpc-max-message-bytes` (1 MiB).
+const MIN_GRPC_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// Upper bound for `--grpc-max-message-bytes` (512 MiB), matching `MAX_STREAM_FILE_BYTES`.
+const MAX_GRPC_MAX_MESSAGE_BYTES: usize = MAX_STREAM_FILE_BYTES as usize;
 
 fn parse_inline_blob_threshold_bytes(raw: &str) -> Result<usize, String> {
     let value: usize = raw
@@ -482,6 +488,18 @@ struct Args {
     #[arg(long, env = "METRICS_LISTEN")]
     metrics_listen: Option<String>,
 
+    /// Maximum gRPC message size in bytes (1 MiB to 512 MiB; default 64 MiB). Large unary
+    /// payloads buffer in server RAM outside the streaming memory/spill budget, so raise this
+    /// with care (for example `268435456` for 256 MiB). Unary `WriteFile` remains capped at the
+    /// per-file blob limit (up to 512 MiB).
+    #[arg(
+        long = "grpc-max-message-bytes",
+        env = "GRPC_MAX_MESSAGE_BYTES",
+        default_value_t = jj_server_common::MAX_GRPC_MESSAGE_BYTES,
+        value_parser = parse_grpc_max_message_bytes
+    )]
+    grpc_max_message_bytes: usize,
+
     /// Optional comma-separated repository IDs whose server-side op-head reconciliation is
     /// bypassed (`ReconcileOpHeads` returns `client_resolution_required = true` with active
     /// heads on divergence, while `UpdateOpHeads` and `PublishOperation` remain enabled so CLI
@@ -611,6 +629,24 @@ fn is_storage_emulator_env_endpoint(
 /// retries enabled on the inner client preserves a single retry owner.
 fn should_disable_primary_read_retries(has_distinct_peer: bool, replication_retry_ms: u64) -> bool {
     has_distinct_peer || replication_retry_ms > 0
+}
+
+fn parse_grpc_max_message_bytes(raw: &str) -> Result<usize, String> {
+    let bytes: usize = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --grpc-max-message-bytes value {raw:?}"))?;
+    validate_grpc_max_message_bytes(bytes)
+}
+
+fn validate_grpc_max_message_bytes(bytes: usize) -> Result<usize, String> {
+    if !(MIN_GRPC_MAX_MESSAGE_BYTES..=MAX_GRPC_MAX_MESSAGE_BYTES).contains(&bytes) {
+        return Err(format!(
+            "--grpc-max-message-bytes ({bytes}) must be in \
+             {MIN_GRPC_MAX_MESSAGE_BYTES}..={MAX_GRPC_MAX_MESSAGE_BYTES} (1 MiB to 512 MiB)"
+        ));
+    }
+    Ok(bytes)
 }
 
 fn default_server_data_dir() -> PathBuf {
@@ -1889,6 +1925,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let default_stream_rpc_timeout = (args.default_stream_rpc_timeout_secs > 0)
         .then(|| Duration::from_secs(args.default_stream_rpc_timeout_secs));
 
+    let grpc_max_message_bytes = args.grpc_max_message_bytes;
+
     // Layer ordering (outermost -> innermost):
     // 1. `ResilienceLayer`: catches panics across metrics, auth, and handlers, attaches
     //    `x-request-id` correlation spans/headers, enforces server default and client
@@ -1911,18 +1949,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(health_service)
         .add_service(
             BackendServiceServer::new(backend_service)
-                .max_decoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES)
-                .max_encoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES),
+                .max_decoding_message_size(grpc_max_message_bytes)
+                .max_encoding_message_size(grpc_max_message_bytes),
         )
         .add_service(
             OpStoreServiceServer::new(op_store_service)
-                .max_decoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES)
-                .max_encoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES),
+                .max_decoding_message_size(grpc_max_message_bytes)
+                .max_encoding_message_size(grpc_max_message_bytes),
         )
         .add_service(
             WorkspaceServiceServer::new(workspace_service)
-                .max_decoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES)
-                .max_encoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES),
+                .max_decoding_message_size(grpc_max_message_bytes)
+                .max_encoding_message_size(grpc_max_message_bytes),
         )
         .serve_with_incoming_shutdown(incoming, async move {
             let _ = grpc_shutdown_rx.wait_for(|&stopped| stopped).await;
@@ -3364,5 +3402,71 @@ mod tests {
             );
         }
         assert!(parse_k8s_allowed_service_accounts(Some(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn test_validate_grpc_max_message_bytes() {
+        assert_eq!(
+            validate_grpc_max_message_bytes(jj_server_common::MAX_GRPC_MESSAGE_BYTES).unwrap(),
+            jj_server_common::MAX_GRPC_MESSAGE_BYTES
+        );
+        assert_eq!(
+            validate_grpc_max_message_bytes(MIN_GRPC_MAX_MESSAGE_BYTES).unwrap(),
+            MIN_GRPC_MAX_MESSAGE_BYTES
+        );
+        assert_eq!(
+            validate_grpc_max_message_bytes(MAX_GRPC_MAX_MESSAGE_BYTES).unwrap(),
+            MAX_GRPC_MAX_MESSAGE_BYTES
+        );
+        assert!(validate_grpc_max_message_bytes(0).is_err());
+        assert!(validate_grpc_max_message_bytes(MIN_GRPC_MAX_MESSAGE_BYTES - 1).is_err());
+        assert!(validate_grpc_max_message_bytes(MAX_GRPC_MAX_MESSAGE_BYTES + 1).is_err());
+
+        use clap::{CommandFactory as _, FromArgMatches as _};
+
+        // Inspect clap's declared default and parse with `GRPC_MAX_MESSAGE_BYTES`
+        // detached so ambient shell env vars cannot break this test or race with
+        // concurrent unit tests.
+        let cmd = Args::command();
+        let grpc_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "grpc_max_message_bytes")
+            .expect("grpc_max_message_bytes argument must exist");
+        assert_eq!(
+            grpc_arg.get_env(),
+            Some(std::ffi::OsStr::new("GRPC_MAX_MESSAGE_BYTES"))
+        );
+        assert_eq!(
+            grpc_arg.get_default_values(),
+            [std::ffi::OsStr::new(
+                &jj_server_common::MAX_GRPC_MESSAGE_BYTES.to_string()
+            )]
+        );
+        let default_matches = cmd
+            .mut_arg("grpc_max_message_bytes", |a| a.env(None::<&str>))
+            .try_get_matches_from(["jj-server"])
+            .expect("default should parse");
+        let default_parsed =
+            Args::from_arg_matches(&default_matches).expect("default matches should convert");
+        assert_eq!(
+            default_parsed.grpc_max_message_bytes,
+            jj_server_common::MAX_GRPC_MESSAGE_BYTES
+        );
+        let parsed_min = Args::try_parse_from(["jj-server", "--grpc-max-message-bytes", "1048576"])
+            .expect("1 MiB should parse");
+        assert_eq!(parsed_min.grpc_max_message_bytes, 1_048_576);
+        let parsed = Args::try_parse_from(["jj-server", "--grpc-max-message-bytes", "268435456"])
+            .expect("256 MiB should parse");
+        assert_eq!(parsed.grpc_max_message_bytes, 268_435_456);
+        let parsed_max =
+            Args::try_parse_from(["jj-server", "--grpc-max-message-bytes", "536870912"])
+                .expect("512 MiB should parse");
+        assert_eq!(parsed_max.grpc_max_message_bytes, 536_870_912);
+        for bad in ["", "   ", "abc", "0", "1048575", "536870913", "2147483648"] {
+            assert!(
+                Args::try_parse_from(["jj-server", "--grpc-max-message-bytes", bad]).is_err(),
+                "expected --grpc-max-message-bytes {bad:?} to fail"
+            );
+        }
     }
 }

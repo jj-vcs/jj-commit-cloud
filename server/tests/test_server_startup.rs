@@ -2264,3 +2264,75 @@ async fn test_server_k8s_allowed_service_accounts_startup_validation() {
         tonic_health::pb::health_check_response::ServingStatus::Serving
     );
 }
+
+#[tokio::test]
+async fn test_server_grpc_max_message_bytes_validation_and_enforcement() {
+    for bad in ["0", "1048575", "536870913", "not-a-number"] {
+        let cli_arg = format!("--grpc-max-message-bytes={bad}");
+        let cli_out = run_server_cli(&[], &["--port=0", &cli_arg]);
+        assert!(
+            !cli_out.status.success(),
+            "--grpc-max-message-bytes={bad} must fail at startup"
+        );
+        let cli_stderr = String::from_utf8_lossy(&cli_out.stderr);
+        assert!(
+            cli_stderr.contains("--grpc-max-message-bytes"),
+            "unexpected stderr for CLI {bad:?}: {cli_stderr}"
+        );
+
+        let env_out = run_server_cli(&[("GRPC_MAX_MESSAGE_BYTES", bad)], &["--port=0"]);
+        assert!(
+            !env_out.status.success(),
+            "GRPC_MAX_MESSAGE_BYTES={bad} must fail at startup"
+        );
+        let env_stderr = String::from_utf8_lossy(&env_out.stderr);
+        assert!(
+            env_stderr.contains("--grpc-max-message-bytes"),
+            "unexpected stderr for env {bad:?}: {env_stderr}"
+        );
+    }
+
+    // Spawn a real server with a 1 MiB gRPC message cap and verify unary WriteFile enforcement.
+    let limit = 1024 * 1024;
+    let server = testutils::spawn_server_with_args(&["--grpc-max-message-bytes=1048576"]).await;
+    let channel = tonic::transport::Endpoint::from_shared(server.url().to_string())
+        .expect("valid endpoint")
+        .connect()
+        .await
+        .expect("connect to server with 1 MiB gRPC limit succeeded");
+
+    let mut backend = BackendServiceClient::new(channel)
+        .max_encoding_message_size(limit * 2)
+        .max_decoding_message_size(limit * 2);
+
+    backend
+        .register_repository(Request::new(RegisterRepositoryRequest {
+            project_id: "grpc-limit-proj".to_string(),
+            repo_id: None,
+            name: None,
+            hash_algorithm: 0,
+        }))
+        .await
+        .expect("RegisterRepository should succeed");
+
+    let ok_resp = backend
+        .write_file(Request::new(WriteFileRequest {
+            project_id: "grpc-limit-proj".to_string(),
+            content: vec![b'a'; 512 * 1024],
+            path: String::new(),
+        }))
+        .await
+        .expect("WriteFile within 1 MiB limit should succeed")
+        .into_inner();
+    assert_eq!(ok_resp.file_id.len(), 20);
+
+    let err = backend
+        .write_file(Request::new(WriteFileRequest {
+            project_id: "grpc-limit-proj".to_string(),
+            content: vec![b'b'; limit + 1],
+            path: String::new(),
+        }))
+        .await
+        .expect_err("WriteFile exceeding 1 MiB gRPC message limit must fail");
+    assert_eq!(err.code(), Code::OutOfRange);
+}

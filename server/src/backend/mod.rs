@@ -1118,6 +1118,15 @@ impl BackendService for JjServerBackendService {
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
         validate_optional_path(&req.path)?;
+        let max_file_bytes = store
+            .max_blob_size_bytes()
+            .map_or(MAX_STREAM_FILE_BYTES, |cap| cap.min(MAX_STREAM_FILE_BYTES));
+        if req.content.len() as u64 > max_file_bytes {
+            return Err(tonic::Status::resource_exhausted(format!(
+                "WriteFile payload size {} exceeds maximum allowed size of {max_file_bytes} bytes",
+                req.content.len()
+            )));
+        }
         let file_id =
             try_compute_git_blob_hash(&req.content).map_err(tonic::Status::invalid_argument)?;
         store
