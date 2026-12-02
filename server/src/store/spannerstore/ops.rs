@@ -709,6 +709,53 @@ impl SpannerMetadataStore {
         .await
     }
 
+    pub(super) async fn get_operation_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        op_id: &[u8],
+    ) -> StoreResult<Option<Operation>> {
+        crate::resilience::run_with_rpc_deadline("Spanner read", async {
+            let stmt = Statement::builder(
+                "SELECT r.ProjectId, o.ProtoBytes
+                 FROM Repositories AS r
+                 LEFT JOIN Operations AS o
+                   ON o.RepoId = r.RepoId
+                  AND r.ProjectId = @expected_project_id
+                  AND o.OperationId = @op_id
+                 WHERE r.RepoId = @repo_id
+                   AND ARRAY_LENGTH(r.OpHeads) > 0",
+            )
+            .add_param("repo_id", repo_id)
+            .add_param("expected_project_id", expected_project_id)
+            .add_param("op_id", op_id);
+            let mut rs = self.single_use_query(stmt).await?;
+            let (actual_project, raw) =
+                match rs.next().await.transpose().map_err(map_spanner_err)? {
+                    Some(row) => {
+                        let proj: String = row.get("ProjectId").map_err(map_spanner_err)?;
+                        let bytes: Option<Vec<u8>> =
+                            row.get("ProtoBytes").map_err(map_spanner_err)?;
+                        (Some(proj), bytes)
+                    }
+                    None => (None, None),
+                };
+            verify_optional_repo_project(
+                repo_id,
+                actual_project.as_deref(),
+                Some(expected_project_id),
+                "reading operations",
+            )?;
+            raw.map(|proto_bytes| {
+                Operation::decode(proto_bytes.as_slice()).map_err(|e| {
+                    StoreError::Corruption(format!("failed to decode Spanner Operation: {e}"))
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
     pub(super) async fn resolve_operation_id_prefix_impl(
         &self,
         repo_id: &str,
@@ -737,6 +784,56 @@ impl SpannerMetadataStore {
                 let op_id: Vec<u8> = row.get("OperationId").map_err(map_spanner_err)?;
                 matches.push(op_id);
             }
+            Ok(matches)
+        })
+        .await
+    }
+
+    pub(super) async fn resolve_operation_id_prefix_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        crate::resilience::run_with_rpc_deadline("Spanner read", async {
+            let stmt = Statement::builder(
+                "SELECT r.ProjectId,
+                        ARRAY(
+                          SELECT o.OperationId
+                          FROM Operations AS o
+                          WHERE o.RepoId = r.RepoId
+                            AND r.ProjectId = @expected_project_id
+                            AND o.OperationId >= @min_id
+                            AND o.OperationId <= @max_id
+                          ORDER BY o.OperationId ASC
+                          LIMIT 2
+                        ) AS OpIds
+                 FROM Repositories AS r
+                 WHERE r.RepoId = @repo_id
+                   AND ARRAY_LENGTH(r.OpHeads) > 0",
+            )
+            .add_param("repo_id", repo_id)
+            .add_param("expected_project_id", expected_project_id)
+            .add_param("min_id", min_id)
+            .add_param("max_id", max_id);
+
+            let mut rs = self.single_use_query(stmt).await?;
+            let (actual_project, matches) =
+                match rs.next().await.transpose().map_err(map_spanner_err)? {
+                    Some(row) => {
+                        let proj: String = row.get("ProjectId").map_err(map_spanner_err)?;
+                        let ids: Vec<Vec<u8>> = row.get("OpIds").map_err(map_spanner_err)?;
+                        (Some(proj), ids)
+                    }
+                    None => (None, Vec::new()),
+                };
+            verify_optional_repo_project(
+                repo_id,
+                actual_project.as_deref(),
+                Some(expected_project_id),
+                "resolving operation prefixes",
+            )?;
             Ok(matches)
         })
         .await
@@ -771,6 +868,53 @@ impl SpannerMetadataStore {
         .await
     }
 
+    pub(super) async fn get_view_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<Option<View>> {
+        crate::resilience::run_with_rpc_deadline("Spanner read", async {
+            let stmt = Statement::builder(
+                "SELECT r.ProjectId, v.ProtoBytes
+                 FROM Repositories AS r
+                 LEFT JOIN Views AS v
+                   ON v.RepoId = r.RepoId
+                  AND r.ProjectId = @expected_project_id
+                  AND v.ViewId = @view_id
+                 WHERE r.RepoId = @repo_id
+                   AND ARRAY_LENGTH(r.OpHeads) > 0",
+            )
+            .add_param("repo_id", repo_id)
+            .add_param("expected_project_id", expected_project_id)
+            .add_param("view_id", view_id);
+            let mut rs = self.single_use_query(stmt).await?;
+            let (actual_project, raw) =
+                match rs.next().await.transpose().map_err(map_spanner_err)? {
+                    Some(row) => {
+                        let proj: String = row.get("ProjectId").map_err(map_spanner_err)?;
+                        let bytes: Option<Vec<u8>> =
+                            row.get("ProtoBytes").map_err(map_spanner_err)?;
+                        (Some(proj), bytes)
+                    }
+                    None => (None, None),
+                };
+            verify_optional_repo_project(
+                repo_id,
+                actual_project.as_deref(),
+                Some(expected_project_id),
+                "reading views",
+            )?;
+            raw.map(|proto_bytes| {
+                View::decode(proto_bytes.as_slice()).map_err(|e| {
+                    StoreError::Corruption(format!("failed to decode Spanner View: {e}"))
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
     pub(super) async fn has_view_impl(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<bool> {
         crate::resilience::run_with_rpc_deadline("Spanner read", async {
             let stmt = Statement::builder(
@@ -791,6 +935,50 @@ impl SpannerMetadataStore {
                 .transpose()
                 .map_err(map_spanner_err)?
                 .is_some())
+        })
+        .await
+    }
+
+    pub(super) async fn has_view_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<bool> {
+        crate::resilience::run_with_rpc_deadline("Spanner read", async {
+            let stmt = Statement::builder(
+                "SELECT r.ProjectId,
+                        EXISTS(
+                          SELECT 1
+                          FROM Views AS v
+                          WHERE v.RepoId = r.RepoId
+                            AND r.ProjectId = @expected_project_id
+                            AND v.ViewId = @view_id
+                        ) AS HasView
+                 FROM Repositories AS r
+                 WHERE r.RepoId = @repo_id
+                   AND ARRAY_LENGTH(r.OpHeads) > 0",
+            )
+            .add_param("repo_id", repo_id)
+            .add_param("expected_project_id", expected_project_id)
+            .add_param("view_id", view_id);
+            let mut rs = self.single_use_query(stmt).await?;
+            let (actual_project, exists) =
+                match rs.next().await.transpose().map_err(map_spanner_err)? {
+                    Some(row) => {
+                        let proj: String = row.get("ProjectId").map_err(map_spanner_err)?;
+                        let has: bool = row.get("HasView").map_err(map_spanner_err)?;
+                        (Some(proj), has)
+                    }
+                    None => (None, false),
+                };
+            verify_optional_repo_project(
+                repo_id,
+                actual_project.as_deref(),
+                Some(expected_project_id),
+                "checking views",
+            )?;
+            Ok(exists)
         })
         .await
     }

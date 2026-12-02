@@ -33,7 +33,9 @@ use jj_server_common::op_store::*;
 use jj_server_common::workspace::WorkspaceState;
 
 use super::{CommitId, MemoryMetadataStore, OpId, RepoMeta, StoredCommit};
-use crate::store::{BlobRecord, MetadataStore, StoreError, StoreResult};
+use crate::store::{
+    BlobRecord, MetadataStore, StoreError, StoreResult, verify_optional_repo_project,
+};
 
 #[async_trait]
 impl MetadataStore for MemoryMetadataStore {
@@ -527,6 +529,26 @@ impl MetadataStore for MemoryMetadataStore {
             .map(|stored| stored.op.clone()))
     }
 
+    async fn get_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        op_id: &[u8],
+    ) -> StoreResult<Option<Operation>> {
+        let repos = self.repos.lock().unwrap();
+        verify_optional_repo_project(
+            repo_id,
+            repos.get(repo_id).map(|m| m.project_id.as_str()),
+            Some(expected_project_id),
+            "reading operations",
+        )?;
+        let ops = self.ops.lock().unwrap();
+        Ok(ops
+            .get(repo_id)
+            .and_then(|m| m.get(op_id))
+            .map(|stored| stored.op.clone()))
+    }
+
     async fn put_operation(&self, repo_id: &str, op_id: &[u8], op: &Operation) -> StoreResult<()> {
         self.put_operation_inner(repo_id, None, op_id, op, false)
     }
@@ -565,12 +587,71 @@ impl MetadataStore for MemoryMetadataStore {
             .collect())
     }
 
+    async fn resolve_operation_id_prefix_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        let repos = self.repos.lock().unwrap();
+        verify_optional_repo_project(
+            repo_id,
+            repos.get(repo_id).map(|m| m.project_id.as_str()),
+            Some(expected_project_id),
+            "resolving operation prefixes",
+        )?;
+        let ops = self.ops.lock().unwrap();
+        let Some(repo_ops) = ops.get(repo_id) else {
+            return Ok(Vec::new());
+        };
+        Ok(repo_ops
+            .range(min_id.to_vec()..=max_id.to_vec())
+            .take(2)
+            .map(|(k, _)| k.clone())
+            .collect())
+    }
+
     async fn get_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<Option<View>> {
         let views = self.views.lock().unwrap();
         Ok(views.get(repo_id).and_then(|m| m.get(view_id)).cloned())
     }
 
+    async fn get_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<Option<View>> {
+        let repos = self.repos.lock().unwrap();
+        verify_optional_repo_project(
+            repo_id,
+            repos.get(repo_id).map(|m| m.project_id.as_str()),
+            Some(expected_project_id),
+            "reading views",
+        )?;
+        let views = self.views.lock().unwrap();
+        Ok(views.get(repo_id).and_then(|m| m.get(view_id)).cloned())
+    }
+
     async fn has_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<bool> {
+        let views = self.views.lock().unwrap();
+        Ok(views.get(repo_id).is_some_and(|m| m.contains_key(view_id)))
+    }
+
+    async fn has_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<bool> {
+        let repos = self.repos.lock().unwrap();
+        verify_optional_repo_project(
+            repo_id,
+            repos.get(repo_id).map(|m| m.project_id.as_str()),
+            Some(expected_project_id),
+            "checking views",
+        )?;
         let views = self.views.lock().unwrap();
         Ok(views.get(repo_id).is_some_and(|m| m.contains_key(view_id)))
     }
@@ -694,6 +775,23 @@ impl MetadataStore for MemoryMetadataStore {
             .cloned())
     }
 
+    async fn get_repo_project_and_workspace(
+        &self,
+        repo_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<Option<(String, Option<WorkspaceState>)>> {
+        let repos = self.repos.lock().unwrap();
+        let Some(meta) = repos.get(repo_id) else {
+            return Ok(None);
+        };
+        let workspaces = self.workspaces.lock().unwrap();
+        let ws = workspaces
+            .get(repo_id)
+            .and_then(|m| m.get(workspace_name))
+            .cloned();
+        Ok(Some((meta.project_id.clone(), ws)))
+    }
+
     async fn put_workspace_cas(
         &self,
         workspace: &WorkspaceState,
@@ -766,7 +864,76 @@ impl MetadataStore for MemoryMetadataStore {
         Ok((page, has_more))
     }
 
+    async fn list_workspaces_page_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        after_workspace_name: Option<&str>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> StoreResult<(Vec<WorkspaceState>, bool)> {
+        let repos = self.repos.lock().unwrap();
+        verify_optional_repo_project(
+            repo_id,
+            repos.get(repo_id).map(|m| m.project_id.as_str()),
+            Some(expected_project_id),
+            "listing workspaces",
+        )?;
+        if limit == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let workspaces = self.workspaces.lock().unwrap();
+        let Some(repo_map) = workspaces.get(repo_id) else {
+            return Ok((Vec::new(), false));
+        };
+        let mut page = Vec::new();
+        let mut response_bytes = 0usize;
+        let mut has_more = false;
+        let iter: Box<dyn Iterator<Item = &WorkspaceState> + '_> = match after_workspace_name {
+            Some(after_ws) => Box::new(
+                repo_map
+                    .range::<str, _>((Bound::Excluded(after_ws), Bound::Unbounded))
+                    .map(|(_, ws)| ws),
+            ),
+            None => Box::new(repo_map.values()),
+        };
+        for ws in iter {
+            let entry_bytes = crate::store::workspace_list_entry_bytes(ws);
+            if page.len() >= limit
+                || max_bytes.is_some_and(|cap| {
+                    !page.is_empty() && response_bytes.saturating_add(entry_bytes) > cap
+                })
+            {
+                has_more = true;
+                break;
+            }
+            response_bytes = response_bytes.saturating_add(entry_bytes);
+            page.push(ws.clone());
+        }
+        Ok((page, has_more))
+    }
+
     async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool> {
+        let mut workspaces = self.workspaces.lock().unwrap();
+        Ok(workspaces
+            .get_mut(repo_id)
+            .and_then(|m| m.remove(workspace_name))
+            .is_some())
+    }
+
+    async fn delete_workspace_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<bool> {
+        let repos = self.repos.lock().unwrap();
+        verify_optional_repo_project(
+            repo_id,
+            repos.get(repo_id).map(|m| m.project_id.as_str()),
+            Some(expected_project_id),
+            "deleting workspaces",
+        )?;
         let mut workspaces = self.workspaces.lock().unwrap();
         Ok(workspaces
             .get_mut(repo_id)

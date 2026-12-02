@@ -298,6 +298,14 @@ pub trait MetadataStore: Send + Sync {
     async fn add_blob_replica_location(&self, blob_id: &[u8], location: &str) -> StoreResult<()>;
 
     async fn get_operation(&self, repo_id: &str, op_id: &[u8]) -> StoreResult<Option<Operation>>;
+    /// Atomically verifies `repo_id` belongs to `expected_project_id` and reads `op_id` within
+    /// a single lock, statement snapshot, or transaction.
+    async fn get_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        op_id: &[u8],
+    ) -> StoreResult<Option<Operation>>;
     async fn put_operation(&self, repo_id: &str, op_id: &[u8], op: &Operation) -> StoreResult<()>;
     /// Persists an operation atomically after verifying `repo_id` is still bound to
     /// `expected_project_id` inside the same lock or transaction. When
@@ -318,11 +326,36 @@ pub trait MetadataStore: Send + Sync {
         min_id: &[u8],
         max_id: &[u8],
     ) -> StoreResult<Vec<OpId>>;
+    /// Atomically verifies `repo_id` belongs to `expected_project_id` and resolves operation
+    /// IDs within `[min_id, max_id]` in a single lock, statement snapshot, or transaction.
+    async fn resolve_operation_id_prefix_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> StoreResult<Vec<OpId>>;
 
     async fn get_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<Option<View>>;
+    /// Atomically verifies `repo_id` belongs to `expected_project_id` and reads `view_id` within
+    /// a single lock, statement snapshot, or transaction.
+    async fn get_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<Option<View>>;
     async fn has_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<bool> {
         Ok(self.get_view(repo_id, view_id).await?.is_some())
     }
+    /// Atomically verifies `repo_id` belongs to `expected_project_id` and checks existence of
+    /// `view_id` within a single lock, statement snapshot, or transaction.
+    async fn has_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<bool>;
     async fn put_view(&self, repo_id: &str, view_id: &[u8], view: &View) -> StoreResult<()>;
     /// Persists a view atomically after verifying `repo_id` is still bound to
     /// `expected_project_id` inside the same lock or transaction.
@@ -401,6 +434,13 @@ pub trait MetadataStore: Send + Sync {
         repo_id: &str,
         workspace_name: &str,
     ) -> StoreResult<Option<WorkspaceState>>;
+    /// Atomically returns `Some((project_id, workspace))` for `repo_id`, or `Ok(None)` if
+    /// `repo_id` is not registered (or tombstoned during deletion).
+    async fn get_repo_project_and_workspace(
+        &self,
+        repo_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<Option<(String, Option<WorkspaceState>)>>;
     async fn put_workspace(&self, workspace: &WorkspaceState) -> StoreResult<()> {
         self.put_workspace_cas(workspace, None).await
     }
@@ -462,7 +502,25 @@ pub trait MetadataStore: Send + Sync {
         }
         Ok((page, has_more))
     }
+    /// Atomically verifies `repo_id` belongs to `expected_project_id` and lists a workspace
+    /// page within a single lock, statement snapshot, or read-only transaction.
+    async fn list_workspaces_page_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        after_workspace_name: Option<&str>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> StoreResult<(Vec<WorkspaceState>, bool)>;
     async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool>;
+    /// Atomically verifies `repo_id` belongs to `expected_project_id` and deletes
+    /// `workspace_name` inside the same lock, statement, or transaction.
+    async fn delete_workspace_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<bool>;
 }
 
 /// Bounded read window (4 MiB) used by the default [`BlobStore::get_blob_range_stream`]

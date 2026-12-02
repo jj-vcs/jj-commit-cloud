@@ -185,9 +185,12 @@ impl CompositeStore {
         expected_project_id: &str,
         view_id: &[u8],
     ) -> StoreResult<Option<View>> {
-        self.verify_repo_project(repo_id, expected_project_id, "reading views")
-            .await?;
-        self.metadata.get_view(repo_id, view_id).await
+        let res = self
+            .metadata
+            .get_view_for_project(repo_id, expected_project_id, view_id)
+            .await;
+        self.evict_repo_project_on_error(repo_id, Some(expected_project_id), &res);
+        res
     }
 
     pub async fn has_view_for_project(
@@ -196,9 +199,12 @@ impl CompositeStore {
         expected_project_id: &str,
         view_id: &[u8],
     ) -> StoreResult<bool> {
-        self.verify_repo_project(repo_id, expected_project_id, "checking views")
-            .await?;
-        self.metadata.has_view(repo_id, view_id).await
+        let res = self
+            .metadata
+            .has_view_for_project(repo_id, expected_project_id, view_id)
+            .await;
+        self.evict_repo_project_on_error(repo_id, Some(expected_project_id), &res);
+        res
     }
 
     pub async fn put_operation(
@@ -287,9 +293,12 @@ impl CompositeStore {
         expected_project_id: &str,
         op_id: &[u8],
     ) -> StoreResult<Option<Operation>> {
-        self.verify_repo_project(repo_id, expected_project_id, "reading operations")
-            .await?;
-        self.metadata.get_operation(repo_id, op_id).await
+        let res = self
+            .metadata
+            .get_operation_for_project(repo_id, expected_project_id, op_id)
+            .await;
+        self.evict_repo_project_on_error(repo_id, Some(expected_project_id), &res);
+        res
     }
 
     pub async fn resolve_operation_prefix(
@@ -299,7 +308,7 @@ impl CompositeStore {
     ) -> StoreResult<IdPrefixResolution> {
         self.ensure_repo_registered(repo_id, "resolving operation prefixes")
             .await?;
-        self.resolve_operation_prefix_inner(repo_id, hex_prefix)
+        self.resolve_operation_prefix_inner(repo_id, None, hex_prefix)
             .await
     }
 
@@ -309,29 +318,49 @@ impl CompositeStore {
         expected_project_id: &str,
         hex_prefix: &str,
     ) -> StoreResult<IdPrefixResolution> {
-        self.verify_repo_project(repo_id, expected_project_id, "resolving operation prefixes")
-            .await?;
-        self.resolve_operation_prefix_inner(repo_id, hex_prefix)
+        self.resolve_operation_prefix_inner(repo_id, Some(expected_project_id), hex_prefix)
             .await
     }
 
     async fn resolve_operation_prefix_inner(
         &self,
         repo_id: &str,
+        expected_project_id: Option<&str>,
         hex_prefix: &str,
     ) -> StoreResult<IdPrefixResolution> {
         let normalized = hex_prefix.to_ascii_lowercase();
         let Some((min_id, max_id)) =
             hex_prefix_byte_bounds(&normalized, jj_server_common::OPERATION_ID_LENGTH)?
         else {
+            if let Some(expected_project_id) = expected_project_id {
+                self.verify_repo_project(
+                    repo_id,
+                    expected_project_id,
+                    "resolving operation prefixes",
+                )
+                .await?;
+            }
             return Ok(IdPrefixResolution::NoMatch);
         };
 
-        let res = self
-            .metadata
-            .resolve_operation_id_prefix(repo_id, &min_id, &max_id)
-            .await;
-        self.evict_repo_project_on_error(repo_id, None, &res);
+        let res = match expected_project_id {
+            Some(expected_project_id) => {
+                self.metadata
+                    .resolve_operation_id_prefix_for_project(
+                        repo_id,
+                        expected_project_id,
+                        &min_id,
+                        &max_id,
+                    )
+                    .await
+            }
+            None => {
+                self.metadata
+                    .resolve_operation_id_prefix(repo_id, &min_id, &max_id)
+                    .await
+            }
+        };
+        self.evict_repo_project_on_error(repo_id, expected_project_id, &res);
         let mut matches = res?;
 
         let root_id = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();

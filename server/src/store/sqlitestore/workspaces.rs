@@ -348,6 +348,82 @@ impl SqliteMetadataStore {
         .await
     }
 
+    pub(super) async fn get_repo_project_and_workspace_impl(
+        &self,
+        repo_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<Option<(String, Option<WorkspaceState>)>> {
+        let repo_id = repo_id.to_string();
+        let workspace_name = workspace_name.to_string();
+        self.with_read_conn(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT r.project_id,
+                            w.user, w.commit_id, w.operation_id, w.tree_id,
+                            w.tree_ids_json, w.conflict_labels_json, w.sparse_patterns_json
+                     FROM repositories r
+                     LEFT JOIN workspaces w
+                       ON w.repo_id = r.repo_id AND w.workspace_name = ?2
+                     WHERE r.repo_id = ?1",
+                    params![repo_id, workspace_name],
+                    |r| {
+                        let project_id: String = r.get(0)?;
+                        let user: Option<String> = r.get(1)?;
+                        let ws_cols = match user {
+                            Some(user) => Some((
+                                user,
+                                r.get::<_, Vec<u8>>(2)?,
+                                r.get::<_, Vec<u8>>(3)?,
+                                r.get::<_, Vec<u8>>(4)?,
+                                r.get::<_, String>(5)?,
+                                r.get::<_, String>(6)?,
+                                r.get::<_, String>(7)?,
+                            )),
+                            None => None,
+                        };
+                        Ok((project_id, ws_cols))
+                    },
+                )
+                .optional()
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "SQLite get_repo_project_and_workspace failed: {e}"
+                    ))
+                })?;
+
+            row.map(|(project_id, ws_cols)| {
+                let ws = ws_cols
+                    .map(
+                        |(
+                            user,
+                            commit_id,
+                            operation_id,
+                            tree_id,
+                            tree_ids_json,
+                            conflict_labels_json,
+                            sparse_json,
+                        )| {
+                            build_sqlite_workspace_state(
+                                repo_id,
+                                user,
+                                workspace_name,
+                                commit_id,
+                                operation_id,
+                                tree_id,
+                                &tree_ids_json,
+                                &conflict_labels_json,
+                                &sparse_json,
+                            )
+                        },
+                    )
+                    .transpose()?;
+                Ok((project_id, ws))
+            })
+            .transpose()
+        })
+        .await
+    }
+
     pub(super) async fn put_workspace_cas_impl(
         &self,
         workspace: &WorkspaceState,
@@ -501,6 +577,123 @@ impl SqliteMetadataStore {
         .await
     }
 
+    #[allow(deprecated)]
+    pub(super) async fn list_workspaces_page_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        after_workspace_name: Option<&str>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> StoreResult<(Vec<WorkspaceState>, bool)> {
+        let repo_id = repo_id.to_string();
+        let expected_project_id = expected_project_id.to_string();
+        let after = after_workspace_name.map(ToOwned::to_owned);
+        let limit_i64 = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        self.with_read_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "SQLite begin list_workspaces_page_for_project tx failed: {e}"
+                    ))
+                })?;
+            let actual_project: Option<String> = tx
+                .query_row(
+                    "SELECT project_id FROM repositories WHERE repo_id = ?1",
+                    params![repo_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "SQLite list_workspaces_page_for_project repo lookup failed: {e}"
+                    ))
+                })?;
+            verify_optional_repo_project(
+                &repo_id,
+                actual_project.as_deref(),
+                Some(expected_project_id.as_str()),
+                "listing workspaces",
+            )?;
+            if limit == 0 {
+                return Ok((Vec::new(), false));
+            }
+            match after {
+                Some(after_ws) => {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT user, workspace_name, commit_id, operation_id, tree_id, tree_ids_json, conflict_labels_json, sparse_patterns_json
+                             FROM workspaces
+                             WHERE repo_id = ?1
+                               AND workspace_name > ?2
+                             ORDER BY workspace_name ASC
+                             LIMIT ?3",
+                        )
+                        .map_err(|e| {
+                            StoreError::Backend(format!(
+                                "SQLite prepare list_workspaces_page_for_project failed: {e}"
+                            ))
+                        })?;
+                    let rows = stmt
+                        .query_map(params![repo_id, after_ws, limit_i64], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, Vec<u8>>(2)?,
+                                r.get::<_, Vec<u8>>(3)?,
+                                r.get::<_, Vec<u8>>(4)?,
+                                r.get::<_, String>(5)?,
+                                r.get::<_, String>(6)?,
+                                r.get::<_, String>(7)?,
+                            ))
+                        })
+                        .map_err(|e| {
+                            StoreError::Backend(format!(
+                                "SQLite query list_workspaces_page_for_project failed: {e}"
+                            ))
+                        })?;
+                    decode_sqlite_workspace_rows_page(&repo_id, rows, limit, max_bytes)
+                }
+                None => {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT user, workspace_name, commit_id, operation_id, tree_id, tree_ids_json, conflict_labels_json, sparse_patterns_json
+                             FROM workspaces
+                             WHERE repo_id = ?1
+                             ORDER BY workspace_name ASC
+                             LIMIT ?2",
+                        )
+                        .map_err(|e| {
+                            StoreError::Backend(format!(
+                                "SQLite prepare list_workspaces_page_for_project failed: {e}"
+                            ))
+                        })?;
+                    let rows = stmt
+                        .query_map(params![repo_id, limit_i64], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, Vec<u8>>(2)?,
+                                r.get::<_, Vec<u8>>(3)?,
+                                r.get::<_, Vec<u8>>(4)?,
+                                r.get::<_, String>(5)?,
+                                r.get::<_, String>(6)?,
+                                r.get::<_, String>(7)?,
+                            ))
+                        })
+                        .map_err(|e| {
+                            StoreError::Backend(format!(
+                                "SQLite query list_workspaces_page_for_project failed: {e}"
+                            ))
+                        })?;
+                    decode_sqlite_workspace_rows_page(&repo_id, rows, limit, max_bytes)
+                }
+            }
+        })
+        .await
+    }
+
     pub(super) async fn delete_workspace_impl(
         &self,
         repo_id: &str,
@@ -515,6 +708,59 @@ impl SqliteMetadataStore {
                     params![repo_id, workspace_name],
                 )
                 .map_err(|e| StoreError::Backend(format!("SQLite delete_workspace failed: {e}")))?;
+            Ok(removed > 0)
+        })
+        .await
+    }
+
+    pub(super) async fn delete_workspace_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<bool> {
+        let repo_id = repo_id.to_string();
+        let expected_project_id = expected_project_id.to_string();
+        let workspace_name = workspace_name.to_string();
+        self.with_write_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "SQLite begin delete_workspace_for_project tx failed: {e}"
+                    ))
+                })?;
+            let actual_project: Option<String> = tx
+                .query_row(
+                    "SELECT project_id FROM repositories WHERE repo_id = ?1",
+                    params![repo_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "SQLite delete_workspace_for_project repo lookup failed: {e}"
+                    ))
+                })?;
+            verify_optional_repo_project(
+                &repo_id,
+                actual_project.as_deref(),
+                Some(expected_project_id.as_str()),
+                "deleting workspaces",
+            )?;
+            let removed = tx
+                .execute(
+                    "DELETE FROM workspaces WHERE repo_id = ?1 AND workspace_name = ?2",
+                    params![repo_id, workspace_name],
+                )
+                .map_err(|e| {
+                    StoreError::Backend(format!("SQLite delete_workspace_for_project failed: {e}"))
+                })?;
+            tx.commit().map_err(|e| {
+                StoreError::Backend(format!(
+                    "SQLite commit delete_workspace_for_project failed: {e}"
+                ))
+            })?;
             Ok(removed > 0)
         })
         .await

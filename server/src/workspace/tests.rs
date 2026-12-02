@@ -1481,6 +1481,21 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             }
             Ok(res)
         }
+        async fn get_operation_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            op_id: &[u8],
+        ) -> StoreResult<Option<Operation>> {
+            let res = self
+                .inner
+                .get_operation_for_project(repo_id, expected_project_id, op_id)
+                .await?;
+            if res.is_some() {
+                self.maybe_swap(&self.swap_on_op).await?;
+            }
+            Ok(res)
+        }
         async fn put_operation(
             &self,
             repo_id: &str,
@@ -1517,9 +1532,55 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
                 .resolve_operation_id_prefix(repo_id, min_id, max_id)
                 .await
         }
+        async fn resolve_operation_id_prefix_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            min_id: &[u8],
+            max_id: &[u8],
+        ) -> StoreResult<Vec<OpId>> {
+            self.inner
+                .resolve_operation_id_prefix_for_project(
+                    repo_id,
+                    expected_project_id,
+                    min_id,
+                    max_id,
+                )
+                .await
+        }
         async fn get_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<Option<View>> {
             let res = self.inner.get_view(repo_id, view_id).await?;
             if res.is_some() {
+                self.maybe_swap(&self.swap_on_view).await?;
+            }
+            Ok(res)
+        }
+        async fn get_view_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+        ) -> StoreResult<Option<View>> {
+            let res = self
+                .inner
+                .get_view_for_project(repo_id, expected_project_id, view_id)
+                .await?;
+            if res.is_some() {
+                self.maybe_swap(&self.swap_on_view).await?;
+            }
+            Ok(res)
+        }
+        async fn has_view_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            view_id: &[u8],
+        ) -> StoreResult<bool> {
+            let res = self
+                .inner
+                .has_view_for_project(repo_id, expected_project_id, view_id)
+                .await?;
+            if res {
                 self.maybe_swap(&self.swap_on_view).await?;
             }
             Ok(res)
@@ -1644,6 +1705,20 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             }
             Ok(res)
         }
+        async fn get_repo_project_and_workspace(
+            &self,
+            repo_id: &str,
+            workspace_name: &str,
+        ) -> StoreResult<Option<(String, Option<WorkspaceState>)>> {
+            let res = self
+                .inner
+                .get_repo_project_and_workspace(repo_id, workspace_name)
+                .await?;
+            if res.as_ref().is_some_and(|(_, ws)| ws.is_some()) {
+                self.maybe_swap(&self.swap_on_workspace).await?;
+            }
+            Ok(res)
+        }
         async fn put_workspace_cas(
             &self,
             workspace: &WorkspaceState,
@@ -1673,8 +1748,36 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
         async fn list_workspaces(&self, repo_id: &str) -> StoreResult<Vec<WorkspaceState>> {
             self.inner.list_workspaces(repo_id).await
         }
+        async fn list_workspaces_page_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            after_workspace_name: Option<&str>,
+            limit: usize,
+            max_bytes: Option<usize>,
+        ) -> StoreResult<(Vec<WorkspaceState>, bool)> {
+            self.inner
+                .list_workspaces_page_for_project(
+                    repo_id,
+                    expected_project_id,
+                    after_workspace_name,
+                    limit,
+                    max_bytes,
+                )
+                .await
+        }
         async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool> {
             self.inner.delete_workspace(repo_id, workspace_name).await
+        }
+        async fn delete_workspace_for_project(
+            &self,
+            repo_id: &str,
+            expected_project_id: &str,
+            workspace_name: &str,
+        ) -> StoreResult<bool> {
+            self.inner
+                .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+                .await
         }
     }
 
@@ -1792,9 +1895,11 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
         );
     }
 
-    // `check_working_copy_changes` detects a concurrent delete + cross-project
-    // re-bind between reading `WorkspaceState` and resolving the commit, returning
-    // `FAILED_PRECONDITION` instead of looking up `proj-a`'s commit in `proj-b`.
+    // `check_working_copy_changes` reads `(project_id, workspace)` atomically via
+    // `get_repo_project_and_workspace`: if a concurrent delete + cross-project re-bind happens
+    // after the atomic read, commit lookup stays pinned to `proj-a` (instead of looking up
+    // `proj-a`'s commit in `proj-b`), and the next read observes the rebound `proj-b` repo
+    // cleanly without stale workspace data.
     {
         let inner = Arc::new(MemoryMetadataStore::new());
         let hooked = Arc::new(SwapAfterOpLookupStore {
@@ -1838,6 +1943,18 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
 
         hooked.swap_on_workspace.store(true, Ordering::SeqCst);
         let svc = JjServerWorkspaceService::new(store);
+        let resp = svc
+            .check_working_copy_changes(Request::new(CheckWorkingCopyChangesRequest {
+                repo_id: "repo-check-race".to_string(),
+                workspace_name: "ws-check".to_string(),
+            }))
+            .await
+            .expect(
+                "atomic snapshot read must resolve proj-a commit even if repo rebinds afterward",
+            )
+            .into_inner();
+        assert!(!resp.has_changes);
+
         let err = svc
             .check_working_copy_changes(Request::new(CheckWorkingCopyChangesRequest {
                 repo_id: "repo-check-race".to_string(),
@@ -1847,8 +1964,8 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             .unwrap_err();
         assert_eq!(
             err.code(),
-            Code::FailedPrecondition,
-            "check_working_copy_changes must reject cross-project re-bind, got {err:?}"
+            Code::NotFound,
+            "after rebind to proj-b, ws-check must no longer exist, got {err:?}"
         );
     }
 

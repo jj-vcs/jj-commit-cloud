@@ -350,13 +350,25 @@ impl OpStore for ServerOpStore {
             return Ok(op);
         }
 
-        self.ensure_repo_verified("reading operations").await?;
-        if let Some(op) = self
-            .store
-            .get_operation_in_repo(&self.repo_id, id.as_bytes())
-            .await
-            .map_err(|e| OpStoreError::Other(e.into()))?
-        {
+        let stored_op = match &self.pinned_project_id {
+            Some(pid) => {
+                let op = self
+                    .store
+                    .get_operation_for_project(&self.repo_id, pid, id.as_bytes())
+                    .await
+                    .map_err(|e| OpStoreError::Other(e.into()))?;
+                let _ = self.repo_verified.set(());
+                op
+            }
+            None => {
+                self.ensure_repo_verified("reading operations").await?;
+                self.store
+                    .get_operation_in_repo(&self.repo_id, id.as_bytes())
+                    .await
+                    .map_err(|e| OpStoreError::Other(e.into()))?
+            }
+        };
+        if let Some(op) = stored_op {
             validate_stored_operation(id, &op).map_err(|e| OpStoreError::Other(e.into()))?;
             let converted = operation_from_proto(op)?;
             self.operation_cache
@@ -434,13 +446,25 @@ impl OpStore for ServerOpStore {
         if let Some(view) = cached {
             return Ok((*view).clone());
         }
-        self.ensure_repo_verified("reading views").await?;
-        if let Some(view) = self
-            .store
-            .get_view_in_repo(&self.repo_id, id.as_bytes())
-            .await
-            .map_err(|e| OpStoreError::Other(e.into()))?
-        {
+        let stored_view = match &self.pinned_project_id {
+            Some(pid) => {
+                let view = self
+                    .store
+                    .get_view_for_project(&self.repo_id, pid, id.as_bytes())
+                    .await
+                    .map_err(|e| OpStoreError::Other(e.into()))?;
+                let _ = self.repo_verified.set(());
+                view
+            }
+            None => {
+                self.ensure_repo_verified("reading views").await?;
+                self.store
+                    .get_view_in_repo(&self.repo_id, id.as_bytes())
+                    .await
+                    .map_err(|e| OpStoreError::Other(e.into()))?
+            }
+        };
+        if let Some(view) = stored_view {
             validate_stored_view(id, &view).map_err(|e| OpStoreError::Other(e.into()))?;
             let converted = Arc::new(view_from_proto(view)?);
             self.view_cache

@@ -718,6 +718,51 @@ impl PostgresMetadataStore {
         .transpose()
     }
 
+    pub(super) async fn get_operation_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        op_id: &[u8],
+    ) -> StoreResult<Option<Operation>> {
+        let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached(
+                "SELECT r.project_id, o.proto_bytes
+                 FROM repositories r
+                 LEFT JOIN operations o
+                   ON o.repo_id = r.repo_id AND r.project_id = $3 AND o.op_id = $2
+                 WHERE r.repo_id = $1",
+            )
+            .await?;
+        conn.arm_for_query("PostgreSQL read")?;
+        let res = run_pg_bounded(
+            "PostgreSQL read",
+            conn.client()
+                .query_opt(&stmt, &[&repo_id, &op_id, &expected_project_id]),
+        )
+        .await?;
+        conn.mark_clean_if_healthy(&res);
+        let row = res.map_err(map_pg_err)?;
+        let (actual_project, raw) = match row {
+            Some(r) => (Some(r.get::<_, String>(0)), r.get::<_, Option<Vec<u8>>>(1)),
+            None => (None, None),
+        };
+        crate::store::verify_optional_repo_project(
+            repo_id,
+            actual_project.as_deref(),
+            Some(expected_project_id),
+            "reading operations",
+        )?;
+        raw.map(|bytes| {
+            Operation::decode(bytes.as_slice()).map_err(|e| {
+                StoreError::Corruption(format!(
+                    "failed to decode PostgreSQL Operation protobuf: {e}"
+                ))
+            })
+        })
+        .transpose()
+    }
+
     pub(super) async fn resolve_operation_id_prefix_impl(
         &self,
         repo_id: &str,
@@ -742,6 +787,56 @@ impl PostgresMetadataStore {
         Ok(rows.into_iter().map(|r| r.get::<_, Vec<u8>>(0)).collect())
     }
 
+    pub(super) async fn resolve_operation_id_prefix_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached(
+                "SELECT r.project_id,
+                        COALESCE(
+                          ARRAY(
+                            SELECT o.op_id
+                            FROM operations o
+                            WHERE o.repo_id = r.repo_id
+                              AND r.project_id = $4
+                              AND o.op_id >= $2
+                              AND o.op_id <= $3
+                            ORDER BY o.op_id ASC
+                            LIMIT 2
+                          ),
+                          ARRAY[]::BYTEA[]
+                        )
+                 FROM repositories r
+                 WHERE r.repo_id = $1",
+            )
+            .await?;
+        conn.arm_for_query("PostgreSQL read")?;
+        let res = run_pg_bounded(
+            "PostgreSQL read",
+            conn.client()
+                .query_opt(&stmt, &[&repo_id, &min_id, &max_id, &expected_project_id]),
+        )
+        .await?;
+        conn.mark_clean_if_healthy(&res);
+        let row = res.map_err(map_pg_err)?;
+        let (actual_project, matches) = match row {
+            Some(r) => (Some(r.get::<_, String>(0)), r.get::<_, Vec<OpId>>(1)),
+            None => (None, Vec::new()),
+        };
+        crate::store::verify_optional_repo_project(
+            repo_id,
+            actual_project.as_deref(),
+            Some(expected_project_id),
+            "resolving operation prefixes",
+        )?;
+        Ok(matches)
+    }
+
     pub(super) async fn has_view_impl(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<bool> {
         let mut conn = self.checkout_guarded_client().await?;
         conn.arm_for_query("PostgreSQL read")?;
@@ -756,6 +851,46 @@ impl PostgresMetadataStore {
         conn.mark_clean_if_healthy(&res);
         let row = res.map_err(map_pg_err)?;
         Ok(row.is_some())
+    }
+
+    pub(super) async fn has_view_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<bool> {
+        let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached(
+                "SELECT r.project_id,
+                        EXISTS(
+                          SELECT 1 FROM views v
+                          WHERE v.repo_id = r.repo_id AND r.project_id = $3 AND v.view_id = $2
+                        )
+                 FROM repositories r
+                 WHERE r.repo_id = $1",
+            )
+            .await?;
+        conn.arm_for_query("PostgreSQL read")?;
+        let res = run_pg_bounded(
+            "PostgreSQL read",
+            conn.client()
+                .query_opt(&stmt, &[&repo_id, &view_id, &expected_project_id]),
+        )
+        .await?;
+        conn.mark_clean_if_healthy(&res);
+        let row = res.map_err(map_pg_err)?;
+        let (actual_project, exists) = match row {
+            Some(r) => (Some(r.get::<_, String>(0)), r.get::<_, bool>(1)),
+            None => (None, false),
+        };
+        crate::store::verify_optional_repo_project(
+            repo_id,
+            actual_project.as_deref(),
+            Some(expected_project_id),
+            "checking views",
+        )?;
+        Ok(exists)
     }
 
     pub(super) async fn get_view_impl(
@@ -777,6 +912,49 @@ impl PostgresMetadataStore {
         let row = res.map_err(map_pg_err)?;
         row.map(|r| {
             let bytes: Vec<u8> = r.get(0);
+            View::decode(bytes.as_slice()).map_err(|e| {
+                StoreError::Corruption(format!("failed to decode PostgreSQL View protobuf: {e}"))
+            })
+        })
+        .transpose()
+    }
+
+    pub(super) async fn get_view_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<Option<View>> {
+        let mut conn = self.checkout_guarded_client().await?;
+        let stmt = conn
+            .prepare_cached(
+                "SELECT r.project_id, v.proto_bytes
+                 FROM repositories r
+                 LEFT JOIN views v
+                   ON v.repo_id = r.repo_id AND r.project_id = $3 AND v.view_id = $2
+                 WHERE r.repo_id = $1",
+            )
+            .await?;
+        conn.arm_for_query("PostgreSQL read")?;
+        let res = run_pg_bounded(
+            "PostgreSQL read",
+            conn.client()
+                .query_opt(&stmt, &[&repo_id, &view_id, &expected_project_id]),
+        )
+        .await?;
+        conn.mark_clean_if_healthy(&res);
+        let row = res.map_err(map_pg_err)?;
+        let (actual_project, raw) = match row {
+            Some(r) => (Some(r.get::<_, String>(0)), r.get::<_, Option<Vec<u8>>>(1)),
+            None => (None, None),
+        };
+        crate::store::verify_optional_repo_project(
+            repo_id,
+            actual_project.as_deref(),
+            Some(expected_project_id),
+            "reading views",
+        )?;
+        raw.map(|bytes| {
             View::decode(bytes.as_slice()).map_err(|e| {
                 StoreError::Corruption(format!("failed to decode PostgreSQL View protobuf: {e}"))
             })

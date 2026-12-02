@@ -1136,6 +1136,16 @@ impl MetadataStore for NamespaceLookupCountingMeta {
     async fn get_operation(&self, repo_id: &str, op_id: &[u8]) -> StoreResult<Option<Operation>> {
         self.inner.get_operation(repo_id, op_id).await
     }
+    async fn get_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        op_id: &[u8],
+    ) -> StoreResult<Option<Operation>> {
+        self.inner
+            .get_operation_for_project(repo_id, expected_project_id, op_id)
+            .await
+    }
     async fn put_operation(&self, repo_id: &str, op_id: &[u8], op: &Operation) -> StoreResult<()> {
         self.inner.put_operation(repo_id, op_id, op).await
     }
@@ -1167,8 +1177,39 @@ impl MetadataStore for NamespaceLookupCountingMeta {
             .resolve_operation_id_prefix(repo_id, min_id, max_id)
             .await
     }
+    async fn resolve_operation_id_prefix_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> StoreResult<Vec<OpId>> {
+        self.inner
+            .resolve_operation_id_prefix_for_project(repo_id, expected_project_id, min_id, max_id)
+            .await
+    }
     async fn get_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<Option<View>> {
         self.inner.get_view(repo_id, view_id).await
+    }
+    async fn get_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<Option<View>> {
+        self.inner
+            .get_view_for_project(repo_id, expected_project_id, view_id)
+            .await
+    }
+    async fn has_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<bool> {
+        self.inner
+            .has_view_for_project(repo_id, expected_project_id, view_id)
+            .await
     }
     async fn put_view(&self, repo_id: &str, view_id: &[u8], view: &View) -> StoreResult<()> {
         self.inner.put_view(repo_id, view_id, view).await
@@ -1285,6 +1326,15 @@ impl MetadataStore for NamespaceLookupCountingMeta {
     ) -> StoreResult<Option<WorkspaceState>> {
         self.inner.get_workspace(repo_id, workspace_name).await
     }
+    async fn get_repo_project_and_workspace(
+        &self,
+        repo_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<Option<(String, Option<WorkspaceState>)>> {
+        self.inner
+            .get_repo_project_and_workspace(repo_id, workspace_name)
+            .await
+    }
     async fn put_workspace_cas(
         &self,
         workspace: &WorkspaceState,
@@ -1313,8 +1363,36 @@ impl MetadataStore for NamespaceLookupCountingMeta {
     async fn list_workspaces(&self, repo_id: &str) -> StoreResult<Vec<WorkspaceState>> {
         self.inner.list_workspaces(repo_id).await
     }
+    async fn list_workspaces_page_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        after_workspace_name: Option<&str>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> StoreResult<(Vec<WorkspaceState>, bool)> {
+        self.inner
+            .list_workspaces_page_for_project(
+                repo_id,
+                expected_project_id,
+                after_workspace_name,
+                limit,
+                max_bytes,
+            )
+            .await
+    }
     async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool> {
         self.inner.delete_workspace(repo_id, workspace_name).await
+    }
+    async fn delete_workspace_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<bool> {
+        self.inner
+            .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+            .await
     }
 }
 

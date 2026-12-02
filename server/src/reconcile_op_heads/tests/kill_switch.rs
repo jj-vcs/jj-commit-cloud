@@ -442,6 +442,26 @@ impl MetadataStore for KillSwitchSpyMetadataStore {
         }
         self.inner.get_operation(repo_id, op_id).await
     }
+    async fn get_operation_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        op_id: &[u8],
+    ) -> StoreResult<Option<ProtoOperation>> {
+        self.record_call();
+        let read_num = self.op_reads.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(hook) = self
+            .get_operation_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            hook(read_num);
+        }
+        self.inner
+            .get_operation_for_project(repo_id, expected_project_id, op_id)
+            .await
+    }
     async fn put_operation(
         &self,
         repo_id: &str,
@@ -481,9 +501,43 @@ impl MetadataStore for KillSwitchSpyMetadataStore {
             .resolve_operation_id_prefix(repo_id, min_id, max_id)
             .await
     }
+    async fn resolve_operation_id_prefix_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        min_id: &[u8],
+        max_id: &[u8],
+    ) -> StoreResult<Vec<crate::store::OpId>> {
+        self.record_call();
+        self.inner
+            .resolve_operation_id_prefix_for_project(repo_id, expected_project_id, min_id, max_id)
+            .await
+    }
     async fn get_view(&self, repo_id: &str, view_id: &[u8]) -> StoreResult<Option<ProtoView>> {
         self.record_call();
         self.inner.get_view(repo_id, view_id).await
+    }
+    async fn get_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<Option<ProtoView>> {
+        self.record_call();
+        self.inner
+            .get_view_for_project(repo_id, expected_project_id, view_id)
+            .await
+    }
+    async fn has_view_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        view_id: &[u8],
+    ) -> StoreResult<bool> {
+        self.record_call();
+        self.inner
+            .has_view_for_project(repo_id, expected_project_id, view_id)
+            .await
     }
     async fn put_view(&self, repo_id: &str, view_id: &[u8], view: &ProtoView) -> StoreResult<()> {
         self.record_write();
@@ -631,6 +685,16 @@ impl MetadataStore for KillSwitchSpyMetadataStore {
         self.record_call();
         self.inner.get_workspace(repo_id, workspace_name).await
     }
+    async fn get_repo_project_and_workspace(
+        &self,
+        repo_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<Option<(String, Option<jj_server_common::workspace::WorkspaceState>)>> {
+        self.record_call();
+        self.inner
+            .get_repo_project_and_workspace(repo_id, workspace_name)
+            .await
+    }
     async fn put_workspace_cas(
         &self,
         workspace: &jj_server_common::workspace::WorkspaceState,
@@ -665,9 +729,39 @@ impl MetadataStore for KillSwitchSpyMetadataStore {
         self.record_call();
         self.inner.list_workspaces(repo_id).await
     }
+    async fn list_workspaces_page_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        after_workspace_name: Option<&str>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> StoreResult<(Vec<jj_server_common::workspace::WorkspaceState>, bool)> {
+        self.record_call();
+        self.inner
+            .list_workspaces_page_for_project(
+                repo_id,
+                expected_project_id,
+                after_workspace_name,
+                limit,
+                max_bytes,
+            )
+            .await
+    }
     async fn delete_workspace(&self, repo_id: &str, workspace_name: &str) -> StoreResult<bool> {
         self.record_write();
         self.inner.delete_workspace(repo_id, workspace_name).await
+    }
+    async fn delete_workspace_for_project(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<bool> {
+        self.record_write();
+        self.inner
+            .delete_workspace_for_project(repo_id, expected_project_id, workspace_name)
+            .await
     }
 }
 

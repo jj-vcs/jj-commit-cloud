@@ -632,7 +632,21 @@ async fn test_spanner_shared_project_deduplicates_objects_and_paginates_list_com
         .unwrap();
     assert_eq!(
         store.get_workspace("agent-1", "sandbox-01").await.unwrap(),
-        Some(advanced_ws)
+        Some(advanced_ws.clone())
+    );
+    assert_eq!(
+        store
+            .get_workspace_with_project("agent-1", "sandbox-01")
+            .await
+            .unwrap(),
+        ("shared-proj".to_string(), Some(advanced_ws))
+    );
+    assert_eq!(
+        store
+            .get_workspace_with_project("agent-1", "absent-ws")
+            .await
+            .unwrap(),
+        ("shared-proj".to_string(), None)
     );
     assert_eq!(store.list_workspaces("agent-1").await.unwrap().len(), 1);
 
@@ -1982,6 +1996,12 @@ async fn test_spanner_delete_repository_atomic_fast_path_unconditional_replaceme
             .await
             .unwrap()
             .is_none()
+    );
+    assert_eq!(
+        meta.get_repo_project_and_workspace("repo-cap", "ws-3")
+            .await
+            .unwrap(),
+        None
     );
     assert!(meta.list_workspaces("repo-cap").await.unwrap().is_empty());
     assert_eq!(

@@ -215,6 +215,17 @@ impl CompositeStore {
     /// Resolves the `project_id` bound to `repo_id` (consulting the opt-in cache when
     /// enabled), returning `StoreError::RepoNotFound` when `repo_id` has not been registered.
     pub async fn resolve_repo_project(&self, repo_id: &str, action: &str) -> StoreResult<String> {
+        let (project_id, _) = self
+            .resolve_repo_project_with_cache_status(repo_id, action)
+            .await?;
+        Ok(project_id)
+    }
+
+    pub(crate) async fn resolve_repo_project_with_cache_status(
+        &self,
+        repo_id: &str,
+        action: &str,
+    ) -> StoreResult<(String, bool)> {
         if let Some(cache) = &self.repo_projects
             && let Some(cached) = cache
                 .read()
@@ -222,7 +233,7 @@ impl CompositeStore {
                 .get(repo_id)
                 .cloned()
         {
-            return Ok(cached);
+            return Ok((cached, true));
         }
         let project_id = self
             .metadata
@@ -238,7 +249,36 @@ impl CompositeStore {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(repo_id.to_string(), project_id.clone());
         }
-        Ok(project_id)
+        Ok((project_id, false))
+    }
+
+    pub(crate) async fn get_repo_project_id_uncached(
+        &self,
+        repo_id: &str,
+    ) -> StoreResult<Option<String>> {
+        let actual = self.metadata.get_repo_project_id(repo_id).await?;
+        match &actual {
+            None => self.evict_repo_project(repo_id),
+            Some(actual_proj) => self.evict_repo_project_if_cached_differs(repo_id, actual_proj),
+        }
+        Ok(actual)
+    }
+
+    pub(crate) async fn resolve_project_namespace_uncached(
+        &self,
+        namespace_id: &str,
+        action: &str,
+    ) -> StoreResult<String> {
+        if self.metadata.is_project_registered(namespace_id).await? {
+            self.evict_repo_project_if_cached_differs(namespace_id, namespace_id);
+            return Ok(namespace_id.to_string());
+        }
+        self.get_repo_project_id_uncached(namespace_id)
+            .await?
+            .ok_or_else(|| StoreError::RepoNotFound {
+                repo_id: namespace_id.to_string(),
+                action: action.to_string(),
+            })
     }
 
     /// Resolves `namespace_id` for `BackendService` object operations: checks `Projects`
@@ -249,13 +289,24 @@ impl CompositeStore {
         namespace_id: &str,
         action: &str,
     ) -> StoreResult<String> {
+        let (project_id, _) = self
+            .resolve_project_namespace_with_cache_status(namespace_id, action)
+            .await?;
+        Ok(project_id)
+    }
+
+    pub(crate) async fn resolve_project_namespace_with_cache_status(
+        &self,
+        namespace_id: &str,
+        action: &str,
+    ) -> StoreResult<(String, bool)> {
         if let Some(cache) = &self.registered_projects
             && cache
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(namespace_id)
         {
-            return Ok(namespace_id.to_string());
+            return Ok((namespace_id.to_string(), false));
         }
         if let Some(cache) = &self.repo_projects
             && let Some(cached) = cache
@@ -264,7 +315,7 @@ impl CompositeStore {
                 .get(namespace_id)
                 .cloned()
         {
-            return Ok(cached);
+            return Ok((cached, true));
         }
         if self.metadata.is_project_registered(namespace_id).await? {
             if let Some(cache) = &self.registered_projects {
@@ -273,9 +324,10 @@ impl CompositeStore {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(namespace_id.to_string(), ());
             }
-            return Ok(namespace_id.to_string());
+            return Ok((namespace_id.to_string(), false));
         }
-        self.resolve_repo_project(namespace_id, action).await
+        self.resolve_repo_project_with_cache_status(namespace_id, action)
+            .await
     }
 
     pub async fn ensure_repo_registered(&self, repo_id: &str, action: &str) -> StoreResult<()> {
@@ -293,7 +345,7 @@ impl CompositeStore {
         }
     }
 
-    pub(super) fn evict_repo_project_if_cached_matches(&self, repo_id: &str, expected: &str) {
+    pub(crate) fn evict_repo_project_if_cached_matches(&self, repo_id: &str, expected: &str) {
         if let Some(cache) = &self.repo_projects {
             let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
             if guard.get(repo_id).map(String::as_str) == Some(expected) {
@@ -767,15 +819,28 @@ mod tests {
             "proj-b"
         );
 
-        // get_workspace_with_project -> FailedPrecondition -> evicts stale proj-a
+        // get_workspace_with_project reads live proj-b atomically and evicts stale cached proj-a
         seed_and_rebind(&store, &meta).await;
-        assert!(matches!(
-            store.get_workspace_with_project(repo_rebound, "ws-1").await,
-            Err(StoreError::FailedPrecondition(_))
-        ));
+        let (ws_live_proj, ws_opt) = store
+            .get_workspace_with_project(repo_rebound, "ws-1")
+            .await
+            .unwrap();
+        assert_eq!(ws_live_proj, "proj-b");
+        assert!(ws_opt.is_none());
         assert_eq!(
             store
-                .resolve_repo_project(repo_rebound, "after get_ws_with_proj mismatch")
+                .repo_projects
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()
+                .get(repo_rebound),
+            None,
+            "get_workspace_with_project must evict stale cached binding differing from live project"
+        );
+        assert_eq!(
+            store
+                .resolve_repo_project(repo_rebound, "after get_ws_with_proj rebind")
                 .await
                 .unwrap(),
             "proj-b"

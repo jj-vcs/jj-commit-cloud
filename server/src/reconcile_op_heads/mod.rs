@@ -252,7 +252,18 @@ pub async fn reconcile_repo_op_heads_proto_with_policy_and_metrics(
     kill_switch: Option<&ReconcileKillSwitch>,
     metrics: Option<&crate::metrics::ServerMetrics>,
 ) -> Result<jj_server_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
-    match reconcile_repo_op_heads_with_policy_and_budgets(
+    reconcile_repo_op_heads_proto_with_access_policy(store, repo_id, kill_switch, metrics, None)
+        .await
+}
+
+pub(crate) async fn reconcile_repo_op_heads_proto_with_access_policy(
+    store: Arc<CompositeStore>,
+    repo_id: &str,
+    kill_switch: Option<&ReconcileKillSwitch>,
+    metrics: Option<&crate::metrics::ServerMetrics>,
+    project_access: Option<(&crate::auth::ProjectAccessPolicy, &str)>,
+) -> Result<jj_server_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+    match reconcile_repo_op_heads_with_policy_budgets_and_access(
         store,
         repo_id,
         kill_switch,
@@ -260,6 +271,7 @@ pub async fn reconcile_repo_op_heads_proto_with_policy_and_metrics(
         MAX_OP_WALK_VISITED,
         GLOBAL_RECONCILE_SLOTS.clone(),
         metrics,
+        project_access,
     )
     .await
     {
@@ -364,6 +376,7 @@ async fn reconcile_repo_op_heads_with_slots(
     }
 }
 
+#[cfg(test)]
 async fn reconcile_repo_op_heads_with_policy_and_budgets(
     store: Arc<CompositeStore>,
     repo_id: &str,
@@ -372,6 +385,30 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
     max_op_walk_visited: usize,
     reconcile_slots: Arc<tokio::sync::Semaphore>,
     metrics: Option<&crate::metrics::ServerMetrics>,
+) -> Result<ReconcileOutcome, ReconcilePolicyError> {
+    reconcile_repo_op_heads_with_policy_budgets_and_access(
+        store,
+        repo_id,
+        kill_switch,
+        walk_limits,
+        max_op_walk_visited,
+        reconcile_slots,
+        metrics,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_repo_op_heads_with_policy_budgets_and_access(
+    store: Arc<CompositeStore>,
+    repo_id: &str,
+    kill_switch: Option<&ReconcileKillSwitch>,
+    walk_limits: IndexWalkLimits,
+    max_op_walk_visited: usize,
+    reconcile_slots: Arc<tokio::sync::Semaphore>,
+    metrics: Option<&crate::metrics::ServerMetrics>,
+    project_access: Option<(&crate::auth::ProjectAccessPolicy, &str)>,
 ) -> Result<ReconcileOutcome, ReconcilePolicyError> {
     const MAX_RETRIES: usize = 6;
     const BASE_BACKOFF_MS: u64 = 20;
@@ -388,7 +425,10 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
     }
     // Fast path when heads are already converged (single atomic project + op_heads lookup);
     // Quarantine still fails closed first.
-    let (_, initial_heads) = store.get_repo_project_and_op_heads(repo_id).await?;
+    let (initial_project_id, initial_heads) = store.get_repo_project_and_op_heads(repo_id).await?;
+    if let Some((policy, sa_sub)) = project_access {
+        policy.check_service_account(&initial_project_id, sa_sub)?;
+    }
     let mode = check_quarantine(kill_switch, repo_id, None)?;
     if initial_heads.len() <= 1 {
         return Ok(ReconcileOutcome::Merged(single_head_response(
@@ -438,6 +478,9 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
             .into());
         }
         let (project_id, heads) = store.get_repo_project_and_op_heads(repo_id).await?;
+        if let Some((policy, sa_sub)) = project_access {
+            policy.check_service_account(&project_id, sa_sub)?;
+        }
         let mode = check_quarantine(kill_switch, repo_id, Some(attempt))?;
         if heads.len() <= 1 {
             return Ok(ReconcileOutcome::Merged(single_head_response(
@@ -624,7 +667,11 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
             Err(err) => {
                 let mode = check_quarantine(kill_switch, repo_id, Some(attempt))?;
                 if mode == ReconcileRepoMode::Bypass && err.transient {
-                    let (_, heads) = store.get_repo_project_and_op_heads(repo_id).await?;
+                    let (bypass_project_id, heads) =
+                        store.get_repo_project_and_op_heads(repo_id).await?;
+                    if let Some((policy, sa_sub)) = project_access {
+                        policy.check_service_account(&bypass_project_id, sa_sub)?;
+                    }
                     check_quarantine(kill_switch, repo_id, Some(attempt))?;
                     if heads.len() <= 1 {
                         return Ok(ReconcileOutcome::Merged(single_head_response(
@@ -657,6 +704,23 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
                     tokio::time::sleep(sleep_dur).await;
                     attempt += 1;
                 } else {
+                    if let Some((policy, sa_sub)) = project_access
+                        && err.status.code() == tonic::Code::FailedPrecondition
+                        && err.status.message().contains("belongs to project '")
+                    {
+                        match crate::auth::parse_repo_project_mismatch_actual(
+                            err.status.message(),
+                            repo_id,
+                            &project_id,
+                        ) {
+                            Some(actual_project_id) => {
+                                policy.check_service_account(actual_project_id, sa_sub)?;
+                            }
+                            None => {
+                                policy.check_service_account("", sa_sub)?;
+                            }
+                        }
+                    }
                     return Err(ReconcilePolicyError::Other(err.status));
                 }
             }

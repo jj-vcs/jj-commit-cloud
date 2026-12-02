@@ -51,19 +51,28 @@ use sha2::{Digest as _, Sha256};
 use tonic::Status;
 use tracing::{debug, warn};
 
+pub mod acl;
 mod authorized_store;
 mod bearer;
+pub mod commit_token;
 mod oidc;
 #[cfg(test)]
 mod tests;
 mod tokenreview;
 
+pub use acl::ProjectAccessPolicy;
+pub(crate) use authorized_store::parse_repo_project_mismatch_actual;
 pub use authorized_store::{AuthorizedStore, AuthorizedStoreFactory, ReadAccess, WriteAccess};
 pub use bearer::{
     BearerAuthInterceptor, MAX_BEARER_TOKEN_BYTES, enforce_bind_auth_policy, is_loopback_host,
     load_tokens_from_file, resolve_listen_addrs, scrub_tokens,
 };
 use bearer::{ScrubbedToken, extract_http_bearer_token};
+pub use commit_token::{
+    COMMIT_TOKEN_HEADER, COMMIT_TOKEN_PREFIX, CommitTokenAuthority, CommitTokenClaims,
+    CommitTokenScope, DEFAULT_COMMIT_TOKEN_TTL_SECONDS, MAX_COMMIT_TOKEN_TTL_SECONDS,
+    is_commit_scoped_allowed_path, is_commit_scoped_token,
+};
 pub use oidc::{OidcAuthConfig, OidcValidator};
 pub use tokenreview::{K8sTokenReviewConfig, K8sTokenReviewValidator};
 
@@ -187,12 +196,13 @@ fn log_backend_failure(limiter: &BackendWarnRateLimiter, backend: &str, reason: 
 }
 
 /// Distinguishes how a gRPC caller was authenticated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CallerKind {
     StaticToken,
     OidcActor,
     OidcUser,
     K8sServiceAccount,
+    CommitScoped,
 }
 
 impl CallerKind {
@@ -203,6 +213,7 @@ impl CallerKind {
             Self::OidcActor => "oidc_actor",
             Self::OidcUser => "oidc_user",
             Self::K8sServiceAccount => "k8s_service_account",
+            Self::CommitScoped => "commit_scoped",
         }
     }
 }
@@ -240,7 +251,7 @@ pub(super) fn compute_stable_caller_key(
     audience: Option<&str>,
 ) -> Option<String> {
     let kind_tag = match identity.kind {
-        CallerKind::StaticToken => return None,
+        CallerKind::StaticToken | CallerKind::CommitScoped => return None,
         CallerKind::OidcActor => "oidc-actor",
         CallerKind::OidcUser => "oidc-user",
         CallerKind::K8sServiceAccount => "k8s-sa",
@@ -280,7 +291,12 @@ pub struct ServerAuthConfig {
 }
 
 impl ServerAuthConfig {
-    /// Returns `true` when any authentication backend is enabled.
+    /// Returns `true` when any bearer authentication backend (static tokens, OIDC, or Kubernetes
+    /// `TokenReview`) is enabled.
+    ///
+    /// Note that this excludes [`CommitTokenAuthority`], which is attached separately to
+    /// [`ServerAuthLayer`]. Prefer [`ServerAuthLayer::is_enabled`] when checking whether the
+    /// constructed auth layer enforces authentication.
     pub fn is_enabled(&self) -> bool {
         self.static_tokens.is_enabled() || self.oidc.is_some() || self.k8s_tokenreview.is_some()
     }
@@ -479,6 +495,35 @@ fn validate_identity_text(value: &str, field: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+/// Extracts and validates an optional `x-jj-server-commit-token` header from incoming gRPC
+/// metadata.
+pub fn extract_commit_token_header(headers: &http::HeaderMap) -> Result<Option<String>, Status> {
+    let mut values = headers.get_all(COMMIT_TOKEN_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(Status::unauthenticated(
+            "multiple x-jj-server-commit-token headers are not allowed",
+        ));
+    }
+    if first.len() > MAX_BEARER_TOKEN_BYTES {
+        return Err(Status::unauthenticated(
+            "x-jj-server-commit-token header exceeds maximum length",
+        ));
+    }
+    let raw = first.to_str().map_err(|_| {
+        Status::unauthenticated("x-jj-server-commit-token header contains non-ASCII bytes")
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Status::unauthenticated(
+            "x-jj-server-commit-token header must not be empty",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 /// Returns `true` when `path` targets the unauthenticated gRPC health service
 /// (`/grpc.health.v1.Health/{Check,Watch}`).
 pub fn is_health_check_path(path: &str) -> bool {
@@ -636,6 +681,7 @@ struct ServerAuthState {
     static_tokens: BearerAuthInterceptor,
     oidc: Option<OidcValidator>,
     k8s_tokenreview: Option<K8sTokenReviewValidator>,
+    commit_tokens: Arc<CommitTokenAuthority>,
     oidc_backend_warn_limiter: BackendWarnRateLimiter,
     k8s_backend_warn_limiter: BackendWarnRateLimiter,
 }
@@ -646,6 +692,7 @@ impl std::fmt::Debug for ServerAuthState {
             .field("static_tokens", &self.static_tokens)
             .field("oidc", &self.oidc)
             .field("k8s_tokenreview", &self.k8s_tokenreview)
+            .field("commit_tokens", &self.commit_tokens)
             .finish_non_exhaustive()
     }
 }
@@ -655,18 +702,23 @@ impl ServerAuthState {
         static_tokens: BearerAuthInterceptor,
         oidc: Option<OidcValidator>,
         k8s_tokenreview: Option<K8sTokenReviewValidator>,
+        commit_tokens: Arc<CommitTokenAuthority>,
     ) -> Self {
         Self {
             static_tokens,
             oidc,
             k8s_tokenreview,
+            commit_tokens,
             oidc_backend_warn_limiter: BackendWarnRateLimiter::new(BACKEND_WARN_LOG_INTERVAL),
             k8s_backend_warn_limiter: BackendWarnRateLimiter::new(BACKEND_WARN_LOG_INTERVAL),
         }
     }
 
     fn is_enabled(&self) -> bool {
-        self.static_tokens.is_enabled() || self.oidc.is_some() || self.k8s_tokenreview.is_some()
+        self.static_tokens.is_enabled()
+            || self.oidc.is_some()
+            || self.k8s_tokenreview.is_some()
+            || self.commit_tokens.is_configured()
     }
 
     fn enforce_actor_repo_suffix(&self) -> bool {
@@ -760,6 +812,16 @@ pub struct ServerAuthLayer {
 
 impl ServerAuthLayer {
     pub fn new(config: ServerAuthConfig) -> Result<Self, String> {
+        Self::new_with_commit_tokens(config, Arc::new(CommitTokenAuthority::disabled()))
+    }
+
+    /// Constructs a [`ServerAuthLayer`] with an attached [`CommitTokenAuthority`] used to verify
+    /// `jjscs1.*` commit-scoped read-only tokens presented via `x-jj-server-commit-token` or
+    /// `Authorization: Bearer jjscs1.*`.
+    pub fn new_with_commit_tokens(
+        config: ServerAuthConfig,
+        commit_tokens: Arc<CommitTokenAuthority>,
+    ) -> Result<Self, String> {
         let oidc = config.oidc.map(OidcValidator::new).transpose()?;
         let k8s_tokenreview = config
             .k8s_tokenreview
@@ -770,6 +832,7 @@ impl ServerAuthLayer {
                 config.static_tokens,
                 oidc,
                 k8s_tokenreview,
+                commit_tokens,
             )),
         })
     }
@@ -782,7 +845,12 @@ impl ServerAuthLayer {
         k8s_tokenreview: Option<K8sTokenReviewValidator>,
     ) -> Self {
         Self {
-            inner: Arc::new(ServerAuthState::new(static_tokens, oidc, k8s_tokenreview)),
+            inner: Arc::new(ServerAuthState::new(
+                static_tokens,
+                oidc,
+                k8s_tokenreview,
+                Arc::new(CommitTokenAuthority::disabled()),
+            )),
         }
     }
 
@@ -792,6 +860,7 @@ impl ServerAuthLayer {
                 BearerAuthInterceptor::default(),
                 None,
                 None,
+                Arc::new(CommitTokenAuthority::disabled()),
             )),
         }
     }
@@ -849,7 +918,47 @@ where
 
         Box::pin(async move {
             let path = req.uri().path();
-            if is_health_check_path(path) || !auth.is_enabled() {
+            if is_health_check_path(path) {
+                return inner.call(req).await;
+            }
+
+            // Explicit `x-jj-server-commit-token` header (or `Authorization: Bearer jjscs1.*`)
+            // always authenticates strictly as a read-only single-commit credential.
+            let commit_token_candidate = match extract_commit_token_header(req.headers()) {
+                Ok(Some(tok)) => Some(ScrubbedToken::new(tok)),
+                Ok(None) => extract_http_bearer_token(req.headers())
+                    .ok()
+                    .filter(|tok| is_commit_scoped_token(tok))
+                    .map(|tok| ScrubbedToken::new(tok.to_string())),
+                Err(status) => return Ok(status.into_http()),
+            };
+            if let Some(commit_tok) = commit_token_candidate {
+                let claims = match auth.commit_tokens.verify(commit_tok.as_str()) {
+                    Ok(c) => c,
+                    Err(status) => return Ok(status.into_http()),
+                };
+                drop(commit_tok);
+                if !is_commit_scoped_allowed_path(path) {
+                    return Ok(Status::permission_denied(
+                        "commit-scoped credentials are restricted to single-commit read RPCs",
+                    )
+                    .into_http());
+                }
+                let scope = CommitTokenScope::from(&claims);
+                let identity = CallerIdentity {
+                    subject: claims.sub,
+                    actor_uid: None,
+                    actor_name: None,
+                    atespace: None,
+                    is_worker_for_actor: true,
+                    kind: CallerKind::CommitScoped,
+                };
+                req.extensions_mut().insert(identity);
+                req.extensions_mut().insert(scope);
+                return inner.call(req).await;
+            }
+
+            if !auth.is_enabled() {
                 return inner.call(req).await;
             }
 

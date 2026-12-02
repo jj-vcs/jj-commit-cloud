@@ -25,8 +25,8 @@ use google_cloud_spanner::statement::Statement;
 use jj_server_common::workspace::WorkspaceState;
 
 use super::codec::{
-    decode_workspace_row, drain_first_row, is_already_exists, map_spanner_err,
-    validate_workspace_tree_ids,
+    build_statement_with_deadline, decode_workspace_row, drain_first_row, is_already_exists,
+    map_spanner_err, validate_workspace_tree_ids,
 };
 use super::{SpannerMetadataStore, TxAction};
 use crate::store::{StoreError, StoreResult, verify_optional_repo_project};
@@ -267,6 +267,68 @@ impl SpannerMetadataStore {
         .await
     }
 
+    pub(super) async fn get_repo_project_and_workspace_impl(
+        &self,
+        repo_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<Option<(String, Option<WorkspaceState>)>> {
+        crate::resilience::run_with_rpc_deadline("Spanner read", async {
+            let stmt = Statement::builder(
+                "SELECT r.ProjectId,
+                        w.User, w.CommitId, w.OperationId, w.TreeId,
+                        w.TreeIds, w.ConflictLabels, w.SparsePatterns
+                 FROM Repositories AS r
+                 LEFT JOIN Workspaces AS w
+                   ON w.RepoId = r.RepoId
+                  AND w.WorkspaceName = @ws
+                 WHERE r.RepoId = @repo_id
+                   AND ARRAY_LENGTH(r.OpHeads) > 0",
+            )
+            .add_param("repo_id", repo_id)
+            .add_param("ws", workspace_name);
+
+            let mut rs = self.single_use_query(stmt).await?;
+            let Some(row) = rs.next().await.transpose().map_err(map_spanner_err)? else {
+                return Ok(None);
+            };
+            let project_id: String = row.get("ProjectId").map_err(map_spanner_err)?;
+            let user: Option<String> = row.get("User").map_err(map_spanner_err)?;
+            let ws = match user {
+                Some(user) => {
+                    let commit_id: Vec<u8> = row.get("CommitId").map_err(map_spanner_err)?;
+                    let operation_id: Vec<u8> = row.get("OperationId").map_err(map_spanner_err)?;
+                    let tree_id: Vec<u8> = row.get("TreeId").map_err(map_spanner_err)?;
+                    let mut tree_ids: Vec<Vec<u8>> = row.get("TreeIds").map_err(map_spanner_err)?;
+                    if tree_ids.is_empty() && !tree_id.is_empty() {
+                        tree_ids.push(tree_id.clone());
+                    }
+                    validate_workspace_tree_ids(repo_id, workspace_name, &tree_ids)?;
+                    let conflict_labels: Vec<String> =
+                        row.get("ConflictLabels").map_err(map_spanner_err)?;
+                    let sparse_patterns: Vec<String> =
+                        row.get("SparsePatterns").map_err(map_spanner_err)?;
+
+                    #[allow(deprecated)]
+                    Some(WorkspaceState {
+                        repo_id: repo_id.to_string(),
+                        user,
+                        workspace_name: workspace_name.to_string(),
+                        commit_id,
+                        operation_id,
+                        tree_id,
+                        sparse_patterns,
+                        tree_ids,
+                        conflict_labels,
+                        sparse_patterns_set: true,
+                    })
+                }
+                None => None,
+            };
+            Ok(Some((project_id, ws)))
+        })
+        .await
+    }
+
     pub(super) async fn list_workspaces_impl(
         &self,
         repo_id: &str,
@@ -354,25 +416,157 @@ impl SpannerMetadataStore {
         .await
     }
 
+    pub(super) async fn list_workspaces_page_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        after_workspace_name: Option<&str>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> StoreResult<(Vec<WorkspaceState>, bool)> {
+        crate::resilience::run_with_rpc_deadline("Spanner read", async {
+            let ro_tx = self
+                .ro_transaction()?
+                .build()
+                .await
+                .map_err(map_spanner_err)?;
+
+            let repo_stmt = build_statement_with_deadline(
+                Statement::builder(
+                    "SELECT ProjectId, OpHeads FROM Repositories WHERE RepoId = @repo_id",
+                )
+                .add_param("repo_id", repo_id),
+            )?;
+            let mut repo_rs = ro_tx
+                .execute_query(repo_stmt)
+                .await
+                .map_err(map_spanner_err)?;
+            let actual_project_id: Option<String> =
+                if let Some(row) = repo_rs.next().await.transpose().map_err(map_spanner_err)? {
+                    let op_heads: Vec<Vec<u8>> = row.get("OpHeads").map_err(map_spanner_err)?;
+                    if op_heads.is_empty() {
+                        None
+                    } else {
+                        Some(row.get("ProjectId").map_err(map_spanner_err)?)
+                    }
+                } else {
+                    None
+                };
+            verify_optional_repo_project(
+                repo_id,
+                actual_project_id.as_deref(),
+                Some(expected_project_id),
+                "listing workspaces",
+            )?;
+            if limit == 0 {
+                return Ok((Vec::new(), false));
+            }
+
+            let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+            let stmt = build_statement_with_deadline(match after_workspace_name {
+                Some(after_ws) => Statement::builder(
+                    "SELECT User, WorkspaceName, CommitId, OperationId, TreeId, TreeIds, ConflictLabels, SparsePatterns
+                     FROM Workspaces
+                     WHERE RepoId = @repo_id
+                       AND WorkspaceName > @after_ws
+                     ORDER BY WorkspaceName ASC
+                     LIMIT @limit",
+                )
+                .add_param("repo_id", repo_id)
+                .add_param("after_ws", after_ws)
+                .add_param("limit", fetch_limit),
+                None => Statement::builder(
+                    "SELECT User, WorkspaceName, CommitId, OperationId, TreeId, TreeIds, ConflictLabels, SparsePatterns
+                     FROM Workspaces
+                     WHERE RepoId = @repo_id
+                     ORDER BY WorkspaceName ASC
+                     LIMIT @limit",
+                )
+                .add_param("repo_id", repo_id)
+                .add_param("limit", fetch_limit),
+            })?;
+
+            let mut rs = ro_tx.execute_query(stmt).await.map_err(map_spanner_err)?;
+            let mut out = Vec::new();
+            let mut response_bytes = 0usize;
+            let mut has_more = false;
+            while let Some(row) = rs.next().await.transpose().map_err(map_spanner_err)? {
+                let ws = decode_workspace_row(repo_id, &row)?;
+                let entry_bytes = crate::store::workspace_list_entry_bytes(&ws);
+                if out.len() >= limit
+                    || max_bytes.is_some_and(|cap| {
+                        !out.is_empty() && response_bytes.saturating_add(entry_bytes) > cap
+                    })
+                {
+                    has_more = true;
+                    break;
+                }
+                response_bytes = response_bytes.saturating_add(entry_bytes);
+                out.push(ws);
+            }
+            Ok((out, has_more))
+        })
+        .await
+    }
+
     pub(super) async fn delete_workspace_impl(
         &self,
         repo_id: &str,
         workspace_name: &str,
     ) -> StoreResult<bool> {
+        self.delete_workspace_inner(repo_id, None, workspace_name)
+            .await
+    }
+
+    pub(super) async fn delete_workspace_for_project_impl(
+        &self,
+        repo_id: &str,
+        expected_project_id: &str,
+        workspace_name: &str,
+    ) -> StoreResult<bool> {
+        self.delete_workspace_inner(repo_id, Some(expected_project_id), workspace_name)
+            .await
+    }
+
+    async fn delete_workspace_inner(
+        &self,
+        repo_id: &str,
+        expected_project_id: Option<&str>,
+        workspace_name: &str,
+    ) -> StoreResult<bool> {
         let repo_id = repo_id.to_string();
+        let expected_project_id = expected_project_id.map(ToOwned::to_owned);
         let workspace_name = workspace_name.to_string();
 
         self.run_rw_tx(async move |tx| {
-            let repo_stmt =
-                Statement::builder("SELECT OpHeads FROM Repositories WHERE RepoId = @repo_id")
-                    .add_param("repo_id", &repo_id)
-                    .build();
+            let repo_stmt = Statement::builder(
+                "SELECT ProjectId, OpHeads FROM Repositories WHERE RepoId = @repo_id",
+            )
+            .add_param("repo_id", &repo_id)
+            .build();
             let repo_rs = tx.execute_query(repo_stmt).await?;
-            let Some(repo_row) = drain_first_row(repo_rs).await? else {
-                return Ok(TxAction::Rollback(Ok(false)));
-            };
-            let op_heads: Vec<Vec<u8>> = repo_row.get("OpHeads")?;
-            if op_heads.is_empty() {
+            let actual_project_id: Option<String> =
+                if let Some(repo_row) = drain_first_row(repo_rs).await? {
+                    let op_heads: Vec<Vec<u8>> = repo_row.get("OpHeads")?;
+                    if op_heads.is_empty() {
+                        None
+                    } else {
+                        Some(repo_row.get("ProjectId")?)
+                    }
+                } else {
+                    None
+                };
+
+            if let Some(expected_proj) = expected_project_id.as_deref() {
+                if let Err(err) = verify_optional_repo_project(
+                    &repo_id,
+                    actual_project_id.as_deref(),
+                    Some(expected_proj),
+                    "deleting workspaces",
+                ) {
+                    return Ok(TxAction::Rollback(Err(err)));
+                }
+            } else if actual_project_id.is_none() {
                 return Ok(TxAction::Rollback(Ok(false)));
             }
 
