@@ -19,22 +19,29 @@ Apply these conventions alongside [AGENTS.md](../AGENTS.md) when drafting or edi
 
 ## Diagram Conventions (Mermaid)
 
-Use Mermaid (`mermaid` blocks) for timelines (`sequenceDiagram`) and layouts (`flowchart TD`), inserting `<br/>` breaks and quoting labels so diagrams fit page width. Place an HTML comment (`<!-- ... -->`) above every diagram stating its palette and how to edit it:
+Use Mermaid `flowchart` and `sequenceDiagram` blocks under 850px wide with `<br/>` breaks, matching [README.md](../README.md): rounded boxes (`rx:10,ry:10`), curvy `basis` edges, `#4C7BD9` 1.5px arrows, and no green or yellow fills. Omit `"theme"` on flowcharts (and `color:` on translucent nodes) so GitHub auto-switches Light/Dark text and edge labels, using translucent 8-digit hex fills for nodes and subgraphs (`fill:#4C7BD912,stroke:#4C7BD966,rx:12,ry:12`). Set `subGraphTitleMargin` when arrows enter subgraphs from above. Use cylinders only for storage systems, not tables.
+
+* **Palette:** Indigo (#4051B5/#6C7EE1, white text) for focal server, project, gate, runner, or final step; subtle blue (#4C7BD90F/#4C7BD9) for clients, hierarchy workspaces, or steps; medium blue (#4C7BD924/#4C7BD9) for project graph, hierarchy repos, coordinators, or metadata stores; sky blue (#2F9FDF24/#2F9FDF) for object stores or blob metadata; amber (#E07A3824/#D9732B) for repo OpLog, views, or repo tables; violet (#8E6CC424/#8E6CC4) for caches, verification, or tooling.
+* **Edges and sequences:** Use `-->` for primary or `INTERLEAVE` edges, `-.->` for optional, fallback, planned, or reference edges, and `stroke-dasharray:5 4` on any role for companion, external, fallback, or planned items. Style sequences with `theme: "base"`, indigo actors (#4051B5/#6C7EE1, white text), #223052 notes and `par`/`alt` boxes (#EDF2FA text), and #4C7BD9 lifelines and text; omit semicolons in `Note` lines. Add an HTML comment above each diagram for its palette and edits:
 
 <!--
 Diagram styling and update instructions:
-- Uses Mermaid flowchart TD with quoted node labels, <br/> line breaks, and palette classes (#e1f5fe fill, #01579b border for active components; #e8f5e9 fill, #2e7d32 border for storage backends).
-- To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
+- Mermaid flowchart TD with Light/Dark-adaptive translucent jj palette and curvy basis arrows.
+- Edit nodes or edges below and preview in Markdown.
 -->
 ```mermaid
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 22, "rankSpacing": 36, "padding": 10}}}%%
 flowchart TD
-    classDef component fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef storage fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef client fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef server fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef store fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px;
 
-    Cli["jj CLI<br/>(Standard jj + jj cc)"]:::component
-    Lib["cc-lib<br/>(Backend & OpStore)"]:::component
-    Server["jj-cc-server<br/>(BackendService & OpStoreService)"]:::component
-    Store["CompositeStore<br/>(MetadataStore & BlobStore)"]:::storage
+    Cli("jj CLI<br/>Standard jj + jj cc"):::client
+    Lib("cc-lib<br/>Backend & OpStore"):::client
+    Server("jj-cc-server<br/>BackendService & OpStoreService"):::server
+    Store[("CompositeStore<br/>MetadataStore & BlobStore")]:::store
 
     Cli --> Lib -->|"HTTP/2 gRPC"| Server --> Store
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```

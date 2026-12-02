@@ -39,26 +39,29 @@ jj-commit-cloud makes two architectural shifts relative to a local jj repository
 
 <!--
 Diagram styling and update instructions:
-- Uses compact Mermaid flowchart LR (12px font, tight spacing) showing runtime processes (#e1f5fe / #01579b for Commit Cloud binaries, #fff3e0 / #e65100 for jj-vfs) and backing storage systems (#e8f5e9 / #2e7d32).
+- Mermaid flowchart LR with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for CLI, dashed companion jj-vfs, soft violet (#8E6CC424 / #8E6CC4) for jj-cc-daemon cache, solid indigo (#4051B5 / #6C7EE1) for server, medium-blue metadata cylinder (#4C7BD924 / #4C7BD9), sky-blue object storage cylinder (#2F9FDF24 / #2F9FDF), tinted blue subgraph panels (#4C7BD912), and #4C7BD9 arrows.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"nodeSpacing": 18, "rankSpacing": 30, "padding": 6, "diagramPadding": 8}}}%%
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 20, "rankSpacing": 36, "padding": 14, "subGraphTitleMargin": {"top": 6, "bottom": 10}}}}%%
 flowchart LR
-    classDef proc fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef surface fill:#fff3e0,stroke:#e65100,color:#000;
-    classDef storage fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef client fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef companion fill:#4C7BD90A,stroke:#4C7BD9,stroke-width:1.5px,stroke-dasharray:5 4,rx:10,ry:10;
+    classDef cache fill:#8E6CC424,stroke:#8E6CC4,stroke-width:1.5px,rx:10,ry:10;
+    classDef server fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef metaStore fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px;
+    classDef blobStore fill:#2F9FDF24,stroke:#2F9FDF,stroke-width:1.5px;
 
     subgraph Client["Workstation / Sandbox"]
-        Cli["jj<br/>CLI"]:::proc
-        Vfs["jj-vfs<br/>FUSE Mount"]:::surface
-        Daemon["jj-cc-daemon<br/>L1/L2 Cache"]:::proc
+        Cli("jj<br/>CLI"):::client
+        Vfs("jj-vfs<br/>FUSE Mount"):::companion
+        Daemon("jj-cc-daemon<br/>L1/L2 Cache"):::cache
     end
 
     subgraph Cloud["Commit Cloud Tier"]
-        Server["jj-cc-server<br/>Remote Server"]:::proc
-        Db["Spanner / Postgres /<br/>SQLite / Memory"]:::storage
-        Obj["Cloud Storage / S3 /<br/>Disk Blobs"]:::storage
+        Server("jj-cc-server<br/>Remote Server"):::server
+        Db[("Spanner / Postgres /<br/>SQLite / Memory")]:::metaStore
+        Obj[("Cloud Storage / S3 /<br/>Disk Blobs")]:::blobStore
     end
 
     Cli -.-> Daemon
@@ -68,6 +71,11 @@ flowchart LR
     Vfs --> Server
     Server --> Db
     Server --> Obj
+
+    style Client fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+    style Cloud fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 ### Hosting Independent Codebases and Shared Project Pools
@@ -83,28 +91,30 @@ Consider three repositories hosted on one jj-cc-server cluster: `repo-kernel` in
 
 <!--
 Diagram styling and update instructions:
-- Uses compact Mermaid flowchart LR (12px font, tight spacing) showing per-repository views/oplogs (#fff3e0 / #e65100), project-scoped commit graphs (#e1f5fe / #01579b), and shared content-addressed blob storage (#e8f5e9 / #2e7d32).
+- Mermaid flowchart LR with rounded nodes, curvy basis arrows, storage cylinder, and Light/Dark-adaptive translucent fills (no theme override): warm amber (#E07A3824 / #D9732B) for per-repository views/oplogs, solid indigo (#4051B5 / #6C7EE1) for project-scoped commit-graph pools, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for physical BlobStore, and #4C7BD9 arrows.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"nodeSpacing": 18, "rankSpacing": 30, "padding": 6, "diagramPadding": 8}}}%%
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"curve": "basis", "nodeSpacing": 18, "rankSpacing": 34, "padding": 8}}}%%
 flowchart LR
-    classDef repo fill:#fff3e0,stroke:#e65100,color:#000;
-    classDef graphPool fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef storage fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef repo fill:#E07A3824,stroke:#D9732B,stroke-width:1.5px,rx:10,ry:10;
+    classDef project fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef blob fill:#2F9FDF24,stroke:#2F9FDF,stroke-width:1.5px;
 
-    RepoK["repo-kernel<br/>Private OpLog & View"]:::repo
-    ReposW["repo-alice, repo-agent-7<br/>Separate OpLogs & Views"]:::repo
+    RepoK("repo-kernel<br/>Private OpLog & View"):::repo
+    ReposW("repo-alice, repo-agent-7<br/>Separate OpLogs & Views"):::repo
 
-    ProjK["Project: kernel<br/>Disjoint Commit Graph"]:::graphPool
-    ProjW["Project: webapp<br/>Shared Commit Graph"]:::graphPool
+    ProjK("Project: kernel<br/>Disjoint Commit Graph"):::project
+    ProjW("Project: webapp<br/>Shared Commit Graph"):::project
 
-    Blobs["BlobStore<br/>Deduplicated Bytes<br/>Scoped per Project"]:::storage
+    Blobs[("BlobStore<br/>Deduplicated Bytes<br/>Scoped per Project")]:::blob
 
     RepoK -->|"project_id"| ProjK
     ReposW -->|"project_id"| ProjW
     ProjK -->|"ProjectBlobs"| Blobs
     ProjW -->|"ProjectBlobs"| Blobs
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 ### Pluggable Storage Backends

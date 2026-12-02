@@ -17,38 +17,41 @@ The boundary design must avoid cold-start latency, unbounded daemon memory and l
 
 <!--
 Diagram styling and update instructions:
-- Compact Mermaid flowchart TD showing the three client modes converging on one stateless native-Rust Commit Cloud server.
-- Solid arrows show Milestone 1 paths; dashed arrows show direct fallback and planned hardening / Milestone 2+ paths.
-- Palette: #e1f5fe / #01579b for Commit Cloud processes, #fff3e0 / #e65100 for jj-vfs and IDE/headless clients, #e8f5e9 / #2e7d32 for backing stores.
+- Compact Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for CLI/sandbox clients, dashed subtle blue for companion jj-vfs and Cloud IDE clients, soft violet (#8E6CC424 / #8E6CC4) for jj-cc-daemon cache, solid indigo (#4051B5 / #6C7EE1) for Low-Level Storage API, dashed medium blue (#4C7BD924 / #4C7BD9) for planned M2+ Action API, medium-blue cylinder for Metadata, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for Object Storage, tinted blue subgraph panels (#4C7BD912), and #4C7BD9 arrows.
+- Solid arrows show Milestone 1 paths; dotted arrows show direct fallback and planned hardening / Milestone 2+ paths.
 - To update: edit node or edge declarations if process boundaries or milestone phasing change.
 -->
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"nodeSpacing": 18, "rankSpacing": 28, "padding": 6, "diagramPadding": 8}}}%%
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"curve": "basis", "nodeSpacing": 28, "rankSpacing": 44, "padding": 16, "subGraphTitleMargin": {"top": 6, "bottom": 16}}}}%%
 flowchart TD
-    classDef cc fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef client fill:#fff3e0,stroke:#e65100,color:#000;
-    classDef store fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef client fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef companion fill:#4C7BD90A,stroke:#4C7BD9,stroke-width:1.5px,stroke-dasharray:5 4,rx:10,ry:10;
+    classDef cache fill:#8E6CC424,stroke:#8E6CC4,stroke-width:1.5px,rx:10,ry:10;
+    classDef server fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef planned fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px,stroke-dasharray:5 4,rx:10,ry:10;
+    classDef metaStore fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px;
+    classDef blobStore fill:#2F9FDF24,stroke:#2F9FDF,stroke-width:1.5px;
 
     subgraph Ws["Workstation"]
-        Cli["jj CLI<br/>(links jj_lib)"]:::cc
-        Vfs["jj-vfs<br/>(FUSE mount)"]:::client
-        Daemon["jj-cc-daemon<br/>(L1 RAM + L2 Disk Cache)"]:::cc
+        Cli("jj CLI<br/>links jj_lib"):::client
+        Vfs("jj-vfs<br/>FUSE mount"):::companion
+        Daemon("jj-cc-daemon<br/>L1 RAM + L2 Disk Cache"):::cache
         Cli -->|"Store RPCs (UDS)"| Daemon
         Vfs -->|"Store RPCs (M1)"| Daemon
         Vfs -.->|"Shared L2 Cache<br/>(Planned)"| Daemon
     end
 
-    Sandbox["Ephemeral Container /<br/>Direct CLI Mode"]:::cc
-    Ide["Cloud IDE /<br/>Headless Service"]:::client
+    Sandbox("Ephemeral Container /<br/>Direct CLI Mode"):::client
+    Ide("Cloud IDE /<br/>Headless Service"):::companion
 
-    subgraph Cloud["jj-cc-server (Stateless Native Rust + jj_lib)"]
-        StoreApi["Low-Level Storage API<br/>(Batched Store RPCs)"]:::cc
-        ActionApi["High-Level Action API<br/>(M2+ Workspace Actions)"]:::cc
+    subgraph Cloud["jj-cc-server"]
+        StoreApi("Low-Level Storage API<br/>Batched Store RPCs"):::server
+        ActionApi("High-Level Action API<br/>M2+ Workspace Actions"):::planned
     end
 
     subgraph Data["Backing Stores"]
-        Meta["Transactional Metadata<br/>(Cloud Spanner / Postgres / SQLite)"]:::store
-        Blob["Object Storage<br/>(Cloud Storage / S3 / Disk)"]:::store
+        Meta[("Transactional Metadata<br/>Cloud Spanner / Postgres / SQLite")]:::metaStore
+        Blob[("Object Storage<br/>Cloud Storage / S3 / Disk")]:::blobStore
     end
 
     Daemon -->|"HTTP/2 gRPC"| StoreApi
@@ -59,6 +62,12 @@ flowchart TD
     StoreApi --> Blob
     ActionApi --> Meta
     ActionApi --> Blob
+
+    style Ws fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+    style Cloud fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+    style Data fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 ## Decision

@@ -69,44 +69,54 @@ Containers cannot mount FUSE without extra privileges, while workstations on mul
 
 <!--
 Diagram styling and update instructions:
-- Compact narrow Mermaid flowchart TD showing Ephemeral Sandboxed Containers (direct CLI, mountless checkout) and Developer Workstations (jj CLI + planned jj-vfs/jjfsd via optional jj-cc-daemon) converging on one multi-backend jj-cc-server (Milestone 1 target).
-- Palette: #fff3e0 / #e65100 for client surfaces, #e1f5fe / #01579b for core daemon and server layers, #e8f5e9 / #2e7d32 for compiled-in storage backends.
+- Compact narrow Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for CLI clients, dashed subtle blue for planned jj-vfs, soft violet (#8E6CC424 / #8E6CC4) for optional jj-cc-daemon cache, solid indigo (#4051B5 / #6C7EE1) for the server edge, medium blue (#4C7BD924 / #4C7BD9) for CompositeStore and MetadataStore cylinder, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for BlobStore, tinted blue subgraph panels (#4C7BD912), and #4C7BD9 arrows.
 - To update: edit node or edge declarations below, keep labels wrapped with <br/> so width stays narrow, and preview in Markdown.
 -->
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"nodeSpacing": 18, "rankSpacing": 28, "padding": 6, "diagramPadding": 8}}}%%
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"curve": "basis", "nodeSpacing": 28, "rankSpacing": 46, "padding": 16, "subGraphTitleMargin": {"top": 8, "bottom": 14}}}}%%
 flowchart TD
-    classDef client fill:#fff3e0,stroke:#e65100,color:#000;
-    classDef core fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef store fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef client fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef companion fill:#4C7BD90A,stroke:#4C7BD9,stroke-width:1.5px,stroke-dasharray:5 4,rx:10,ry:10;
+    classDef cache fill:#8E6CC424,stroke:#8E6CC4,stroke-width:1.5px,rx:10,ry:10;
+    classDef server fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef core fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef metaStore fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px;
+    classDef blobStore fill:#2F9FDF24,stroke:#2F9FDF,stroke-width:1.5px;
 
     subgraph Containers["Ephemeral Sandboxed Containers"]
-        AgentCli["jj CLI (jj-lib)<br/>Mountless Local Checkout"]:::client
+        AgentCli("jj CLI (jj-lib)<br/>Mountless Local Checkout"):::client
     end
 
     subgraph Workstations["Developer Workstations"]
-        DevCli["jj CLI (jj-lib)"]:::client
-        Vfs["jj-vfs / jjfsd<br/>(Planned Low-Level Linux FUSE)"]:::client
-        Daemon["Optional jj-cc-daemon<br/>(UDS Proxy; M1 L1/L2 Cache)"]:::core
+        DevCli("jj CLI (jj-lib)"):::client
+        Vfs("jj-vfs / jjfsd<br/>Planned Low-Level Linux FUSE"):::companion
+        Daemon("Optional jj-cc-daemon<br/>UDS Proxy; M1 L1/L2 Cache"):::cache
         DevCli -->|"Local gRPC (UDS)"| Daemon
         Vfs -->|"Local gRPC /<br/>Planned Shared L2 Cache"| Daemon
     end
 
-    subgraph Server["Multi-Backend jj-cc-server (Milestone 1 Target)"]
-        Edge["Fail-Closed Auth + gRPC Services<br/>+ M1 /healthz, /statz, /metrics"]:::core
-        Comp["M1 CompositeStore<br/>(Write-Before-Publish + Spill Budgets)"]:::core
+    subgraph Server["Multi-Backend jj-cc-server<br/>(Milestone 1 Target)"]
+        Edge("Fail-Closed Auth + gRPC Services<br/>+ M1 /healthz, /statz, /metrics"):::server
+        Comp("M1 CompositeStore<br/>Write-Before-Publish + Spill Budgets"):::core
         Edge --> Comp
     end
 
-    subgraph Backends["Compiled-In Storage Backends (Milestone 1 Target)"]
-        Meta["MetadataStore<br/>Spanner (GoogleSQL) / PostgreSQL 17<br/>SQLite (WAL) / Memory"]:::store
-        Blob["BlobStore + ReplicatedBlobStore<br/>Cloud Storage / SigV4 S3<br/>LocalFS / Memory"]:::store
+    subgraph Backends["Compiled-In Storage Backends<br/>(Milestone 1 Target)"]
+        Meta[("MetadataStore<br/>Spanner (GoogleSQL)<br/>PostgreSQL 17 / SQLite (WAL)<br/>Memory")]:::metaStore
+        Blob[("BlobStore + ReplicatedBlobStore<br/>Cloud Storage / SigV4 S3<br/>LocalFS / Memory")]:::blobStore
     end
 
     AgentCli -->|"Direct HTTP/2 gRPC"| Edge
     Daemon -->|"Pooled HTTP/2 gRPC"| Edge
     Comp --> Meta
     Comp --> Blob
+
+    style Containers fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+    style Workstations fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+    style Server fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+    style Backends fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 On `main`, sandboxed containers call jj directly against jj-cc-server over gRPC to hydrate a local working copy with no daemon or FUSE mount. That avoids `CAP_SYS_ADMIN`, `PR_SET_NO_NEW_PRIVS` `EPERM` on fusermount3, memory-snapshot volume conflicts, and egress blocks. It also avoids recursive inotify watchers (which hit `fs.inotify.max_user_instances` = 128 per UID and fall back to rescans) and custom non-`jj-lib` CLI parsers that drift from upstream flags and revsets.

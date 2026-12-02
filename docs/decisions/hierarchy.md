@@ -32,27 +32,26 @@ A Workspace belongs to one Repository and tracks a local, cloud, or virtual chec
 
 <!--
 Diagram styling and update instructions:
-- Compact Mermaid flowchart TD (<= 3 nodes per rank) showing two disjoint Projects isolating unrelated codebases while one Project's shared immutable pool serves a multi-workspace human Repository and isolated per-agent Repositories with zero-copy commit-ID handoff.
-- Palette: #e1f5fe / #01579b for Projects, #fff3e0 / #e65100 for Repositories, #e8f5e9 / #2e7d32 for Workspaces.
+- Compact Mermaid flowchart TD (<= 3 nodes per rank) with rounded nodes, curvy basis arrows, and Light/Dark-adaptive translucent fills matching README.md (no theme override): solid indigo (#4051B5 / #6C7EE1) for Projects, medium blue (#4C7BD924 / #4C7BD9) for Repositories, subtle blue (#4C7BD90F / #4C7BD9) for Workspaces, and #4C7BD9 arrows.
 - To update: edit node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"nodeSpacing": 18, "rankSpacing": 26, "padding": 6, "diagramPadding": 8}}}%%
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"curve": "basis", "nodeSpacing": 18, "rankSpacing": 32, "padding": 8}}}%%
 flowchart TD
-    classDef proj fill:#e1f5fe,stroke:#01579b,color:#000;
-    classDef repo fill:#fff3e0,stroke:#e65100,color:#000;
-    classDef ws fill:#e8f5e9,stroke:#2e7d32,color:#000;
+    classDef project fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef repo fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef ws fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
 
-    ProjK["Project: kernel<br/>Isolated Commit Graph"]:::proj
-    ProjW["Project: webapp<br/>Shared Immutable Pool"]:::proj
+    ProjK("Project: kernel<br/>Isolated Commit Graph"):::project
+    ProjW("Project: webapp<br/>Shared Immutable Pool"):::project
 
-    RepoK["Repo: opaque-id-k1<br/>OpLog and Views"]:::repo
-    RepoH["Repo: opaque-id-h1<br/>Human OpLog and Bookmarks"]:::repo
-    RepoAg["Repos: opaque-id-a1..aN<br/>1 Private OpLog per Agent"]:::repo
+    RepoK("Repo: opaque-id-k1<br/>OpLog and Views"):::repo
+    RepoH("Repo: opaque-id-h1<br/>Human OpLog and Bookmarks"):::repo
+    RepoAg("Repos: opaque-id-a1..aN<br/>1 Private OpLog per Agent"):::repo
 
-    WsK["Workspace: default<br/>owner: bob"]:::ws
-    WsH["Workspaces: laptop, cloud<br/>owner: alice"]:::ws
-    WsAg["Workspace: default<br/>owner: agent-i"]:::ws
+    WsK("Workspace: default<br/>owner: bob"):::ws
+    WsH("Workspaces: laptop, cloud<br/>owner: alice"):::ws
+    WsAg("Workspace: default<br/>owner: agent-i"):::ws
 
     ProjK --> RepoK --> WsK
     ProjW --> RepoH
@@ -60,6 +59,8 @@ flowchart TD
     RepoAg -.->|"Commit ID handoff"| RepoH
     RepoH -->|"1:N workspaces"| WsH
     RepoAg -->|"1:1 default"| WsAg
+
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 ### Keys and Namespaces
