@@ -2286,26 +2286,32 @@ fn select_unique_peers<T>(
     selected
 }
 
+/// Resolves on SIGINT (Ctrl-C) or SIGTERM. `docker stop`, Kubernetes, and systemd send SIGTERM.
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("installing SIGTERM handler should succeed");
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("Failed to install SIGTERM handler: {e}; only SIGINT will stop the server");
+                wait_for_ctrl_c().await;
+                return;
+            }
+        };
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                info!("SIGINT received, shutting down...");
-            }
-            _ = sigterm.recv() => {
-                info!("SIGTERM received, shutting down...");
-            }
+            () = wait_for_ctrl_c() => {}
+            _ = sigterm.recv() => info!("SIGTERM received, shutting down..."),
         }
     }
     #[cfg(not(unix))]
-    {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => info!("Shutdown signal received, shutting down..."),
-            Err(e) => tracing::warn!("Failed to listen for shutdown signal: {e}, shutting down..."),
-        }
+    wait_for_ctrl_c().await;
+}
+
+async fn wait_for_ctrl_c() {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => info!("SIGINT received, shutting down..."),
+        Err(e) => warn!("Failed to listen for SIGINT: {e}, shutting down..."),
     }
 }
 

@@ -6896,6 +6896,7 @@ name = "testutils"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
+ "nix 0.31.3",
  "tempfile",
  "tokio",
 ]

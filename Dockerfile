@@ -1,3 +1,5 @@
+# syntax=docker/dockerfile:1.7
+#
 # Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,58 +18,53 @@
 # - Default target (`server`): minimal runtime image for Cloud Run, GKE, GCE, and Compose.
 # - `--target cli`: runtime image with custom `jj`, `jj-server-daemon`, and `xtask` for containerized workflows.
 # - `--target bins`: scratch export stage for extracting compiled Linux binaries (`--output ./bin`).
-FROM docker.io/library/rust:bookworm AS builder
+#
+# Base images are pinned by digest so two builds of the same commit use the same
+# inputs. To move to newer images, refresh the digests with
+#   docker buildx imagetools inspect <image> --format '{{.Manifest.Digest}}'
+ARG RUST_IMAGE=docker.io/library/rust:bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86
+ARG DEBIAN_IMAGE=docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+ARG DISTROLESS_IMAGE=gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+ARG CARGO_CHEF_VERSION=0.1.78
 
+FROM ${RUST_IMAGE} AS chef
+ARG CARGO_CHEF_VERSION
+# Use the toolchain baked into the pinned image. Otherwise rust-toolchain.toml
+# (channel = "stable") makes rustup download whatever stable is current at build
+# time, plus rustfmt/clippy, which defeats the digest pin.
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
+RUN cargo install cargo-chef --locked --version "${CARGO_CHEF_VERSION}"
 WORKDIR /app
-# Omit rust-toolchain.toml so the builder uses the preinstalled rust:bookworm
-# toolchain without downloading extra rustfmt/clippy components via rustup.
+
+# recipe.json lists only manifests and the lockfile, so it changes only when
+# dependencies change and the cook layer below stays cached.
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /app/recipe.json recipe.json
+# Dependency layer: rebuilt only when recipe.json changes.
+RUN cargo chef cook --locked --release --recipe-path recipe.json \
+    -p jj-server --bin jj-server \
+    -p jj-server-daemon --bin jj-server-daemon \
+    -p cli --bin jj \
+    -p xtask --bin xtask
+
+# Application layer: rebuilt on every source change.
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
-COPY common/Cargo.toml ./common/Cargo.toml
-COPY lib/Cargo.toml ./lib/Cargo.toml
-COPY server/Cargo.toml ./server/Cargo.toml
-COPY daemon/Cargo.toml ./daemon/Cargo.toml
-COPY cli/Cargo.toml ./cli/Cargo.toml
-COPY testutils/Cargo.toml ./testutils/Cargo.toml
-COPY xtask/Cargo.toml ./xtask/Cargo.toml
-
-# Pre-build and cache third-party Cargo dependencies before copying workspace sources.
-RUN mkdir -p common/src lib/src server/src daemon/src cli/src testutils/src xtask/src \
-    && printf 'fn main() {}\n' > common/build.rs \
-    && touch common/src/lib.rs lib/src/lib.rs server/src/lib.rs testutils/src/lib.rs \
-    && touch daemon/src/lib.rs \
-    && printf 'fn main() {}\n' > daemon/src/main.rs \
-    && printf 'fn main() {}\n' > server/src/main.rs \
-    && printf 'fn main() {}\n' > cli/src/main.rs \
-    && printf 'fn main() {}\n' > xtask/src/main.rs \
-    && cargo build --locked --release \
-        -p jj-server --bin jj-server \
-        -p jj-server-daemon --bin jj-server-daemon \
-        -p cli --bin jj \
-        -p xtask --bin xtask \
-    && rm -rf common/build.rs common/src lib/src server/src daemon/src cli/src testutils/src xtask/src \
-        target/release/build/jj-server* \
-        target/release/.fingerprint/jj-server* \
-        target/release/.fingerprint/cli* \
-        target/release/.fingerprint/xtask* \
-        target/release/deps/libjj_server* \
-        target/release/deps/jj* \
-        target/release/deps/xtask* \
-        target/release/jj* \
-        target/release/xtask*
-
 COPY common ./common
 COPY lib ./lib
 COPY server ./server
 COPY daemon ./daemon
 COPY cli ./cli
 COPY testutils ./testutils
+COPY thin ./thin
 COPY xtask ./xtask
 
 # common/build.rs falls back to vendored protoc, so external protobuf-compiler is optional.
-RUN rm -rf target/release/build/jj-server* target/release/build/cli* target/release/build/xtask* target/release/.fingerprint/jj-server* target/release/.fingerprint/cli* target/release/.fingerprint/xtask* \
-    && find common lib server daemon cli testutils xtask -type f -exec touch {} + \
-    && mkdir -p /data \
+RUN mkdir -p /data \
     && chmod 0700 /data \
     && cargo build --locked --release \
     -p jj-server --bin jj-server \
@@ -75,7 +72,7 @@ RUN rm -rf target/release/build/jj-server* target/release/build/cli* target/rele
     -p cli --bin jj \
     -p xtask --bin xtask
 
-FROM docker.io/library/debian:bookworm-slim AS cli
+FROM ${DEBIAN_IMAGE} AS cli
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
@@ -102,7 +99,7 @@ COPY --from=builder /app/target/release/jj-server /jj-server
 COPY --from=builder /app/target/release/jj-server-daemon /jj-server-daemon
 COPY --from=builder /app/target/release/jj /jj
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS server
+FROM ${DISTROLESS_IMAGE} AS server
 COPY --from=builder --chown=65532:65532 --chmod=0700 /data /data
 COPY --from=builder /app/target/release/jj-server /usr/local/bin/jj-server
 

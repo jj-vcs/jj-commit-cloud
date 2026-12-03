@@ -2812,3 +2812,18 @@ async fn test_metrics_listen_serves_healthz_statz_and_authenticated_admin_grpc()
         "expected ServerAuthLayer rejection message, got: {large_err:?}"
     );
 }
+
+/// `docker stop` sends SIGTERM and kills the container after its grace period;
+/// the server must shut down cleanly on SIGTERM well within that.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_server_exits_cleanly_on_sigterm() {
+    let mut server = testutils::spawn_server().await;
+    let status = server
+        .sigterm_and_wait(std::time::Duration::from_secs(5))
+        .await;
+    assert!(
+        status.success(),
+        "server should exit with status 0, got {status}"
+    );
+}
