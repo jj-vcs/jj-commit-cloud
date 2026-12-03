@@ -1,0 +1,66 @@
+# Automated first review for jj-server pull requests.
+# See README.md in this directory. Read from the PR's base revision: a PR's
+# own edits to this file take effect only after it merges (see the security
+# model in README.md for what that does and does not protect).
+
+[review]
+# Pull request events that start a review on their own. The caller workflow
+# must also list them under `on.pull_request.types`. Pushes (`synchronize`)
+# are left out: authors here force-push often, and each review costs money.
+auto_on = ["opened", "reopened", "ready_for_review"]
+# Adding this label reviews the current head again; the bot then removes it.
+# The caller workflow's `if` names it too; keep the two in sync.
+rerun_label = "ai-review"
+# This label stops reviews on the PR.
+skip_label = "no-ai-review"
+
+# Hard limits per pull request, counted from the bot comment's history.
+max_reviews_per_pr = 5
+max_cost_per_pr_usd = 15.0
+
+# A PR that changes only these paths is not reviewed automatically.
+ignore_paths = ["docs/**", "**/*.md", "LICENSE", ".gitignore", ".gitattributes"]
+
+# The "deep" pass runs only when the PR touches one of these.
+risky_paths = [
+  "server/src/**",
+  "daemon/src/**",
+  "lib/src/**",
+  "common/proto/**",
+  "thin/src/**",
+  "Dockerfile",
+  "deploy/**",
+  "**/Cargo.toml",
+  "Cargo.lock",
+  ".github/workflows/**",
+]
+
+# The repository's own review checklist, read from the base revision.
+rubric = ".agents/skills/self-review/SKILL.md"
+# Rules files the reviewer reads first, read from the base revision.
+context_files = ["AGENTS.md", "docs/AGENTS.md", "server/AGENTS.md", "daemon/AGENTS.md"]
+
+# Reporting.
+max_findings = 8
+min_confidence = "medium"
+include_nits = false
+timeout_minutes = 25
+
+# Each pass is an independent read-only review; their findings are merged.
+# Calibration on PR #115 and #79: the two models found different problems,
+# and together found most of what the human reviewers found.
+[[pass]]
+name = "deep"
+model = "claude-opus-5-5"
+effort = "medium"
+when = "risky"
+max_turns = 60
+max_budget_usd = 4.0
+
+[[pass]]
+name = "broad"
+model = "claude-sonnet-5-5"
+effort = "medium"
+when = "always"
+max_turns = 50
+max_budget_usd = 2.0

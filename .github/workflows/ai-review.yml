@@ -1,0 +1,33 @@
+name: ai review
+
+# Automated first review of non-draft pull requests (trial). Configuration:
+# .github/ai-review/config.toml; how it works: .github/ai-review/README.md.
+
+on:
+  pull_request:
+    # Keep in sync with `auto_on` in the config, plus `labeled` for re-runs.
+    types: [opened, reopened, ready_for_review, labeled]
+
+permissions: {}
+
+jobs:
+  ai-review:
+    # Fork PRs get no secrets; unrelated labels need no run.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && !github.event.pull_request.draft
+      && (github.event.action != 'labeled' || github.event.label.name == 'ai-review')
+    # Job level, so events the `if` filters out never enter the group. A
+    # running review is not cancelled; GitHub keeps only the newest waiting one.
+    concurrency:
+      group: ai-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    uses: ./.github/workflows/ai-review-reusable.yml
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    with:
+      config-path: .github/ai-review/config.toml
+    secrets:
+      anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}

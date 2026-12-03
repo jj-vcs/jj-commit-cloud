@@ -1,0 +1,198 @@
+name: ai review (reusable)
+
+# Automated first review of a pull request with Claude Code. Called by a
+# repository's own workflow on `pull_request` events; see
+# .github/ai-review/README.md.
+#
+# Two jobs keep the untrusted PR code away from write access:
+# - review: reads the PR with a read-only token and runs the model without
+#   any GitHub token; it uploads the raw result as an artifact.
+# - post: never checks out the PR; it sanitizes the result and writes the
+#   single bot comment.
+
+on:
+  workflow_call:
+    inputs:
+      config-path:
+        description: Path of the review config in the calling repository.
+        type: string
+        required: true
+      tool-repository:
+        description: >-
+          Repository holding .github/ai-review/ (ai_review.py, prompt.md).
+          Empty means the calling repository at the PR's base revision.
+        type: string
+        default: ""
+      tool-ref:
+        description: Commit of tool-repository to use. Pin a full SHA.
+        type: string
+        default: ""
+      claude-code-version:
+        description: Exact @anthropic-ai/claude-code npm version.
+        type: string
+        default: "2.1.332"
+    secrets:
+      anthropic-api-key:
+        required: true
+
+permissions: {}
+
+jobs:
+  review:
+    name: review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      rerun-skipped: ${{ steps.gate.outputs.rerun_skipped }}
+      reason: ${{ steps.gate.outputs.reason }}
+    env:
+      TOOL_DIR: ${{ inputs.tool-repository != '' && 'tool' || 'base' }}
+      CONFIG: base/${{ inputs.config-path }}
+    steps:
+      - name: Check the inputs
+        env:
+          TOOL_REPOSITORY: ${{ inputs.tool-repository }}
+          TOOL_REF: ${{ inputs.tool-ref }}
+        shell: bash
+        run: |
+          if [ -n "$TOOL_REPOSITORY" ] && ! [[ "$TOOL_REF" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "::error::tool-ref must be a full commit SHA when tool-repository is set"
+            exit 1
+          fi
+          if [ -z "$TOOL_REPOSITORY" ] && [ -n "$TOOL_REF" ]; then
+            echo "::error::tool-ref is set without tool-repository"
+            exit 1
+          fi
+
+      - name: Check out the base revision (config and checklist)
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Check out the review tool
+        if: inputs.tool-repository != ''
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: ${{ inputs.tool-repository }}
+          ref: ${{ inputs.tool-ref }}
+          path: tool
+          persist-credentials: false
+
+      - name: Decide whether to review
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SCRIPT="$TOOL_DIR/.github/ai-review/ai_review.py"
+          # A pinned tool, or a config, without the script is a caller mistake
+          # (wrong tool-ref, or tool-repository left out).
+          if [ ! -f "$SCRIPT" ] && { [ "$TOOL_DIR" = tool ] || [ -f "$CONFIG" ]; }; then
+            echo "::error::no $SCRIPT; check tool-repository and tool-ref"
+            exit 1
+          fi
+          # A base revision from before the tool landed has nothing to run.
+          if [ ! -f "$CONFIG" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "AI review: skipped (review tool or config missing at the base revision)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 "$SCRIPT" gate --config "$CONFIG"
+
+      - name: Check out the pull request head
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      - name: Install Claude Code
+        if: steps.gate.outputs.run == 'true'
+        env:
+          CLAUDE_CODE_VERSION: ${{ inputs.claude-code-version }}
+        run: |
+          npm install --global --no-audit --no-fund "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+          claude --version
+
+      - name: Review
+        if: steps.gate.outputs.run == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.anthropic-api-key }}
+          PASSES: ${{ steps.gate.outputs.passes }}
+        run: >-
+          python3 "$TOOL_DIR/.github/ai-review/ai_review.py" review
+          --config "$CONFIG" --pr-dir pr --base-dir base
+          --passes "$PASSES" --out out/result.json
+
+      - name: Upload the result
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ai-review-result
+          path: out/result.json
+          retention-days: 7
+
+  post:
+    name: post
+    needs: review
+    # Also runs for a refused re-run label, to remove it and say why.
+    if: needs.review.outputs.run == 'true' || needs.review.outputs.rerun-skipped == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    env:
+      TOOL_DIR: ${{ inputs.tool-repository != '' && 'tool' || 'base' }}
+      CONFIG: base/${{ inputs.config-path }}
+    steps:
+      - name: Check out the base revision (config)
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Check out the review tool
+        if: inputs.tool-repository != ''
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: ${{ inputs.tool-repository }}
+          ref: ${{ inputs.tool-ref }}
+          path: tool
+          persist-credentials: false
+
+      - name: Download the result
+        if: needs.review.outputs.run == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ai-review-result
+          path: out
+
+      - name: Post the review comment
+        if: needs.review.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$TOOL_DIR/.github/ai-review/ai_review.py" post --config "$CONFIG" --result out/result.json
+
+      - name: Answer the skipped re-run request
+        if: needs.review.outputs.run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REASON: ${{ needs.review.outputs.reason }}
+        run: python3 "$TOOL_DIR/.github/ai-review/ai_review.py" post --config "$CONFIG" --skipped-reason "$REASON"
