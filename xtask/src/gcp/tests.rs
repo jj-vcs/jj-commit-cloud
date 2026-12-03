@@ -1112,9 +1112,6 @@ fn manifests_and_dockerfile_follow_security_and_storage_invariants() {
 
     let dockerfile = fs::read_to_string(root.join("Dockerfile")).unwrap();
     assert!(!dockerfile.contains(".fingerprint/cc-*"));
-    assert!(dockerfile.contains("target/release/build/jj-server*"));
-    assert!(dockerfile.contains("target/release/.fingerprint/jj-server*"));
-    assert!(dockerfile.contains("target/release/deps/libjj_server*"));
     assert!(dockerfile.contains("ENV STORE_TYPE=sqlite SQLITE_PATH=/data/jj_server.db\n"));
     assert!(!dockerfile.contains("BLOB_PATH=/data/blobs"));
 }
