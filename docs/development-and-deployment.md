@@ -254,7 +254,7 @@ JJ Server supports three Google Cloud compute targets sharing a common [Cloud Sp
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraph, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for clients, solid indigo (#4051B5 / #6C7EE1) for primary and peer servers, sky-blue cylinders (#2F9FDF24 / #2F9FDF) for Cloud Storage buckets, medium-blue cylinder (#4C7BD924 / #4C7BD9) for Cloud Spanner, tinted blue subgraph panel (#4C7BD912), and #4C7BD9 arrows.
+- Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraph, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for clients, solid indigo (#4051B5 / #6C7EE1) for primary and peer servers, sky-blue cylinders (#2F9FDF24 / #2F9FDF) for Cloud Storage buckets, medium-blue cylinder (#4C7BD924 / #4C7BD9) for Cloud Spanner, airy tinted blue subgraph panel (#4C7BD908 / #4C7BD955), and #4C7BD9 arrows.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
@@ -284,7 +284,7 @@ flowchart TD
     ComputeUS -.->|"Origin Fallback"| GcsEU
     ComputeEU -.->|"Origin Fallback"| GcsUS
 
-    style GCP fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+    style GCP fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
 
     linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```

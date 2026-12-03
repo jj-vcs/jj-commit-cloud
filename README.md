@@ -6,7 +6,7 @@ Daily work does not change. `jj status`, `jj diff`, `jj new`, `jj describe`, `jj
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart with rounded nodes, curvy basis arrows, translucent 8-digit hex fills that adapt to GitHub Light and Dark modes (omitting theme override so text follows the page theme), and a simplified blue-only jj palette: solid indigo (#4051B5) for the server, subtle blue tint (#4C7BD90F / #4C7BD9) for clients, dashed subtle blue (#4C7BD90A) for companion jj-vfs, tinted blue panels (#4C7BD912) for subgraphs, medium blue cylinders (#4C7BD924) for storage, and #4C7BD9 arrows. No green, yellow, or red.
+- Mermaid flowchart with rounded nodes, curvy basis arrows, translucent 8-digit hex fills that adapt to GitHub Light and Dark modes (omitting theme override so text follows the page theme), and a simplified blue-only jj palette: solid indigo (#4051B5) for the server, subtle blue tint (#4C7BD90F / #4C7BD9) for clients, dashed subtle blue (#4C7BD90A) for companion jj-vfs, airy tinted blue panels (#4C7BD908 / #4C7BD955) for subgraphs, medium blue cylinders (#4C7BD924) for storage, and #4C7BD9 arrows. No green, yellow, or red.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
@@ -37,8 +37,8 @@ flowchart LR
     Server --> Db
     Server --> Blob
 
-    style Machine fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
-    style Service fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+    style Machine fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Service fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
 
     linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```

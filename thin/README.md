@@ -6,27 +6,27 @@ jj-server-thin is a separate binary from the full [jj CLI](../cli/). It does not
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart with rounded nodes and the jj documentation palette: indigo #4051B5 borders and emphasis fill, navy #0E254F text, lavender #EDF2FA and #F7F9FC panels, and #4C7BD9 arrows.
+- Mermaid flowchart LR with rounded nodes, curvy basis arrows, rounded subgraph, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for jj-server-thin, medium blue (#4C7BD924 / #4C7BD9) for local workspace state, solid indigo (#4051B5 / #6C7EE1, white text) for jj-server, airy tinted blue panel (#4C7BD908 / #4C7BD955) for the sandbox subgraph, and #4C7BD9 arrows. No green, yellow, or red.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontSize": "13px", "lineColor": "#4C7BD9", "primaryColor": "#FFFFFF", "primaryBorderColor": "#4051B5", "primaryTextColor": "#0E254F", "clusterBkg": "#F7F9FC", "clusterBorder": "#C5D2E4", "titleColor": "#0E254F", "edgeLabelBackground": "#FFFFFF"}, "flowchart": {"nodeSpacing": 20, "rankSpacing": 36, "padding": 10}}}%%
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"curve": "basis", "nodeSpacing": 20, "rankSpacing": 36, "padding": 10, "subGraphTitleMargin": {"top": 6, "bottom": 12}}}}%%
 flowchart LR
-    classDef client fill:#FFFFFF,stroke:#4051B5,stroke-width:1.5px,color:#0E254F,rx:10,ry:10;
-    classDef server fill:#4051B5,stroke:#0E254F,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
-    classDef store fill:#EDF2FA,stroke:#0E254F,stroke-width:1.5px,color:#0E254F;
+    classDef client fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
+    classDef server fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
+    classDef store fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
 
     subgraph Agent["Agent Sandbox or Headless Service"]
-        Thin("jj-server-thin"):::client
         State("Workspace files +<br/>.jj-server-thin/state.json"):::store
-        Thin --- State
+        Thin("jj-server-thin"):::client
+        State --- Thin
     end
 
     Server("jj-server<br/>Workspaces + BackendService"):::server
     Thin -->|"1-RPC stateless inline_changes<br/>(large files > 1 MiB via BackendService)"| Server
 
-    style Agent rx:12,ry:12
-    linkStyle default stroke-width:1.5px
+    style Agent fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
 ## Change Tracking and Round Trips
