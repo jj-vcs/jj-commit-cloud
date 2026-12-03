@@ -15,9 +15,9 @@
 //! Local native and container (Docker/Podman) lifecycle drivers for `cargo xtask`.
 //!
 //! # Authority and Crash-Safety Ordering
-//! Persists managed container IDs and process PIDs into `.jj-cc/<env>.json` before startup so
+//! Persists managed container IDs and process PIDs into `.jj-server/<env>.json` before startup so
 //! `cargo xtask down` tears down partial starts. Native server launches clear ambient
-//! `jj-cc-server` environment variables so host settings cannot alter local topologies. Process
+//! `jj-server` environment variables so host settings cannot alter local topologies. Process
 //! teardown verifies command-line markers before signaling `SIGTERM` and escalates to `SIGKILL`
 //! across the child process group on Unix if the process remains alive.
 
@@ -44,7 +44,7 @@ use native::{resolve_spanner_emulator_endpoints, up_local_native};
 
 use crate::state::{BoxError, EnvState, cargo_target_dir};
 
-/// Ambient `jj-cc-server` configuration environment variables cleared before spawning managed
+/// Ambient `jj-server` configuration environment variables cleared before spawning managed
 /// local or ephemeral native server processes so host settings never bleed into test stacks.
 pub const SERVER_SANITIZED_ENV_VARS: &[&str] = &[
     "HOST",
@@ -95,19 +95,19 @@ pub const SERVER_SANITIZED_ENV_VARS: &[&str] = &[
     "SPANNER_OMNI",
     "SPANNER_OMNI_ENDPOINT",
     "SPANNER_AUTO_MIGRATE",
-    "JJ_CC_SERVER_AUTH_TOKEN",
-    "JJ_CC_SERVER_AUTH_TOKEN_FILE",
-    "JJ_CC_ALLOW_UNAUTHENTICATED",
-    "JJ_CC_AUTH_OIDC_ISSUER",
-    "JJ_CC_AUTH_OIDC_AUDIENCE",
-    "JJ_CC_AUTH_OIDC_JWKS_URI",
-    "JJ_CC_AUTH_OIDC_CA_CERT",
-    "JJ_CC_AUTH_ENFORCE_ACTOR_REPO_SUFFIX",
-    "JJ_CC_AUTH_K8S_TOKENREVIEW_URL",
-    "JJ_CC_AUTH_K8S_TOKENREVIEW_AUD",
-    "JJ_CC_AUTH_K8S_CA_CERT",
-    "JJ_CC_AUTH_K8S_SA_TOKEN_FILE",
-    "JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS",
+    "JJ_SERVER_AUTH_TOKEN",
+    "JJ_SERVER_AUTH_TOKEN_FILE",
+    "JJ_SERVER_ALLOW_UNAUTHENTICATED",
+    "JJ_SERVER_AUTH_OIDC_ISSUER",
+    "JJ_SERVER_AUTH_OIDC_AUDIENCE",
+    "JJ_SERVER_AUTH_OIDC_JWKS_URI",
+    "JJ_SERVER_AUTH_OIDC_CA_CERT",
+    "JJ_SERVER_AUTH_ENFORCE_ACTOR_REPO_SUFFIX",
+    "JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL",
+    "JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD",
+    "JJ_SERVER_AUTH_K8S_CA_CERT",
+    "JJ_SERVER_AUTH_K8S_SA_TOKEN_FILE",
+    "JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS",
     "METRICS_LISTEN",
     "K_SERVICE",
     "RECONCILE_BYPASS_REPOS",
@@ -215,14 +215,14 @@ pub fn ensure_server_container_image(
     force_rebuild: bool,
 ) -> Result<(), BoxError> {
     let image_exists = Command::new(runtime)
-        .args(["image", "inspect", "localhost/jj-cc-server:local"])
+        .args(["image", "inspect", "localhost/jj-server:local"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
 
     if !image_exists || force_rebuild {
-        println!("==> Building container image localhost/jj-cc-server:local via {runtime}...");
+        println!("==> Building container image localhost/jj-server:local via {runtime}...");
         let status = Command::new(runtime)
             .current_dir(root)
             .args([
@@ -230,9 +230,9 @@ pub fn ensure_server_container_image(
                 "--target",
                 "server",
                 "-t",
-                "localhost/jj-cc-server:local",
+                "localhost/jj-server:local",
                 "-t",
-                "jj-cc-server:local",
+                "jj-server:local",
                 ".",
             ])
             .status()?;
@@ -252,10 +252,10 @@ pub fn build_and_export_binaries(
     if container {
         let rt = detect_container_runtime(runtime_choice)?;
         ensure_server_container_image(root, &rt, true)?;
-        println!("==> Building container image jj-cc-cli:local via {rt}...");
+        println!("==> Building container image jj-server-cli:local via {rt}...");
         let status = Command::new(&rt)
             .current_dir(root)
-            .args(["build", "--target", "cli", "-t", "jj-cc-cli:local", "."])
+            .args(["build", "--target", "cli", "-t", "jj-server-cli:local", "."])
             .status()?;
         if !status.success() {
             return Err(format!("`{rt} build --target cli` failed").into());
@@ -283,13 +283,13 @@ pub fn build_and_export_binaries(
             .args([
                 "build",
                 "-p",
-                "jj-commit-cloud-server",
+                "jj-server",
                 "--bin",
-                "jj-cc-server",
+                "jj-server",
                 "-p",
-                "jj-commit-cloud-daemon",
+                "jj-server-daemon",
                 "--bin",
-                "jj-cc-daemon",
+                "jj-server-daemon",
                 "-p",
                 "cli",
                 "--bin",
@@ -302,7 +302,7 @@ pub fn build_and_export_binaries(
         if export_bin {
             let out_dir = root.join("bin");
             fs::create_dir_all(&out_dir)?;
-            for name in ["jj-cc-server", "jj-cc-daemon", "jj"] {
+            for name in ["jj-server", "jj-server-daemon", "jj"] {
                 let exe = if cfg!(windows) {
                     format!("{name}.exe")
                 } else {
@@ -375,7 +375,7 @@ where
     ) {
         return Ok(NativeSpannerSource::External { grpc, rest });
     }
-    if let Some(emu_dir) = get_env("JJ_CC_SPANNER_EMULATOR_DIR")
+    if let Some(emu_dir) = get_env("JJ_SERVER_SPANNER_EMULATOR_DIR")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
@@ -387,7 +387,7 @@ where
         }
     }
     Err(
-        "native Spanner mode requires SPANNER_EMULATOR_HOST, JJ_CC_SPANNER_EMULATOR_DIR, or a container runtime (`docker`/`podman`)"
+        "native Spanner mode requires SPANNER_EMULATOR_HOST, JJ_SERVER_SPANNER_EMULATOR_DIR, or a container runtime (`docker`/`podman`)"
             .into(),
     )
 }

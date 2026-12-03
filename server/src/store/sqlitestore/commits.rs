@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 
-use cc_common::backend::Commit;
+use jj_server_common::backend::Commit;
 use prost::Message;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 

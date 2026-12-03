@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Integration test helpers for spawning isolated `jj-cc-server`, Spanner emulator, and VFS
+//! Integration test helpers for spawning isolated `jj-server`, Spanner emulator, and VFS
 //! processes.
 //!
 //! **Cross-Process Pipe & Reaping Invariants:** Piped child stdout/stderr streams are drained to
@@ -94,28 +94,28 @@ impl ServerGuard {
     }
 }
 
-/// Legacy socket-dir override; also kept alongside `JJ_CC_DAEMON_DIR` for sandboxed tests.
-const DAEMON_SOCKET_DIR_ENV: &str = "JJ_CC_DAEMON_SOCKET_DIR";
+/// Legacy socket-dir override; also kept alongside `JJ_SERVER_DAEMON_DIR` for sandboxed tests.
+const DAEMON_SOCKET_DIR_ENV: &str = "JJ_SERVER_DAEMON_SOCKET_DIR";
 
-/// Environment variables read by `jj-cc-daemon` (via clap `env` or defaults) that are stripped
+/// Environment variables read by `jj-server-daemon` (via clap `env` or defaults) that are stripped
 /// from test commands so a developer's shell environment cannot alter sandboxed daemons.
 pub const SANITIZED_DAEMON_ENV_VARS: &[&str] = &[
-    "JJ_CC_DAEMON_DIR",
-    "JJ_CC_DAEMON_SOCKET",
-    "JJ_CC_DAEMON_LISTEN",
-    "JJ_CC_CACHE_DIR",
-    "JJ_CC_UPSTREAM",
-    "JJ_CC_DAEMON_ALLOW_UPSTREAM",
-    "JJ_CC_DAEMON_MEMORY_MB",
-    "JJ_CC_DAEMON_MAX_DISK_CACHE_MB",
-    "JJ_CC_DISABLE_DISK_CACHE",
-    "JJ_CC_DAEMON_IDLE_SECS",
+    "JJ_SERVER_DAEMON_DIR",
+    "JJ_SERVER_DAEMON_SOCKET",
+    "JJ_SERVER_DAEMON_LISTEN",
+    "JJ_SERVER_CACHE_DIR",
+    "JJ_SERVER_UPSTREAM",
+    "JJ_SERVER_DAEMON_ALLOW_UPSTREAM",
+    "JJ_SERVER_DAEMON_MEMORY_MB",
+    "JJ_SERVER_DAEMON_MAX_DISK_CACHE_MB",
+    "JJ_SERVER_DISABLE_DISK_CACHE",
+    "JJ_SERVER_DAEMON_IDLE_SECS",
 ];
 
-/// Confines auto-started `jj-cc-daemon` processes and daemon config to one test.
+/// Confines auto-started `jj-server-daemon` processes and daemon config to one test.
 ///
-/// Commands from [`DaemonSandbox::jj_cmd`] isolate daemon discovery (`JJ_CC_DAEMON_DIR`),
-/// L2 cache (`JJ_CC_CACHE_DIR`), and daemon enablement config (`JJ_CC_DAEMON_CONFIG`) inside a
+/// Commands from [`DaemonSandbox::jj_cmd`] isolate daemon discovery (`JJ_SERVER_DAEMON_DIR`),
+/// L2 cache (`JJ_SERVER_CACHE_DIR`), and daemon enablement config (`JJ_SERVER_DAEMON_CONFIG`) inside a
 /// fresh temporary directory, and dropping the sandbox stops every daemon whose state or socket
 /// directory lives inside it.
 pub struct DaemonSandbox {
@@ -140,9 +140,12 @@ impl DaemonSandbox {
             cmd.env_remove(var);
         }
         cmd.env(DAEMON_SOCKET_DIR_ENV, self.dir.path());
-        cmd.env("JJ_CC_DAEMON_DIR", self.dir.path().join("daemon"));
-        cmd.env("JJ_CC_CACHE_DIR", self.dir.path().join("cache"));
-        cmd.env("JJ_CC_DAEMON_CONFIG", self.dir.path().join("daemon.toml"));
+        cmd.env("JJ_SERVER_DAEMON_DIR", self.dir.path().join("daemon"));
+        cmd.env("JJ_SERVER_CACHE_DIR", self.dir.path().join("cache"));
+        cmd.env(
+            "JJ_SERVER_DAEMON_CONFIG",
+            self.dir.path().join("daemon.toml"),
+        );
         cmd
     }
 }
@@ -211,16 +214,16 @@ fn find_jj_cmd() -> assert_cmd::Command {
 }
 
 fn extract_metrics_address(line: &str) -> Option<std::net::SocketAddr> {
-    let marker = "jj-cc-server metrics server bound to ";
+    let marker = "jj-server metrics server bound to ";
     let idx = line.find(marker)?;
     line[idx + marker.len()..].trim().parse().ok()
 }
 pub fn daemon_binary_path() -> PathBuf {
-    PathBuf::from(env!("JJ_CC_DAEMON_BIN"))
+    PathBuf::from(env!("JJ_SERVER_DAEMON_BIN"))
 }
 
 pub fn server_binary_path() -> PathBuf {
-    PathBuf::from(env!("JJ_CC_SERVER_BIN"))
+    PathBuf::from(env!("JJ_SERVER_BIN"))
 }
 
 pub async fn spawn_server() -> ServerGuard {
@@ -277,19 +280,19 @@ pub const SANITIZED_SERVER_ENV_VARS: &[&str] = &[
     "BLOB_CACHE_BYTES",
     "GCS_REPLICATION_RETRY_MS",
     "GCS_ASYNC_WRITE_FANOUT",
-    "JJ_CC_SERVER_AUTH_TOKEN",
-    "JJ_CC_SERVER_AUTH_TOKEN_FILE",
-    "JJ_CC_ALLOW_UNAUTHENTICATED",
-    "JJ_CC_AUTH_OIDC_ISSUER",
-    "JJ_CC_AUTH_OIDC_AUDIENCE",
-    "JJ_CC_AUTH_OIDC_JWKS_URI",
-    "JJ_CC_AUTH_OIDC_CA_CERT",
-    "JJ_CC_AUTH_ENFORCE_ACTOR_REPO_SUFFIX",
-    "JJ_CC_AUTH_K8S_TOKENREVIEW_URL",
-    "JJ_CC_AUTH_K8S_TOKENREVIEW_AUD",
-    "JJ_CC_AUTH_K8S_CA_CERT",
-    "JJ_CC_AUTH_K8S_SA_TOKEN_FILE",
-    "JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS",
+    "JJ_SERVER_AUTH_TOKEN",
+    "JJ_SERVER_AUTH_TOKEN_FILE",
+    "JJ_SERVER_ALLOW_UNAUTHENTICATED",
+    "JJ_SERVER_AUTH_OIDC_ISSUER",
+    "JJ_SERVER_AUTH_OIDC_AUDIENCE",
+    "JJ_SERVER_AUTH_OIDC_JWKS_URI",
+    "JJ_SERVER_AUTH_OIDC_CA_CERT",
+    "JJ_SERVER_AUTH_ENFORCE_ACTOR_REPO_SUFFIX",
+    "JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL",
+    "JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD",
+    "JJ_SERVER_AUTH_K8S_CA_CERT",
+    "JJ_SERVER_AUTH_K8S_SA_TOKEN_FILE",
+    "JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS",
     "METRICS_LISTEN",
     "K_SERVICE",
     "RECONCILE_BYPASS_REPOS",
@@ -337,7 +340,7 @@ async fn try_spawn_listening_child(
     // `#[tokio::test]` use a single-threaded runtime and make blocking `assert_cmd` calls that
     // starve Tokio tasks, which would otherwise fill the OS pipe buffer and deadlock the child.
     let stderr_drain = std::thread::Builder::new()
-        .name("cc-srv-stderr".to_string())
+        .name("jj-srv-stderr".to_string())
         .spawn(move || {
             let mut chunk = [0u8; 4096];
             let mut captured = 0usize;
@@ -371,7 +374,7 @@ async fn try_spawn_listening_child(
     >();
 
     let stdout_drain = std::thread::Builder::new()
-        .name("cc-srv-stdout".to_string())
+        .name("jj-srv-stdout".to_string())
         .spawn(move || {
             let mut reader = std::io::BufReader::new(stdout);
             let delivered = {
@@ -604,7 +607,7 @@ fn locate_spanner_emulator_binaries() -> Option<(PathBuf, PathBuf)> {
         }
     }
 
-    if let Ok(emu_dir) = std::env::var("JJ_CC_SPANNER_EMULATOR_DIR")
+    if let Ok(emu_dir) = std::env::var("JJ_SERVER_SPANNER_EMULATOR_DIR")
         && !emu_dir.trim().is_empty()
     {
         let dir = Path::new(emu_dir.trim());
@@ -677,7 +680,7 @@ pub struct SpannerEmulatorGuard {
 
 impl SpannerEmulatorGuard {
     /// Starts an emulator like [`Self::start`], or prints a skip notice and returns `None`
-    /// when none is available. With `JJ_CC_REQUIRE_SPANNER=1` a missing emulator fails the
+    /// when none is available. With `JJ_SERVER_REQUIRE_SPANNER=1` a missing emulator fails the
     /// test instead, so CI jobs that provide the emulator cannot pass without running it.
     pub async fn start_or_skip(test_name: &str, enable_fault_injection: bool) -> Option<Self> {
         if let Some(guard) = Self::start(enable_fault_injection).await {
@@ -685,7 +688,7 @@ impl SpannerEmulatorGuard {
         }
         on_missing_spanner_emulator(
             test_name,
-            std::env::var("JJ_CC_REQUIRE_SPANNER").ok().as_deref(),
+            std::env::var("JJ_SERVER_REQUIRE_SPANNER").ok().as_deref(),
         );
         None
     }
@@ -882,17 +885,19 @@ fn on_missing_spanner_emulator(test_name: &str, require_spanner_env: Option<&str
     let hint = "set SPANNER_EMULATOR_HOST, put gateway_main and emulator_main on PATH, or set \
                 SPANNER_EMULATOR_GATEWAY_BIN and SPANNER_EMULATOR_GRPC_BIN";
     if require_spanner_env == Some("1") {
-        panic!("{test_name}: JJ_CC_REQUIRE_SPANNER=1 but no Cloud Spanner Emulator found; {hint}");
+        panic!(
+            "{test_name}: JJ_SERVER_REQUIRE_SPANNER=1 but no Cloud Spanner Emulator found; {hint}"
+        );
     }
     // Write to the stderr handle: the test harness captures `eprintln!` of passing tests.
     let _ = writeln!(
         std::io::stderr(),
         "SKIPPED {test_name}: no Cloud Spanner Emulator found; {hint}, or set \
-         JJ_CC_REQUIRE_SPANNER=1 to fail instead of skipping"
+         JJ_SERVER_REQUIRE_SPANNER=1 to fail instead of skipping"
     );
 }
 
-/// Struct to hold the jj-cc-server instance and the temporary test directory where changes are made
+/// Struct to hold the jj-server instance and the temporary test directory where changes are made
 /// to the working directory for cli integration tests
 pub struct TestWorkspace {
     server: ServerGuard,
@@ -902,8 +907,8 @@ pub struct TestWorkspace {
 }
 
 impl TestWorkspace {
-    /// Spawns a new dynamic-port `jj-cc-server` instance and initializes a temporary
-    /// Commit Cloud repository workspace using `jj cc init`.
+    /// Spawns a new dynamic-port `jj-server` instance and initializes a temporary
+    /// JJ Server repository workspace using `jj server init`.
     pub async fn init() -> Self {
         let server = spawn_server().await;
         Self::init_against_server(server).await
@@ -912,7 +917,7 @@ impl TestWorkspace {
     pub async fn init_sqlite() -> Self {
         let db_dir = tempfile::tempdir()
             .expect("temporary directory should have been created for sqlite db");
-        let db_path = db_dir.path().join("commit_cloud.db");
+        let db_path = db_dir.path().join("jj_server.db");
         let mut ws = Self::init_sqlite_at(&db_path).await;
         ws._db_dir = Some(db_dir);
         ws
@@ -937,7 +942,7 @@ impl TestWorkspace {
             .env("JJ_USER", "Test User")
             .env("JJ_EMAIL", "test.user@example.com")
             .args([
-                "cc",
+                "server",
                 "init",
                 "--server",
                 server.url(),
@@ -1082,7 +1087,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[should_panic(expected = "JJ_CC_REQUIRE_SPANNER=1")]
+    #[should_panic(expected = "JJ_SERVER_REQUIRE_SPANNER=1")]
     fn require_spanner_env_fails_when_emulator_is_missing() {
         on_missing_spanner_emulator("sample_spanner_test", Some("1"));
     }

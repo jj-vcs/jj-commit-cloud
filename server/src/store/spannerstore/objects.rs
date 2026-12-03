@@ -28,10 +28,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cc_common::backend::{Commit, TreeEntry};
 use google_cloud_spanner::mutation::Mutation;
 use google_cloud_spanner::statement::Statement;
 use google_cloud_spanner::types as spanner_types;
+use jj_server_common::backend::{Commit, TreeEntry};
 use prost::Message;
 
 use super::codec::{

@@ -16,7 +16,7 @@
 //!
 //! # Authority and Crash-Safety Ordering
 //! Verifies loopback ports are free before building binaries, persists managed data directories
-//! and child PID markers into `.jj-cc/<env>.json` immediately after spawn, and monitors child
+//! and child PID markers into `.jj-server/<env>.json` immediately after spawn, and monitors child
 //! processes during health polling so early crashes report their exit status and log path.
 
 use std::ffi::{OsStr, OsString};
@@ -35,7 +35,7 @@ use crate::state::{
 };
 
 /// Optional S3-compatible object-storage environment variables forwarded to native
-/// `jj-cc-server` processes when `S3_BUCKET` is set in native Postgres mode.
+/// `jj-server` processes when `S3_BUCKET` is set in native Postgres mode.
 pub(super) const NATIVE_S3_FORWARDED_ENV_VARS: &[&str] = &[
     "S3_ENDPOINT",
     "S3_LOCATION_ID",
@@ -77,16 +77,16 @@ pub(super) async fn up_local_native(
     }
 
     let exe_name = if cfg!(windows) {
-        "jj-cc-server.exe"
+        "jj-server.exe"
     } else {
-        "jj-cc-server"
+        "jj-server"
     };
     build_and_export_binaries(root, false, false, ContainerRuntimeChoice::Auto)?;
     let server_bin = cargo_target_dir(root).join("debug").join(exe_name);
     let primary_url = format!("http://127.0.0.1:{primary_port}");
     let peer_url = peer_port.map(|p| format!("http://127.0.0.1:{p}"));
 
-    let state_dir = root.join(".jj-cc");
+    let state_dir = root.join(".jj-server");
     ensure_private_dir(&state_dir)?;
     let data_dir = state_dir.join(format!("data-{env_name}"));
     fs::create_dir_all(&data_dir)?;
@@ -130,11 +130,11 @@ pub(super) async fn up_local_native(
                 .resources
                 .processes
                 .push(ManagedProcess::new(child.id(), SERVER_PROCESS_MARKER));
-            children.push(WatchedChild::new("native jj-cc-server", child, &log_path));
+            children.push(WatchedChild::new("native jj-server", child, &log_path));
             save_state(root, &state)?;
         }
         LocalMode::Sqlite => {
-            let db = data_dir.join("commit_cloud.db");
+            let db = data_dir.join("jj_server.db");
             let blobs = data_dir.join("blobs");
             let port_arg = format!("--port={primary_port}");
             let child = spawn_bg_server_child(
@@ -156,7 +156,7 @@ pub(super) async fn up_local_native(
                 .resources
                 .processes
                 .push(ManagedProcess::new(child.id(), SERVER_PROCESS_MARKER));
-            children.push(WatchedChild::new("native jj-cc-server", child, &log_path));
+            children.push(WatchedChild::new("native jj-server", child, &log_path));
             save_state(root, &state)?;
         }
         LocalMode::Postgres => {
@@ -208,7 +208,7 @@ pub(super) async fn up_local_native(
                 .resources
                 .processes
                 .push(ManagedProcess::new(child.id(), SERVER_PROCESS_MARKER));
-            children.push(WatchedChild::new("native jj-cc-server", child, &log_path));
+            children.push(WatchedChild::new("native jj-server", child, &log_path));
             save_state(root, &state)?;
         }
         LocalMode::Spanner | LocalMode::Multiregion => {
@@ -242,7 +242,7 @@ pub(super) async fn up_local_native(
                 OsStr::new(&us_port),
                 OsStr::new("--store-type=spanner"),
                 OsStr::new(
-                    "--spanner-database=projects/local-project/instances/local-instance/databases/commit-cloud",
+                    "--spanner-database=projects/local-project/instances/local-instance/databases/jj-server",
                 ),
                 OsStr::new("--spanner-auto-migrate"),
                 OsStr::new("--blob-store=local"),
@@ -271,7 +271,7 @@ pub(super) async fn up_local_native(
                 .processes
                 .push(ManagedProcess::new(child_us.id(), SERVER_PROCESS_MARKER));
             children.push(WatchedChild::new(
-                "native jj-cc-server (primary)",
+                "native jj-server (primary)",
                 child_us,
                 &log_path,
             ));
@@ -288,7 +288,7 @@ pub(super) async fn up_local_native(
                         OsStr::new(&eu_port),
                         OsStr::new("--store-type=spanner"),
                         OsStr::new(
-                            "--spanner-database=projects/local-project/instances/local-instance/databases/commit-cloud",
+                            "--spanner-database=projects/local-project/instances/local-instance/databases/jj-server",
                         ),
                         OsStr::new("--spanner-auto-migrate"),
                         OsStr::new("--blob-store=local"),
@@ -309,7 +309,7 @@ pub(super) async fn up_local_native(
                     .processes
                     .push(ManagedProcess::new(child_eu.id(), SERVER_PROCESS_MARKER));
                 children.push(WatchedChild::new(
-                    "native jj-cc-server (peer)",
+                    "native jj-server (peer)",
                     child_eu,
                     &peer_log_path,
                 ));

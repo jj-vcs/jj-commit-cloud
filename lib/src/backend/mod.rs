@@ -32,7 +32,7 @@
 //! Translates gRPC `Code::NotFound` responses into `BackendError::ObjectNotFound`, caps
 //! buffered `ReadFile` and `WriteFile` streams at `MAX_STREAM_FILE_BYTES` (512 MiB),
 //! avoids unary 4 MiB frame limits on both `read_file` and `write_file`, and omits
-//! advisory `path` hints that fail `cc_common::validate_optional_repo_path`.
+//! advisory `path` hints that fail `jj_server_common::validate_optional_repo_path`.
 
 #![allow(elided_lifetimes_in_paths)]
 
@@ -49,7 +49,7 @@ use jj_lib::backend::*;
 use jj_lib::object_id::ObjectId;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
 
-use crate::util::{CommitCloudConfig, run_async, run_on_tokio};
+use crate::util::{JjServerConfig, run_async, run_on_tokio};
 
 pub(crate) mod codec;
 mod streaming;
@@ -62,7 +62,7 @@ pub use streaming::{tree_entry_from_proto, tree_entry_to_proto};
 pub const CLIENT_BACKEND_CONCURRENCY: usize = 16;
 
 #[derive(Debug)]
-pub struct CommitCloudBackend {
+pub struct JjServerBackend {
     server_url: String,
     repo_id: String,
     project_id: String,
@@ -72,9 +72,9 @@ pub struct CommitCloudBackend {
     empty_tree_id: TreeId,
 }
 
-impl CommitCloudBackend {
+impl JjServerBackend {
     pub fn name() -> &'static str {
-        "commit_cloud"
+        "jj_server"
     }
 
     pub fn repo_id(&self) -> &str {
@@ -124,9 +124,9 @@ impl CommitCloudBackend {
             return Err("existing repo_id is required when create is false".into());
         }
 
-        let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
-        let root_change_id = ChangeId::from_bytes(&cc_common::ROOT_CHANGE_ID_BYTES);
-        let empty_tree_id = TreeId::from_hex(cc_common::EMPTY_TREE_ID_HEX);
+        let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
+        let root_change_id = ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES);
+        let empty_tree_id = TreeId::from_hex(jj_server_common::EMPTY_TREE_ID_HEX);
 
         let server_url_cloned = server_url.to_string();
         let name_opt = name.map(ToOwned::to_owned);
@@ -137,14 +137,14 @@ impl CommitCloudBackend {
             // TODO: Replace this attach path with a read-only `GetRepository` RPC in a follow-up
             // PR so `create == false` verifies existence, validates any explicit `--project-id`
             // without calling mutating `RegisterRepository`, and persists the authoritative
-            // `project_id` even when `--project-id` is omitted (so local `jj-cc-daemon` L1/L2
+            // `project_id` even when `--project-id` is omitted (so local `jj-server-daemon` L1/L2
             // caches are always shared across repos in the same project).
             (false, Some(existing_repo_id)) => run_async(move || async move {
                 let mut op_client =
                     crate::util::connect_op_store_client(server_url_cloned.clone()).await?;
                 op_client
                     .get_op_heads(tonic::Request::new(
-                        cc_common::op_store::GetOpHeadsRequest {
+                        jj_server_common::op_store::GetOpHeadsRequest {
                             repo_id: existing_repo_id.clone(),
                         },
                     ))
@@ -154,11 +154,12 @@ impl CommitCloudBackend {
                         crate::util::connect_backend_client(server_url_cloned).await?;
                     let resp = backend_client
                         .register_repository(tonic::Request::new(
-                            cc_common::backend::RegisterRepositoryRequest {
+                            jj_server_common::backend::RegisterRepositoryRequest {
                                 project_id: proj,
                                 repo_id: Some(existing_repo_id.clone()),
                                 name: None,
-                                hash_algorithm: cc_common::backend::HashAlgorithm::Sha1 as i32,
+                                hash_algorithm: jj_server_common::backend::HashAlgorithm::Sha1
+                                    as i32,
                             },
                         ))
                         .await?
@@ -176,11 +177,11 @@ impl CommitCloudBackend {
                     project_id_opt.unwrap_or_else(|| effective_repo_id.clone());
                 let register_repo_response = client
                     .register_repository(tonic::Request::new(
-                        cc_common::backend::RegisterRepositoryRequest {
+                        jj_server_common::backend::RegisterRepositoryRequest {
                             project_id: effective_project_id,
                             repo_id: Some(effective_repo_id),
                             name: name_opt,
-                            hash_algorithm: cc_common::backend::HashAlgorithm::Sha1 as i32,
+                            hash_algorithm: jj_server_common::backend::HashAlgorithm::Sha1 as i32,
                         },
                     ))
                     .await?
@@ -195,7 +196,7 @@ impl CommitCloudBackend {
             }
         };
 
-        let config = CommitCloudConfig {
+        let config = JjServerConfig {
             server_url: server_url.to_string(),
             repo_id: repo_id.clone(),
             project_id: config_project_id,
@@ -214,11 +215,11 @@ impl CommitCloudBackend {
         })
     }
 
-    pub fn from_config(config: CommitCloudConfig) -> Self {
+    pub fn from_config(config: JjServerConfig) -> Self {
         let project_id = config.effective_project_id().to_string();
-        let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
-        let root_change_id = ChangeId::from_bytes(&cc_common::ROOT_CHANGE_ID_BYTES);
-        let empty_tree_id = TreeId::from_hex(cc_common::EMPTY_TREE_ID_HEX);
+        let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
+        let root_change_id = ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES);
+        let empty_tree_id = TreeId::from_hex(jj_server_common::EMPTY_TREE_ID_HEX);
         Self {
             server_url: config.server_url,
             repo_id: config.repo_id,
@@ -231,7 +232,7 @@ impl CommitCloudBackend {
     }
 
     pub fn load(store_path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let config = CommitCloudConfig::load_from_store(store_path)?;
+        let config = JjServerConfig::load_from_store(store_path)?;
         Ok(Self::from_config(config))
     }
 }
@@ -254,17 +255,17 @@ fn validate_response_digest_len(
 }
 
 #[async_trait]
-impl Backend for CommitCloudBackend {
+impl Backend for JjServerBackend {
     fn name(&self) -> &str {
         Self::name()
     }
 
     fn commit_id_length(&self) -> usize {
-        cc_common::COMMIT_ID_LENGTH
+        jj_server_common::COMMIT_ID_LENGTH
     }
 
     fn change_id_length(&self) -> usize {
-        cc_common::CHANGE_ID_LENGTH
+        jj_server_common::CHANGE_ID_LENGTH
     }
 
     fn root_commit_id(&self) -> &CommitId {
@@ -349,10 +350,12 @@ impl Backend for CommitCloudBackend {
         let proto_commit = run_on_tokio(async move {
             let mut client = crate::util::connect_backend_client(server_url).await?;
             let res = client
-                .read_commit(tonic::Request::new(cc_common::backend::ReadCommitRequest {
-                    project_id,
-                    commit_id: commit_id_bytes,
-                }))
+                .read_commit(tonic::Request::new(
+                    jj_server_common::backend::ReadCommitRequest {
+                        project_id,
+                        commit_id: commit_id_bytes,
+                    },
+                ))
                 .await;
 
             match res {
@@ -389,7 +392,7 @@ impl Backend for CommitCloudBackend {
     ) -> BackendResult<(CommitId, Commit)> {
         if commit.parents.contains(&self.root_commit_id) && commit.parents.len() > 1 {
             return Err(BackendError::Unsupported(
-                "The Commit Cloud backend does not support creating merge commits with the root commit as one of the parents."
+                "The JJ Server backend does not support creating merge commits with the root commit as one of the parents."
                     .to_owned(),
             ));
         }
@@ -403,7 +406,7 @@ impl Backend for CommitCloudBackend {
             let mut client = crate::util::connect_backend_client(server_url).await?;
             let res = client
                 .write_commit(tonic::Request::new(
-                    cc_common::backend::WriteCommitRequest {
+                    jj_server_common::backend::WriteCommitRequest {
                         project_id,
                         commit: Some(proto_commit),
                     },
@@ -416,7 +419,7 @@ impl Backend for CommitCloudBackend {
 
         validate_response_digest_len(
             &returned_id_bytes,
-            cc_common::COMMIT_ID_LENGTH,
+            jj_server_common::COMMIT_ID_LENGTH,
             "WriteCommit response commit_id",
         )?;
         let returned_id = CommitId::from_bytes(&returned_id_bytes);

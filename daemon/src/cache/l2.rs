@@ -39,8 +39,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use cc_common::backend::{Commit, ReadTreeResponse};
-use cc_common::op_store::{Operation, View};
+use jj_server_common::backend::{Commit, ReadTreeResponse};
+use jj_server_common::op_store::{Operation, View};
 use prost::Message;
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -803,7 +803,7 @@ pub(super) fn maybe_refresh_l2_mtime(file: &fs::File, path: &Path, meta: &fs::Me
 }
 
 /// Returns `false` only when `id_bytes` is a 20-byte SHA-1 that differs from the Git blob hash
-/// (`blob <len>\0<content>`) of `content`. jj-cc-server derives `File` and `Symlink` ids this
+/// (`blob <len>\0<content>`) of `content`. jj-server derives `File` and `Symlink` ids this
 /// way. Ids of other lengths are not checked.
 pub(super) fn matches_git_blob_id(id_bytes: &[u8], content: &[u8]) -> bool {
     if id_bytes.len() != 20 {

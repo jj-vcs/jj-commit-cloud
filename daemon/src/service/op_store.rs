@@ -18,20 +18,20 @@
 //! Immutable `Operation` and `View` records cache per `(upstream, repo, caller_isolation_key)`
 //! after protobuf structural validation (non-empty `view_id` / `head_ids` and matching
 //! `view_id` on `ReadView`). `WriteOperation`, `WriteView`, and `PublishOperation` populate
-//! the local cache only after jj-cc-server commits the write.
+//! the local cache only after jj-server commits the write.
 //!
 //! # Concurrency and Merge Invariants
 //! Mutable coordination and prefix-lookup RPCs (`GetOpHeads`, `UpdateOpHeads`,
-//! `ReconcileOpHeads`, and `ResolveOperationPrefix`) forward directly to jj-cc-server
+//! `ReconcileOpHeads`, and `ResolveOperationPrefix`) forward directly to jj-server
 //! without caching.
 
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cc_common::MAX_GRPC_MESSAGE_BYTES;
-use cc_common::op_store::op_store_service_client::OpStoreServiceClient;
-use cc_common::op_store::op_store_service_server::OpStoreService;
-use cc_common::op_store::*;
+use jj_server_common::MAX_GRPC_MESSAGE_BYTES;
+use jj_server_common::op_store::op_store_service_client::OpStoreServiceClient;
+use jj_server_common::op_store::op_store_service_server::OpStoreService;
+use jj_server_common::op_store::*;
 use prost::Message;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};

@@ -47,8 +47,8 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio_stream::StreamExt;
 use tracing::{error, info};
 
-use cc_common::backend::backend_service_server::BackendService;
-use cc_common::backend::*;
+use jj_server_common::backend::backend_service_server::BackendService;
+use jj_server_common::backend::*;
 
 use crate::auth::{AuthorizedStore, AuthorizedStoreFactory, ReadAccess, WriteAccess};
 use crate::hash_utils::{compute_git_tree_hash, try_compute_git_blob_hash};
@@ -141,11 +141,11 @@ pub(crate) fn validate_digest_len(
 }
 
 fn validate_optional_path(path: &str) -> Result<(), tonic::Status> {
-    cc_common::validate_optional_repo_path(path).map_err(tonic::Status::invalid_argument)
+    jj_server_common::validate_optional_repo_path(path).map_err(tonic::Status::invalid_argument)
 }
 
 #[derive(Clone)]
-pub struct CommitCloudBackendService {
+pub struct JjServerBackendService {
     authorizer: AuthorizedStoreFactory,
     write_stream_spill_threshold: usize,
     stream_spill_budget: Arc<tokio::sync::Semaphore>,
@@ -154,7 +154,7 @@ pub struct CommitCloudBackendService {
     metrics: ServerMetrics,
 }
 
-impl CommitCloudBackendService {
+impl JjServerBackendService {
     pub fn new(store: Arc<CompositeStore>) -> Self {
         Self::with_metrics(store, ServerMetrics::new())
     }
@@ -386,7 +386,7 @@ async fn compute_git_blob_hash_from_file(
         })?;
         let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
         hasher.update(format!("blob {total_size}\0").as_bytes());
-        let mut buf = vec![0u8; cc_common::FILE_STREAM_CHUNK_SIZE];
+        let mut buf = vec![0u8; jj_server_common::FILE_STREAM_CHUNK_SIZE];
         let mut hashed = 0u64;
         loop {
             if deadline.is_some_and(|d| d <= std::time::Instant::now()) {
@@ -470,7 +470,7 @@ impl futures::Stream for ReadFileChunkStream {
     }
 }
 
-impl CommitCloudBackendService {
+impl JjServerBackendService {
     #[cfg(test)]
     pub(crate) async fn resolve_change_prefix_with_walk_limit(
         &self,
@@ -499,11 +499,11 @@ impl CommitCloudBackendService {
         }
 
         let hex_prefix = normalize_change_id_prefix_to_hex(&req.prefix)?;
-        let bounds = hex_prefix_byte_bounds(&hex_prefix, cc_common::CHANGE_ID_LENGTH)?;
+        let bounds = hex_prefix_byte_bounds(&hex_prefix, jj_server_common::CHANGE_ID_LENGTH)?;
 
         let (effective_project_id, start_roots) = if !req.visible_head_ids.is_empty() {
             for cid in &req.visible_head_ids {
-                validate_digest_len(cid, cc_common::COMMIT_ID_LENGTH, "visible_head_ids")?;
+                validate_digest_len(cid, jj_server_common::COMMIT_ID_LENGTH, "visible_head_ids")?;
             }
             let effective_project_id = if let Some(rid) = req.repo_id {
                 validate_identifier(&rid, "repo_id")?;
@@ -538,16 +538,16 @@ impl CommitCloudBackendService {
             let mut view_ids = Vec::with_capacity(op_heads.len());
             let mut seen_views = HashSet::new();
             for op_id in op_heads {
-                if op_id.len() != cc_common::OPERATION_ID_LENGTH {
+                if op_id.len() != jj_server_common::OPERATION_ID_LENGTH {
                     return Err(StoreError::Corruption(format!(
                         "stored op_head in repo '{rid}' must be {} bytes (got {} bytes)",
-                        cc_common::OPERATION_ID_LENGTH,
+                        jj_server_common::OPERATION_ID_LENGTH,
                         op_id.len()
                     ))
                     .into());
                 }
-                let view_id = if op_id.as_slice() == cc_common::ROOT_OPERATION_ID_BYTES {
-                    cc_common::ROOT_VIEW_ID_BYTES.to_vec()
+                let view_id = if op_id.as_slice() == jj_server_common::ROOT_OPERATION_ID_BYTES {
+                    jj_server_common::ROOT_VIEW_ID_BYTES.to_vec()
                 } else {
                     let op = store
                         .get_operation_in_repo(&rid, &op_id)
@@ -558,11 +558,11 @@ impl CommitCloudBackendService {
                                 hex::encode(&op_id)
                             ))
                         })?;
-                    if op.view_id.len() != cc_common::VIEW_ID_LENGTH {
+                    if op.view_id.len() != jj_server_common::VIEW_ID_LENGTH {
                         return Err(StoreError::Corruption(format!(
                             "stored operation {} view_id must be {} bytes (got {} bytes)",
                             hex::encode(&op_id),
-                            cc_common::VIEW_ID_LENGTH,
+                            jj_server_common::VIEW_ID_LENGTH,
                             op.view_id.len()
                         ))
                         .into());
@@ -576,8 +576,8 @@ impl CommitCloudBackendService {
 
             let mut roots = Vec::new();
             for view_id in view_ids {
-                if view_id.as_slice() == cc_common::ROOT_VIEW_ID_BYTES {
-                    roots.push(cc_common::ROOT_COMMIT_ID_BYTES.to_vec());
+                if view_id.as_slice() == jj_server_common::ROOT_VIEW_ID_BYTES {
+                    roots.push(jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec());
                     continue;
                 }
                 let view = store
@@ -590,11 +590,11 @@ impl CommitCloudBackendService {
                         ))
                     })?;
                 for cid in view.head_ids {
-                    if cid.len() != cc_common::COMMIT_ID_LENGTH {
+                    if cid.len() != jj_server_common::COMMIT_ID_LENGTH {
                         return Err(StoreError::Corruption(format!(
                             "stored view {} head_ids entry must be {} bytes (got {} bytes)",
                             hex::encode(&view_id),
-                            cc_common::COMMIT_ID_LENGTH,
+                            jj_server_common::COMMIT_ID_LENGTH,
                             cid.len()
                         ))
                         .into());
@@ -605,11 +605,11 @@ impl CommitCloudBackendService {
                     view.wc_commit_ids.into_iter().collect();
                 wc_entries.sort_by(|a, b| a.0.cmp(&b.0));
                 for (_, cid) in wc_entries {
-                    if cid.len() != cc_common::COMMIT_ID_LENGTH {
+                    if cid.len() != jj_server_common::COMMIT_ID_LENGTH {
                         return Err(StoreError::Corruption(format!(
                             "stored view {} wc_commit_ids entry must be {} bytes (got {} bytes)",
                             hex::encode(&view_id),
-                            cc_common::COMMIT_ID_LENGTH,
+                            jj_server_common::COMMIT_ID_LENGTH,
                             cid.len()
                         ))
                         .into());
@@ -657,9 +657,10 @@ impl CommitCloudBackendService {
             }
             visited_count += 1;
 
-            let (change_id, parent_ids) = if commit_id.as_slice() == cc_common::ROOT_COMMIT_ID_BYTES
+            let (change_id, parent_ids) = if commit_id.as_slice()
+                == jj_server_common::ROOT_COMMIT_ID_BYTES
             {
-                (cc_common::ROOT_CHANGE_ID_BYTES.to_vec(), Vec::new())
+                (jj_server_common::ROOT_CHANGE_ID_BYTES.to_vec(), Vec::new())
             } else {
                 let commit = store
                     .get_commit_in_project(&effective_project_id, &commit_id)
@@ -670,21 +671,21 @@ impl CommitCloudBackendService {
                             hex::encode(&commit_id)
                         ))
                     })?;
-                if commit.change_id.len() != cc_common::CHANGE_ID_LENGTH {
+                if commit.change_id.len() != jj_server_common::CHANGE_ID_LENGTH {
                     return Err(StoreError::Corruption(format!(
                         "stored commit {} change_id must be {} bytes (got {} bytes)",
                         hex::encode(&commit_id),
-                        cc_common::CHANGE_ID_LENGTH,
+                        jj_server_common::CHANGE_ID_LENGTH,
                         commit.change_id.len()
                     ))
                     .into());
                 }
                 for pid in &commit.parent_commit_ids {
-                    if pid.len() != cc_common::COMMIT_ID_LENGTH {
+                    if pid.len() != jj_server_common::COMMIT_ID_LENGTH {
                         return Err(StoreError::Corruption(format!(
                             "stored commit {} parent_commit_ids entry must be {} bytes (got {} bytes)",
                             hex::encode(&commit_id),
-                            cc_common::COMMIT_ID_LENGTH,
+                            jj_server_common::COMMIT_ID_LENGTH,
                             pid.len()
                         ))
                         .into());
@@ -759,7 +760,7 @@ impl CommitCloudBackendService {
 }
 
 #[tonic::async_trait]
-impl BackendService for CommitCloudBackendService {
+impl BackendService for JjServerBackendService {
     async fn register_project(
         &self,
         request: tonic::Request<RegisterProjectRequest>,
@@ -889,17 +890,21 @@ impl BackendService for CommitCloudBackendService {
         let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
-        validate_digest_len(&req.commit_id, cc_common::COMMIT_ID_LENGTH, "commit_id")?;
+        validate_digest_len(
+            &req.commit_id,
+            jj_server_common::COMMIT_ID_LENGTH,
+            "commit_id",
+        )?;
         let commit = match store.get_commit(&req.project_id, &req.commit_id).await {
             Ok(commit) => commit,
             Err(StoreError::ObjectNotFound { .. })
-                if req.commit_id.as_slice() == cc_common::ROOT_COMMIT_ID_BYTES =>
+                if req.commit_id.as_slice() == jj_server_common::ROOT_COMMIT_ID_BYTES =>
             {
                 Commit {
-                    commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-                    change_id: cc_common::ROOT_CHANGE_ID_BYTES.to_vec(),
+                    commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                    change_id: jj_server_common::ROOT_CHANGE_ID_BYTES.to_vec(),
                     parent_commit_ids: Vec::new(),
-                    root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                    root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
                     description: String::new(),
                     author: Some(Signature {
                         name: String::new(),
@@ -945,10 +950,10 @@ impl BackendService for CommitCloudBackendService {
             && commit
                 .parent_commit_ids
                 .iter()
-                .any(|p| p.as_slice() == cc_common::ROOT_COMMIT_ID_BYTES)
+                .any(|p| p.as_slice() == jj_server_common::ROOT_COMMIT_ID_BYTES)
         {
             return Err(tonic::Status::invalid_argument(
-                "The Commit Cloud backend does not support creating merge commits with the root commit as one of the parents.",
+                "The JJ Server backend does not support creating merge commits with the root commit as one of the parents.",
             ));
         }
 
@@ -1026,7 +1031,7 @@ impl BackendService for CommitCloudBackendService {
         let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
-        validate_digest_len(&req.tree_id, cc_common::TREE_ID_LENGTH, "tree_id")?;
+        validate_digest_len(&req.tree_id, jj_server_common::TREE_ID_LENGTH, "tree_id")?;
         validate_optional_path(&req.path)?;
         let (entries, next_page_token) = store
             .get_tree_page(
@@ -1068,7 +1073,7 @@ impl BackendService for CommitCloudBackendService {
         let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
-        validate_digest_len(&req.file_id, cc_common::FILE_ID_LENGTH, "file_id")?;
+        validate_digest_len(&req.file_id, jj_server_common::FILE_ID_LENGTH, "file_id")?;
         validate_optional_path(&req.path)?;
         let max_bytes = (req.max_bytes > 0).then_some(req.max_bytes);
         let chunk_rx = store
@@ -1134,10 +1139,10 @@ impl BackendService for CommitCloudBackendService {
                         declared_total_size = Some(total);
                     }
                     if let Some(exp_id) = frame.expected_file_id {
-                        if exp_id.len() != cc_common::FILE_ID_LENGTH {
+                        if exp_id.len() != jj_server_common::FILE_ID_LENGTH {
                             return Err(tonic::Status::invalid_argument(format!(
                                 "WriteFileChunk expected_file_id must be {} bytes (got {} bytes)",
-                                cc_common::FILE_ID_LENGTH,
+                                jj_server_common::FILE_ID_LENGTH,
                                 exp_id.len()
                             )));
                         }
@@ -1348,7 +1353,11 @@ impl BackendService for CommitCloudBackendService {
         let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.project_id, "project_id")?;
-        validate_digest_len(&req.symlink_id, cc_common::SYMLINK_ID_LENGTH, "symlink_id")?;
+        validate_digest_len(
+            &req.symlink_id,
+            jj_server_common::SYMLINK_ID_LENGTH,
+            "symlink_id",
+        )?;
         validate_optional_path(&req.path)?;
         let target = store.get_symlink(&req.project_id, &req.symlink_id).await?;
         Ok(tonic::Response::new(ReadSymlinkResponse { target }))

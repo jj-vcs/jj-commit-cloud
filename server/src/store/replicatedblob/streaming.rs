@@ -79,7 +79,7 @@ fn stream_bytes(bytes: Bytes) -> mpsc::Receiver<StoreResult<Bytes>> {
             move |tx| async move {
                 let mut pos = 0usize;
                 while pos < bytes.len() {
-                    let end = (pos + cc_common::FILE_STREAM_CHUNK_SIZE).min(bytes.len());
+                    let end = (pos + jj_server_common::FILE_STREAM_CHUNK_SIZE).min(bytes.len());
                     if tx.send(Ok(bytes.slice(pos..end))).await.is_err() {
                         return;
                     }

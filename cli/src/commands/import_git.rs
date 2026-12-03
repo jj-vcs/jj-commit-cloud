@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `jj cc import-git` command wrapping [`GitImporter`] to stream local Git history to Commit Cloud.
+//! `jj server import-git` command wrapping [`GitImporter`] to stream local Git history to JJ Server.
 
 use std::path::PathBuf;
 
-use cc_lib::git_bridge::{GitImportOptions, GitImporter};
-use cc_lib::util::run_on_tokio;
 use clap::Parser;
 use jj_cli::command_error::{CommandError, user_error};
+use jj_server_lib::git_bridge::{GitImportOptions, GitImporter};
+use jj_server_lib::util::run_on_tokio;
 
 #[derive(Parser, Clone, Debug)]
 pub struct ImportGitArgs {
@@ -27,7 +27,7 @@ pub struct ImportGitArgs {
     #[arg(long)]
     pub git_dir: PathBuf,
 
-    /// Remote Commit Cloud gRPC server URL (e.g. http://127.0.0.1:8080)
+    /// Remote JJ Server gRPC URL (e.g. http://127.0.0.1:8080)
     #[arg(long)]
     pub server: String,
 
@@ -75,12 +75,12 @@ pub async fn cmd_import_git(args: &ImportGitArgs) -> Result<(), CommandError> {
             "Git references"
         };
         eprintln!(
-            "Warning: Skipped {} non-UTF-8 {noun} during import (Commit Cloud bookmarks require valid UTF-8 names).",
+            "Warning: Skipped {} non-UTF-8 {noun} during import (JJ Server bookmarks require valid UTF-8 names).",
             report.skipped_non_utf8_refs
         );
     }
     println!(
-        "Imported Git repository into Commit Cloud (repo_id: {}, project_id: {})",
+        "Imported Git repository into JJ Server (repo_id: {}, project_id: {})",
         report.repo_id, report.project_id
     );
     println!(
@@ -92,7 +92,7 @@ pub async fn cmd_import_git(args: &ImportGitArgs) -> Result<(), CommandError> {
         report.bookmarks_imported
     );
     println!(
-        "Clone with:\n  jj cc clone --server {} {} ./checkout",
+        "Clone with:\n  jj server clone --server {} {} ./checkout",
         args.server, report.repo_id
     );
     Ok(())

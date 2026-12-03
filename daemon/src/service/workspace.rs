@@ -15,14 +15,14 @@
 //! `WorkspaceService` gRPC pass-through proxy implementation.
 //!
 //! # Concurrency and Merge Invariants
-//! All workspace state is mutable and authoritative on jj-cc-server, so every
+//! All workspace state is mutable and authoritative on jj-server, so every
 //! `WorkspaceService` RPC validates request metadata and forwards directly to upstream
 //! without local caching.
 
-use cc_common::MAX_GRPC_MESSAGE_BYTES;
-use cc_common::workspace::workspace_service_client::WorkspaceServiceClient;
-use cc_common::workspace::workspace_service_server::WorkspaceService;
-use cc_common::workspace::*;
+use jj_server_common::MAX_GRPC_MESSAGE_BYTES;
+use jj_server_common::workspace::workspace_service_client::WorkspaceServiceClient;
+use jj_server_common::workspace::workspace_service_server::WorkspaceService;
+use jj_server_common::workspace::*;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 

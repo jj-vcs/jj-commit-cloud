@@ -18,8 +18,8 @@ mod merge_and_rewrites;
 
 use std::collections::HashMap;
 
-use cc_common::backend::Commit as ProtoCommit;
-use cc_common::op_store::{
+use jj_server_common::backend::Commit as ProtoCommit;
+use jj_server_common::op_store::{
     Operation as ProtoOperation, OperationMetadata as ProtoOperationMetadata, View as ProtoView,
 };
 
@@ -47,9 +47,9 @@ fn make_test_proto_op(view_id: Vec<u8>, parents: Vec<Vec<u8>>, desc: &str) -> Pr
 fn make_test_proto_commit(cid: &[u8], change_byte: u8, parent: Vec<u8>) -> ProtoCommit {
     ProtoCommit {
         commit_id: cid.to_vec(),
-        change_id: vec![change_byte; cc_common::CHANGE_ID_LENGTH],
+        change_id: vec![change_byte; jj_server_common::CHANGE_ID_LENGTH],
         parent_commit_ids: vec![parent],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "test\n".to_string(),
         author: None,
         committer: None,
@@ -61,8 +61,10 @@ fn make_test_proto_commit(cid: &[u8], change_byte: u8, parent: Vec<u8>) -> Proto
     }
 }
 
-fn new_commit_predecessors(commit_id: Vec<u8>) -> Vec<cc_common::op_store::CommitPredecessors> {
-    vec![cc_common::op_store::CommitPredecessors {
+fn new_commit_predecessors(
+    commit_id: Vec<u8>,
+) -> Vec<jj_server_common::op_store::CommitPredecessors> {
+    vec![jj_server_common::op_store::CommitPredecessors {
         commit_id,
         predecessor_ids: vec![],
     }]
@@ -74,7 +76,7 @@ async fn put_view_and_op(
     head_ids: Vec<Vec<u8>>,
     parents: Vec<Vec<u8>>,
     desc: &str,
-    preds: Vec<cc_common::op_store::CommitPredecessors>,
+    preds: Vec<jj_server_common::op_store::CommitPredecessors>,
 ) -> Vec<u8> {
     let view = ProtoView {
         head_ids,

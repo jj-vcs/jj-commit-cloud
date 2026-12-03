@@ -30,9 +30,17 @@ use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use cc_common::backend::backend_service_client::BackendServiceClient;
-use cc_common::backend::backend_service_server::{BackendService, BackendServiceServer};
-use cc_common::backend::{
+use futures::Stream;
+use jj_server::auth::{
+    ACTOR_SUB_EXTERNAL_ID_KEY, ACTOR_UID_EXTERNAL_ID_KEY, BearerAuthInterceptor, CallerIdentity,
+    CallerKind, K8sTokenReviewConfig, K8sTokenReviewValidator, MAX_AUTH_TOKEN_BYTES,
+    OidcAuthConfig, OidcValidator, ServerAuthConfig, ServerAuthLayer,
+    apply_commit_actor_attribution, enforce_actor_repo_suffix,
+};
+use jj_server::hash_utils::verify_or_compute_git_commit_hash;
+use jj_server_common::backend::backend_service_client::BackendServiceClient;
+use jj_server_common::backend::backend_service_server::{BackendService, BackendServiceServer};
+use jj_server_common::backend::{
     Commit, DeleteRepositoryRequest, DeleteRepositoryResponse, ListCommitsRequest,
     ListCommitsResponse, ReadCommitRequest, ReadCommitResponse, ReadFileRequest, ReadFileResponse,
     ReadSymlinkRequest, ReadSymlinkResponse, ReadTreeRequest, ReadTreeResponse,
@@ -42,30 +50,24 @@ use cc_common::backend::{
     WriteCommitRequest, WriteCommitResponse, WriteFileChunk, WriteFileRequest, WriteFileResponse,
     WriteSymlinkRequest, WriteSymlinkResponse, WriteTreeRequest, WriteTreeResponse,
 };
-use cc_common::op_store::op_store_service_client::OpStoreServiceClient;
-use cc_common::op_store::op_store_service_server::{OpStoreService, OpStoreServiceServer};
-use cc_common::op_store::{
+use jj_server_common::op_store::op_store_service_client::OpStoreServiceClient;
+use jj_server_common::op_store::op_store_service_server::{OpStoreService, OpStoreServiceServer};
+use jj_server_common::op_store::{
     GetOpHeadsRequest, GetOpHeadsResponse, PublishOperationRequest, PublishOperationResponse,
     ReadOperationRequest, ReadOperationResponse, ReadViewRequest, ReadViewResponse,
     ReconcileOpHeadsRequest, ReconcileOpHeadsResponse, ResolveOperationPrefixRequest,
     ResolveOperationPrefixResponse, UpdateOpHeadsRequest, UpdateOpHeadsResponse,
     WriteOperationRequest, WriteOperationResponse, WriteViewRequest, WriteViewResponse,
 };
-use cc_common::workspace::workspace_service_client::WorkspaceServiceClient;
-use cc_common::workspace::workspace_service_server::{WorkspaceService, WorkspaceServiceServer};
-use cc_common::workspace::{
+use jj_server_common::workspace::workspace_service_client::WorkspaceServiceClient;
+use jj_server_common::workspace::workspace_service_server::{
+    WorkspaceService, WorkspaceServiceServer,
+};
+use jj_server_common::workspace::{
     CheckWorkingCopyChangesRequest, CheckWorkingCopyChangesResponse, DeleteWorkspaceRequest,
     DeleteWorkspaceResponse, GetWorkspaceRequest, GetWorkspaceResponse, ListWorkspacesRequest,
     ListWorkspacesResponse, UpdateWorkspaceRequest, UpdateWorkspaceResponse, WorkspaceState,
 };
-use futures::Stream;
-use jj_commit_cloud_server::auth::{
-    ACTOR_SUB_EXTERNAL_ID_KEY, ACTOR_UID_EXTERNAL_ID_KEY, BearerAuthInterceptor, CallerIdentity,
-    CallerKind, K8sTokenReviewConfig, K8sTokenReviewValidator, MAX_AUTH_TOKEN_BYTES,
-    OidcAuthConfig, OidcValidator, ServerAuthConfig, ServerAuthLayer,
-    apply_commit_actor_attribution, enforce_actor_repo_suffix,
-};
-use jj_commit_cloud_server::hash_utils::verify_or_compute_git_commit_hash;
 use jsonwebtoken::jwk::{Jwk, JwkSet, PublicKeyUse};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Value, json};
@@ -295,7 +297,7 @@ fn make_k8s_sa_jwt(label: &str) -> String {
     let header = b64(&json!({"alg": "RS256", "kid": "k8s-test-key"}));
     let payload = b64(&json!({
         "iss": "https://kubernetes.default.svc.cluster.local",
-        "aud": ["cloud-jj"],
+        "aud": ["jj-server"],
         "sub": format!("system:serviceaccount:default:{label}"),
         "jti": label,
     }));
@@ -878,8 +880,8 @@ fn sample_commit() -> Commit {
     Commit {
         commit_id: vec![],
         change_id: vec![0x42; 16],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "agent change\n".to_string(),
         author: Some(Signature {
             name: "Agent".to_string(),
@@ -912,7 +914,7 @@ async fn rs256_and_es256_substrate_actor_jwt_injects_caller_identity() {
     let oidc = MockOidcServer::start(vec![rsa_key.jwk.clone(), ec_key.jwk.clone()]).await;
 
     let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
-        oidc: Some(OidcAuthConfig::new(&oidc.issuer, "cloud-jj")),
+        oidc: Some(OidcAuthConfig::new(&oidc.issuer, "jj-server")),
         ..Default::default()
     })
     .unwrap();
@@ -924,7 +926,7 @@ async fn rs256_and_es256_substrate_actor_jwt_injects_caller_identity() {
     // RS256 Agent Substrate actor JWT.
     let rs256_jwt = rsa_key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:oss-demo:coder-1",
         "exp": now + 600,
         "nbf": now - 10,
@@ -953,7 +955,7 @@ async fn rs256_and_es256_substrate_actor_jwt_injects_caller_identity() {
     // ES256 Agent Substrate actor JWT.
     let es256_jwt = ec_key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": ["other-aud", "cloud-jj"],
+        "aud": ["other-aud", "jj-server"],
         "sub": "system:actor:oss-demo:reviewer-1",
         "exp": now + 600,
         "actor.ate.dev": {
@@ -981,7 +983,7 @@ async fn rs256_and_es256_substrate_actor_jwt_injects_caller_identity() {
     // Standard OIDC user JWT without `actor.ate.dev`.
     let user_jwt = ec_key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "human-dev@example.com",
         "exp": now + 600,
     }));
@@ -1009,7 +1011,7 @@ async fn invalid_jwts_and_malformed_headers_rejected_with_unauthenticated() {
     let oidc = MockOidcServer::start(vec![rsa_key.jwk.clone()]).await;
 
     let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
-        oidc: Some(OidcAuthConfig::new(&oidc.issuer, "cloud-jj")),
+        oidc: Some(OidcAuthConfig::new(&oidc.issuer, "jj-server")),
         ..Default::default()
     })
     .unwrap();
@@ -1021,14 +1023,14 @@ async fn invalid_jwts_and_malformed_headers_rejected_with_unauthenticated() {
     // Expired (> 60s leeway).
     let expired = rsa_key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "alice",
         "exp": now - 300,
     }));
     // Future nbf (> 60s leeway).
     let future_nbf = rsa_key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "alice",
         "exp": now + 1200,
         "nbf": now + 300,
@@ -1043,27 +1045,27 @@ async fn invalid_jwts_and_malformed_headers_rejected_with_unauthenticated() {
     // Wrong iss.
     let wrong_iss = rsa_key.sign(&json!({
         "iss": "https://evil.example.com",
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "alice",
         "exp": now + 600,
     }));
     // Wrong signing key (tampered signature).
     let tampered_sig = other_rsa_key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "alice",
         "exp": now + 600,
     }));
     // Missing sub.
     let missing_sub = rsa_key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "exp": now + 600,
     }));
     // Empty sub.
     let empty_sub = rsa_key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "   ",
         "exp": now + 600,
     }));
@@ -1072,7 +1074,7 @@ async fn invalid_jwts_and_malformed_headers_rejected_with_unauthenticated() {
         &Header::new(Algorithm::HS256),
         &json!({
             "iss": oidc.issuer,
-            "aud": "cloud-jj",
+            "aud": "jj-server",
             "sub": "alice",
             "exp": now + 600,
         }),
@@ -1086,12 +1088,12 @@ async fn invalid_jwts_and_malformed_headers_rejected_with_unauthenticated() {
     let alg_none = format!(
         "{}.{}.",
         b64(&json!({"alg": "none", "typ": "JWT"})),
-        b64(&json!({"iss": oidc.issuer, "aud": "cloud-jj", "sub": "alice", "exp": now + 600}))
+        b64(&json!({"iss": oidc.issuer, "aud": "jj-server", "sub": "alice", "exp": now + 600}))
     );
     // Malformed `actor.ate.dev` (non-object) must fail closed rather than downgrade to OidcUser.
     let malformed_actor = rsa_key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "alice",
         "exp": now + 600,
         "actor.ate.dev": "not-an-object",
@@ -1100,7 +1102,7 @@ async fn invalid_jwts_and_malformed_headers_rejected_with_unauthenticated() {
     let crit_non_empty = rsa_key.sign_with_crit(
         &json!({
             "iss": oidc.issuer,
-            "aud": "cloud-jj",
+            "aud": "jj-server",
             "sub": "alice",
             "exp": now + 600,
         }),
@@ -1109,7 +1111,7 @@ async fn invalid_jwts_and_malformed_headers_rejected_with_unauthenticated() {
     let crit_empty = rsa_key.sign_with_crit(
         &json!({
             "iss": oidc.issuer,
-            "aud": "cloud-jj",
+            "aud": "jj-server",
             "sub": "alice",
             "exp": now + 600,
         }),
@@ -1153,7 +1155,7 @@ async fn invalid_jwts_and_malformed_headers_rejected_with_unauthenticated() {
 
     let valid = rsa_key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "alice",
         "exp": now + 600,
     }));
@@ -1176,7 +1178,7 @@ async fn jwks_key_rotation_refreshes_on_unknown_kid_and_respects_cooldown() {
     let oidc = MockOidcServer::start(vec![key1.jwk.clone()]).await;
 
     let validator = OidcValidator::with_cache_timings(
-        OidcAuthConfig::new(&oidc.issuer, "cloud-jj"),
+        OidcAuthConfig::new(&oidc.issuer, "jj-server"),
         Duration::from_secs(900),
         Duration::from_secs(60),
     )
@@ -1191,7 +1193,7 @@ async fn jwks_key_rotation_refreshes_on_unknown_kid_and_respects_cooldown() {
     // Warm JWKS cache with kid-v1 (1st JWKS fetch).
     let jwt1 = key1.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor-1",
         "exp": now + 600,
     }));
@@ -1205,7 +1207,7 @@ async fn jwks_key_rotation_refreshes_on_unknown_kid_and_respects_cooldown() {
     oidc.set_keys(vec![key1.jwk.clone(), key2.jwk.clone()]);
     let jwt2 = key2.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor-2",
         "exp": now + 600,
     }));
@@ -1219,7 +1221,7 @@ async fn jwks_key_rotation_refreshes_on_unknown_kid_and_respects_cooldown() {
     oidc.set_keys(vec![key2.jwk.clone(), key3.jwk.clone()]);
     let jwt3 = key3.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor-3",
         "exp": now + 600,
     }));
@@ -1243,7 +1245,7 @@ async fn worker_for_actor_allows_read_only_and_denies_mutating_rpcs() {
     let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
 
     let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
-        oidc: Some(OidcAuthConfig::new(&oidc.issuer, "cloud-jj")),
+        oidc: Some(OidcAuthConfig::new(&oidc.issuer, "jj-server")),
         ..Default::default()
     })
     .unwrap();
@@ -1265,7 +1267,7 @@ async fn worker_for_actor_allows_read_only_and_denies_mutating_rpcs() {
     ] {
         let jwt = key.sign(&json!({
             "iss": oidc.issuer,
-            "aud": "cloud-jj",
+            "aud": "jj-server",
             "sub": "system:actor:ns:agent-w",
             "exp": now + 600,
             "actor.ate.dev": {
@@ -1363,7 +1365,7 @@ async fn worker_for_actor_allows_read_only_and_denies_mutating_rpcs() {
         let mut raw_grpc = tonic::client::Grpc::new(srv.channel.clone());
         raw_grpc.ready().await.unwrap();
         let unknown_rpc_path: http::uri::PathAndQuery =
-            "/commit_cloud.backend.BackendService/FutureMutatingRpc"
+            "/jj_server.backend.BackendService/FutureMutatingRpc"
                 .parse()
                 .unwrap();
         let unknown_rpc_err = raw_grpc
@@ -1385,7 +1387,7 @@ async fn worker_for_actor_allows_read_only_and_denies_mutating_rpcs() {
     for claim_value in [json!(false), json!(""), json!("   "), json!(null)] {
         let jwt = key.sign(&json!({
             "iss": oidc.issuer,
-            "aud": "cloud-jj",
+            "aud": "jj-server",
             "sub": "system:actor:ns:agent-w",
             "exp": now + 600,
             "worker-for-actor": claim_value,
@@ -1407,16 +1409,16 @@ async fn enforce_actor_repo_suffix_policy_over_grpc() {
         &k8s_tok,
         "system:serviceaccount:default:bot",
         Some("k8s-uid"),
-        Some("cloud-jj"),
+        Some("jj-server"),
     );
 
-    let mut oidc_cfg = OidcAuthConfig::new(&oidc.issuer, "cloud-jj");
+    let mut oidc_cfg = OidcAuthConfig::new(&oidc.issuer, "jj-server");
     oidc_cfg.enforce_actor_repo_suffix = true;
 
     let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
         static_tokens: BearerAuthInterceptor::try_from_tokens(["static-admin"]).unwrap(),
         oidc: Some(oidc_cfg),
-        k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj")),
+        k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "jj-server")),
     })
     .unwrap();
     let srv = TestGrpcServer::start(auth_layer).await;
@@ -1426,7 +1428,7 @@ async fn enforce_actor_repo_suffix_policy_over_grpc() {
     let now = now_unix_secs();
     let actor_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:ns:coder-alpha",
         "exp": now + 600,
         "actor.ate.dev": {
@@ -1484,7 +1486,7 @@ async fn enforce_actor_repo_suffix_policy_over_grpc() {
     // unscoped, mixed-delimiter, and underscore-in-claim attempts all fail closed.
     let demo_coder_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:demo:coder-1",
         "exp": now + 600,
         "actor.ate.dev": {
@@ -1495,7 +1497,7 @@ async fn enforce_actor_repo_suffix_policy_over_grpc() {
     }));
     let prod_coder_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:prod-space:coder-1",
         "exp": now + 600,
         "actor.ate.dev": {
@@ -1523,7 +1525,7 @@ async fn enforce_actor_repo_suffix_policy_over_grpc() {
     // Victim (demo, coder-1) vs attacker (coder, 1).
     let attacker_coder_1_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:coder:1",
         "exp": now + 600,
         "actor.ate.dev": {
@@ -1535,7 +1537,7 @@ async fn enforce_actor_repo_suffix_policy_over_grpc() {
     // Victim (prod-space, coder-1) vs attacker (space, coder-1).
     let attacker_space_coder_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:space:coder-1",
         "exp": now + 600,
         "actor.ate.dev": {
@@ -1547,7 +1549,7 @@ async fn enforce_actor_repo_suffix_policy_over_grpc() {
     // Victim (demo, coder-1) vs attacker (atespace=None, actorName=coder-1).
     let attacker_no_space_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:coder-1",
         "exp": now + 600,
         "actor.ate.dev": {
@@ -1558,7 +1560,7 @@ async fn enforce_actor_repo_suffix_policy_over_grpc() {
     // Victim (prod, space-coder) vs attacker (prod-space, coder).
     let attacker_prod_space_coder_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:prod-space:coder",
         "exp": now + 600,
         "actor.ate.dev": {
@@ -1570,7 +1572,7 @@ async fn enforce_actor_repo_suffix_policy_over_grpc() {
     // Underscore inside actor claims must also fail closed.
     let underscore_claim_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:prod_space:coder",
         "exp": now + 600,
         "actor.ate.dev": {
@@ -1642,7 +1644,7 @@ async fn enforce_actor_repo_suffix_policy_over_grpc() {
     // Non-actor callers (OIDC user, static token, K8s SA) can write to arbitrary repos.
     let user_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "human@example.com",
         "exp": now + 600,
     }));
@@ -1672,7 +1674,7 @@ async fn k8s_tokenreview_accepts_caches_rotates_sa_token_and_rejects_invalid() {
         let other = TestSigningKey::generate_rs256("k8s-kid-99");
         other.sign(&json!({
             "iss": "https://kubernetes.default.svc.cluster.local",
-            "aud": "cloud-jj",
+            "aud": "jj-server",
             "sub": "system:serviceaccount:jj:runner",
             "exp": now_unix_secs() + 600,
         }))
@@ -1681,18 +1683,19 @@ async fn k8s_tokenreview_accepts_caches_rotates_sa_token_and_rejects_invalid() {
         &k8s_jwt_like_token,
         "system:serviceaccount:jj:runner",
         Some("sa-uid-42"),
-        Some("cloud-jj"),
+        Some("jj-server"),
     );
 
     let sa_file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(sa_file.path(), "server-sa-v1\n").unwrap();
 
-    let mut k8s_cfg = K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj");
+    let mut k8s_cfg = K8sTokenReviewConfig::new(&k8s.base_url, "jj-server");
     k8s_cfg.sa_token_file = Some(sa_file.path().to_path_buf());
 
     let k8s_validator =
         K8sTokenReviewValidator::with_cache_ttl(k8s_cfg, Duration::from_secs(30)).unwrap();
-    let oidc_validator = OidcValidator::new(OidcAuthConfig::new(&oidc.issuer, "cloud-jj")).unwrap();
+    let oidc_validator =
+        OidcValidator::new(OidcAuthConfig::new(&oidc.issuer, "jj-server")).unwrap();
     let auth_layer = ServerAuthLayer::from_validators(
         BearerAuthInterceptor::default(),
         Some(oidc_validator),
@@ -1756,7 +1759,7 @@ async fn k8s_tokenreview_accepts_caches_rotates_sa_token_and_rejects_invalid() {
         &k8s_sa_token_2,
         "system:serviceaccount:jj:builder",
         None,
-        Some("cloud-jj"),
+        Some("jj-server"),
     );
     backend
         .read_commit(with_bearer(ReadCommitRequest::default(), &k8s_sa_token_2))
@@ -1797,8 +1800,8 @@ async fn static_bearer_token_and_health_check_coexist_with_oidc_and_k8s() {
 
     let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
         static_tokens: BearerAuthInterceptor::try_from_tokens(["dev-static-secret"]).unwrap(),
-        oidc: Some(OidcAuthConfig::new(&oidc.issuer, "cloud-jj")),
-        k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj")),
+        oidc: Some(OidcAuthConfig::new(&oidc.issuer, "jj-server")),
+        k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "jj-server")),
     })
     .unwrap();
     let srv = TestGrpcServer::start(auth_layer).await;
@@ -1836,7 +1839,7 @@ async fn commit_actor_attribution_preserves_git_sha1_and_prevents_spoofing() {
     let key = TestSigningKey::generate_es256("ec-attr");
     let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
     let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
-        oidc: Some(OidcAuthConfig::new(&oidc.issuer, "cloud-jj")),
+        oidc: Some(OidcAuthConfig::new(&oidc.issuer, "jj-server")),
         ..Default::default()
     })
     .unwrap();
@@ -1851,7 +1854,7 @@ async fn commit_actor_attribution_preserves_git_sha1_and_prevents_spoofing() {
 
     let actor_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": long_subject,
         "exp": now_unix_secs() + 600,
         "actor.ate.dev": {
@@ -1905,16 +1908,16 @@ async fn commit_actor_attribution_preserves_git_sha1_and_prevents_spoofing() {
 
 #[tokio::test]
 async fn real_services_persist_actor_attribution_and_enforce_repo_suffix() {
-    use jj_commit_cloud_server::backend::CommitCloudBackendService;
-    use jj_commit_cloud_server::metrics::{MetricsLayer, ServerMetrics};
-    use jj_commit_cloud_server::op_store::CommitCloudOpStoreService;
-    use jj_commit_cloud_server::store::CompositeStore;
-    use jj_commit_cloud_server::workspace::CommitCloudWorkspaceService;
+    use jj_server::backend::JjServerBackendService;
+    use jj_server::metrics::{MetricsLayer, ServerMetrics};
+    use jj_server::op_store::JjServerOpStoreService;
+    use jj_server::store::CompositeStore;
+    use jj_server::workspace::JjServerWorkspaceService;
 
     let key = TestSigningKey::generate_es256("ec-real");
     let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
 
-    let mut oidc_cfg = OidcAuthConfig::new(&oidc.issuer, "cloud-jj");
+    let mut oidc_cfg = OidcAuthConfig::new(&oidc.issuer, "jj-server");
     oidc_cfg.enforce_actor_repo_suffix = true;
     let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
         oidc: Some(oidc_cfg),
@@ -1925,11 +1928,11 @@ async fn real_services_persist_actor_attribution_and_enforce_repo_suffix() {
 
     let store = Arc::new(CompositeStore::in_memory());
     let metrics = ServerMetrics::new();
-    let backend_svc = CommitCloudBackendService::with_metrics(store.clone(), metrics.clone())
+    let backend_svc = JjServerBackendService::with_metrics(store.clone(), metrics.clone())
         .with_actor_repo_suffix_enforcement(enforce);
-    let op_store_svc = CommitCloudOpStoreService::with_metrics(store.clone(), metrics.clone())
+    let op_store_svc = JjServerOpStoreService::with_metrics(store.clone(), metrics.clone())
         .with_actor_repo_suffix_enforcement(enforce);
-    let workspace_svc = CommitCloudWorkspaceService::with_metrics(store, metrics.clone())
+    let workspace_svc = JjServerWorkspaceService::with_metrics(store, metrics.clone())
         .with_actor_repo_suffix_enforcement(enforce);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1958,7 +1961,7 @@ async fn real_services_persist_actor_attribution_and_enforce_repo_suffix() {
     let now = now_unix_secs();
     let actor_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:oss-demo:coder-1",
         "exp": now + 600,
         "actor.ate.dev": {
@@ -2205,10 +2208,10 @@ async fn jwk_key_ops_excluding_verify_is_rejected() {
     let mut key = TestSigningKey::generate_es256("ec-encrypt-only");
     key.jwk.common.key_operations = Some(vec![jsonwebtoken::jwk::KeyOperations::Encrypt]);
     let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
-    let validator = OidcValidator::new(OidcAuthConfig::new(&oidc.issuer, "cloud-jj")).unwrap();
+    let validator = OidcValidator::new(OidcAuthConfig::new(&oidc.issuer, "jj-server")).unwrap();
     let jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "alice",
         "exp": now_unix_secs() + 600,
     }));
@@ -2229,14 +2232,14 @@ async fn oidc_issuer_failure_does_not_fall_through_to_k8s_tokenreview() {
     // server that also trusts the same JWTs without enforcing Substrate actor policy.
     let expired_actor_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:oss-demo:coder-1",
         "exp": now - 300,
         "worker-for-actor": true,
     }));
     let malformed_actor_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:oss-demo:coder-1",
         "exp": now + 600,
         "actor.ate.dev": "not-an-object",
@@ -2246,7 +2249,7 @@ async fn oidc_issuer_failure_does_not_fall_through_to_k8s_tokenreview() {
     };
     let payload_b64 = b64(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:oss-demo:coder-1",
         "exp": now + 600,
         "worker-for-actor": true,
@@ -2271,7 +2274,7 @@ async fn oidc_issuer_failure_does_not_fall_through_to_k8s_tokenreview() {
         let encoded = base64::engine::general_purpose::URL_SAFE.encode(
             serde_json::to_vec(&json!({
                 "iss": oidc.issuer,
-                "aud": "cloud-jj",
+                "aud": "jj-server",
                 "sub": padded_sub,
                 "exp": now + 600,
                 "worker-for-actor": true,
@@ -2291,7 +2294,7 @@ async fn oidc_issuer_failure_does_not_fall_through_to_k8s_tokenreview() {
     let crit_header_jwt = key.sign_with_crit(
         &json!({
             "iss": oidc.issuer,
-            "aud": "cloud-jj",
+            "aud": "jj-server",
             "sub": "system:actor:oss-demo:coder-1",
             "exp": now + 600,
             "worker-for-actor": true,
@@ -2300,14 +2303,14 @@ async fn oidc_issuer_failure_does_not_fall_through_to_k8s_tokenreview() {
     );
     let trailing_slash_iss_jwt = key.sign(&json!({
         "iss": format!("{}/", oidc.issuer),
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:oss-demo:coder-1",
         "exp": now + 600,
         "worker-for-actor": true,
     }));
     let upper_scheme_iss_jwt = key.sign(&json!({
         "iss": oidc.issuer.replacen("http://", "HTTP://", 1),
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:oss-demo:coder-1",
         "exp": now + 600,
         "worker-for-actor": true,
@@ -2327,13 +2330,13 @@ async fn oidc_issuer_failure_does_not_fall_through_to_k8s_tokenreview() {
             tok,
             "system:actor:oss-demo:coder-1",
             Some("uid-1"),
-            Some("cloud-jj"),
+            Some("jj-server"),
         );
     }
 
     let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
-        oidc: Some(OidcAuthConfig::new(&oidc.issuer, "cloud-jj")),
-        k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj")),
+        oidc: Some(OidcAuthConfig::new(&oidc.issuer, "jj-server")),
+        k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "jj-server")),
         ..Default::default()
     })
     .unwrap();
@@ -2381,7 +2384,7 @@ async fn oidc_ttl_expiry_rediscovers_rotated_jwks_uri() {
     let oidc = MockOidcServer::start(vec![key1.jwk.clone()]).await;
 
     let validator = OidcValidator::with_cache_timings(
-        OidcAuthConfig::new(&oidc.issuer, "cloud-jj"),
+        OidcAuthConfig::new(&oidc.issuer, "jj-server"),
         Duration::from_millis(40),
         Duration::from_secs(60),
     )
@@ -2390,7 +2393,7 @@ async fn oidc_ttl_expiry_rediscovers_rotated_jwks_uri() {
 
     let jwt1 = key1.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor-v1",
         "exp": now + 600,
     }));
@@ -2405,7 +2408,7 @@ async fn oidc_ttl_expiry_rediscovers_rotated_jwks_uri() {
 
     let jwt2 = key2.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor-v2",
         "exp": now + 600,
     }));
@@ -2423,7 +2426,7 @@ async fn kidless_expired_jwt_does_not_trigger_forced_jwks_refresh() {
     let key = TestSigningKey::generate_es256("ec-kidless");
     let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
     let validator = OidcValidator::with_cache_timings(
-        OidcAuthConfig::new(&oidc.issuer, "cloud-jj"),
+        OidcAuthConfig::new(&oidc.issuer, "jj-server"),
         Duration::from_secs(900),
         Duration::from_secs(60),
     )
@@ -2433,7 +2436,7 @@ async fn kidless_expired_jwt_does_not_trigger_forced_jwks_refresh() {
     // Warm JWKS cache.
     let valid_jwt = key.sign_without_kid(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "alice",
         "exp": now + 600,
     }));
@@ -2443,7 +2446,7 @@ async fn kidless_expired_jwt_does_not_trigger_forced_jwks_refresh() {
     // An expired kid-less JWT signed by the valid cached key must NOT burn a forced JWKS refresh.
     let expired_kidless = key.sign_without_kid(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "alice",
         "exp": now - 300,
     }));
@@ -2462,7 +2465,7 @@ async fn concurrent_kidless_key_rotation_succeeds_for_all_waiters_with_single_re
     let oidc = MockOidcServer::start(vec![key1.jwk.clone()]).await;
 
     let validator = OidcValidator::with_cache_timings(
-        OidcAuthConfig::new(&oidc.issuer, "cloud-jj"),
+        OidcAuthConfig::new(&oidc.issuer, "jj-server"),
         Duration::from_secs(900),
         Duration::from_secs(60),
     )
@@ -2472,7 +2475,7 @@ async fn concurrent_kidless_key_rotation_succeeds_for_all_waiters_with_single_re
     // Warm JWKS cache with key1.
     let warmup_jwt = key1.sign_without_kid(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "warmup-actor",
         "exp": now + 600,
     }));
@@ -2489,13 +2492,13 @@ async fn concurrent_kidless_key_rotation_succeeds_for_all_waiters_with_single_re
 
     let jwt_a = key2.sign_without_kid(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "concurrent-a",
         "exp": now + 600,
     }));
     let jwt_b = key2.sign_without_kid(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "concurrent-b",
         "exp": now + 600,
     }));
@@ -2526,7 +2529,7 @@ async fn cold_cache_and_ttl_expiry_unknown_key_do_not_double_fetch_or_burn_coold
     let oidc = MockOidcServer::start(vec![key1.jwk.clone()]).await;
 
     let validator = OidcValidator::with_cache_timings(
-        OidcAuthConfig::new(&oidc.issuer, "cloud-jj"),
+        OidcAuthConfig::new(&oidc.issuer, "jj-server"),
         Duration::from_secs(900),
         Duration::from_secs(60),
     )
@@ -2537,7 +2540,7 @@ async fn cold_cache_and_ttl_expiry_unknown_key_do_not_double_fetch_or_burn_coold
     // fetch via `refresh_jwks_on_miss`) and must NOT burn `last_forced_refresh` cooldown.
     let unknown_kid_jwt = key2.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor-k2",
         "exp": now + 600,
     }));
@@ -2570,14 +2573,14 @@ async fn cold_cache_and_ttl_expiry_unknown_key_do_not_double_fetch_or_burn_coold
     // fetch and leave forced-refresh cooldown untouched on a fresh validator instance.
     let oidc_ttl = MockOidcServer::start(vec![key1.jwk.clone()]).await;
     let ttl_validator = OidcValidator::with_cache_timings(
-        OidcAuthConfig::new(&oidc_ttl.issuer, "cloud-jj"),
+        OidcAuthConfig::new(&oidc_ttl.issuer, "jj-server"),
         Duration::from_millis(120),
         Duration::from_secs(60),
     )
     .unwrap();
     let warm_jwt = key1.sign_without_kid(&json!({
         "iss": oidc_ttl.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor-k1",
         "exp": now + 600,
     }));
@@ -2591,7 +2594,7 @@ async fn cold_cache_and_ttl_expiry_unknown_key_do_not_double_fetch_or_burn_coold
     tokio::time::sleep(Duration::from_millis(160)).await;
     let invalid_kidless_jwt = key3.sign_without_kid(&json!({
         "iss": oidc_ttl.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor-k3",
         "exp": now + 600,
     }));
@@ -2624,7 +2627,7 @@ async fn jwks_cold_cache_and_ttl_expiry_outage_backs_off_within_cooldown_and_rec
     oidc.set_jwks_delay(Duration::from_millis(40));
 
     let validator = OidcValidator::with_cache_timings(
-        OidcAuthConfig::new(&oidc.issuer, "cloud-jj"),
+        OidcAuthConfig::new(&oidc.issuer, "jj-server"),
         Duration::from_millis(80),
         Duration::from_millis(120),
     )
@@ -2633,7 +2636,7 @@ async fn jwks_cold_cache_and_ttl_expiry_outage_backs_off_within_cooldown_and_rec
     let now = now_unix_secs();
     let jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "outage-actor",
         "exp": now + 600,
     }));
@@ -2727,13 +2730,13 @@ async fn oidc_explicit_jwks_uri_bypasses_discovery() {
     let oidc = MockOidcServer::start(vec![]).await;
     oidc.rotate_jwks_path("/jwks-v2.json", vec![key.jwk.clone()]);
 
-    let mut cfg = OidcAuthConfig::new(&oidc.issuer, "cloud-jj");
+    let mut cfg = OidcAuthConfig::new(&oidc.issuer, "jj-server");
     cfg.jwks_uri = Some(format!("{}/jwks-v2.json", oidc.issuer));
     let validator = OidcValidator::new(cfg).unwrap();
 
     let jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "explicit-jwks-actor",
         "exp": now_unix_secs() + 600,
     }));
@@ -2760,10 +2763,10 @@ async fn k8s_tokenreview_ttl_expiry_singleflight_and_cancellation_safety() {
         &ttl_token,
         "system:serviceaccount:jj:ttl-sa",
         Some("ttl-uid"),
-        Some("cloud-jj"),
+        Some("jj-server"),
     );
 
-    let cfg = K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj");
+    let cfg = K8sTokenReviewConfig::new(&k8s.base_url, "jj-server");
     let validator =
         Arc::new(K8sTokenReviewValidator::with_cache_ttl(cfg, Duration::from_millis(80)).unwrap());
 
@@ -2799,7 +2802,7 @@ async fn k8s_tokenreview_ttl_expiry_singleflight_and_cancellation_safety() {
         &burst_token,
         "system:serviceaccount:jj:burst-sa",
         Some("burst-uid"),
-        Some("cloud-jj"),
+        Some("jj-server"),
     );
     k8s.set_delay(Duration::from_millis(80));
 
@@ -2826,7 +2829,7 @@ async fn k8s_tokenreview_ttl_expiry_singleflight_and_cancellation_safety() {
         &cancel_token,
         "system:serviceaccount:jj:cancel-sa",
         Some("cancel-uid"),
-        Some("cloud-jj"),
+        Some("jj-server"),
     );
     k8s.set_delay(Duration::from_millis(200));
 
@@ -2869,7 +2872,7 @@ async fn k8s_tokenreview_ttl_expiry_singleflight_and_cancellation_safety() {
     assert_eq!(k8s.requests(), 5);
 
     // Extreme cache TTL (`Duration::MAX`) must not panic on `Instant` addition overflow.
-    let max_ttl_cfg = K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj");
+    let max_ttl_cfg = K8sTokenReviewConfig::new(&k8s.base_url, "jj-server");
     let max_ttl_validator =
         K8sTokenReviewValidator::with_cache_ttl(max_ttl_cfg, Duration::MAX).unwrap();
     let max_ttl_id = max_ttl_validator
@@ -2881,9 +2884,9 @@ async fn k8s_tokenreview_ttl_expiry_singleflight_and_cancellation_safety() {
 
 #[tokio::test]
 async fn real_services_write_commit_attribution_matrix_and_first_writer_preservation() {
-    use jj_commit_cloud_server::backend::CommitCloudBackendService;
-    use jj_commit_cloud_server::metrics::{MetricsLayer, ServerMetrics};
-    use jj_commit_cloud_server::store::CompositeStore;
+    use jj_server::backend::JjServerBackendService;
+    use jj_server::metrics::{MetricsLayer, ServerMetrics};
+    use jj_server::store::CompositeStore;
 
     let key = TestSigningKey::generate_es256("ec-matrix");
     let oidc = MockOidcServer::start(vec![key.jwk.clone()]).await;
@@ -2894,28 +2897,28 @@ async fn real_services_write_commit_attribution_matrix_and_first_writer_preserva
         &k8s_with_uid,
         "system:serviceaccount:ci:runner",
         Some("k8s-uid-55"),
-        Some("cloud-jj"),
+        Some("jj-server"),
     );
     k8s.register_token(
         &k8s_no_uid,
         "system:serviceaccount:ci:minimal",
         None,
-        Some("cloud-jj"),
+        Some("jj-server"),
     );
 
-    let mut oidc_cfg = OidcAuthConfig::new(&oidc.issuer, "cloud-jj");
+    let mut oidc_cfg = OidcAuthConfig::new(&oidc.issuer, "jj-server");
     oidc_cfg.enforce_actor_repo_suffix = true;
     let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
         static_tokens: BearerAuthInterceptor::try_from_tokens(["static-matrix-secret"]).unwrap(),
         oidc: Some(oidc_cfg),
-        k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj")),
+        k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "jj-server")),
     })
     .unwrap();
     let enforce = auth_layer.enforce_actor_repo_suffix();
 
     let store = Arc::new(CompositeStore::in_memory());
     let metrics = ServerMetrics::new();
-    let backend_svc = CommitCloudBackendService::with_metrics(store, metrics.clone())
+    let backend_svc = JjServerBackendService::with_metrics(store, metrics.clone())
         .with_actor_repo_suffix_enforcement(enforce);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2940,7 +2943,7 @@ async fn real_services_write_commit_attribution_matrix_and_first_writer_preserva
     let now = now_unix_secs();
     let actor_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:ns:writer-a",
         "exp": now + 600,
         "actor.ate.dev": {
@@ -2951,7 +2954,7 @@ async fn real_services_write_commit_attribution_matrix_and_first_writer_preserva
     }));
     let user_jwt = key.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "human@example.com",
         "exp": now + 600,
     }));
@@ -3213,7 +3216,7 @@ async fn k8s_tokenreview_validates_response_audiences_when_configured() {
         "system:serviceaccount:jj:matched",
         Some("uid-1"),
         None,
-        Some(vec!["other-aud".to_string(), "cloud-jj".to_string()]),
+        Some(vec!["other-aud".to_string(), "jj-server".to_string()]),
     );
     k8s.register_token_with_response_audiences(
         &tok_mismatched_aud,
@@ -3237,7 +3240,7 @@ async fn k8s_tokenreview_validates_response_audiences_when_configured() {
         None,
     );
 
-    let cfg = K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj");
+    let cfg = K8sTokenReviewConfig::new(&k8s.base_url, "jj-server");
     let auth_layer = ServerAuthLayer::new(ServerAuthConfig {
         k8s_tokenreview: Some(cfg),
         ..Default::default()
@@ -3486,8 +3489,8 @@ mod test_https {
             let ca_ku = der_extension(OID_KEY_USAGE, true, &der_bit_string(2, &[0x04]));
             let ca_cert_der = sign_x509_v3(
                 &[0x01],
-                "jj-commit-cloud-test-ca",
-                "jj-commit-cloud-test-ca",
+                "jj-server-test-ca",
+                "jj-server-test-ca",
                 ca_kp.public_key().as_ref(),
                 &[ca_bc, ca_ku],
                 &ca_kp,
@@ -3514,7 +3517,7 @@ mod test_https {
                 der_extension(OID_SUBJECT_ALT_NAME, false, &der_seq(&[&san_ip, &san_dns]));
             let leaf_cert_der = sign_x509_v3(
                 &[0x02],
-                "jj-commit-cloud-test-ca",
+                "jj-server-test-ca",
                 "localhost",
                 leaf_kp.public_key().as_ref(),
                 &[leaf_bc, leaf_ku, leaf_eku, leaf_san],
@@ -3536,8 +3539,8 @@ mod test_https {
             let unrelated_ku = der_extension(OID_KEY_USAGE, true, &der_bit_string(2, &[0x04]));
             let unrelated_ca_der = sign_x509_v3(
                 &[0x03],
-                "jj-commit-cloud-unrelated-ca",
-                "jj-commit-cloud-unrelated-ca",
+                "jj-server-unrelated-ca",
+                "jj-server-unrelated-ca",
                 unrelated_kp.public_key().as_ref(),
                 &[unrelated_bc, unrelated_ku],
                 &unrelated_kp,
@@ -3797,7 +3800,7 @@ async fn oidc_enforces_custom_ca_cert_over_loopback_https() {
 
     let jwt = key.sign(&json!({
         "iss": issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "oidc-https-actor",
         "exp": now_unix_secs() + 300,
     }));
@@ -3805,7 +3808,7 @@ async fn oidc_enforces_custom_ca_cert_over_loopback_https() {
     // Run negative cases before the positive case so the subsequent matching-CA request provides
     // a strict happens-before barrier on the single-threaded accept loop proving both negative
     // attempts terminated inside TLS handshake without reaching HTTP.
-    let mut unrelated_cfg = OidcAuthConfig::new(&issuer, "cloud-jj");
+    let mut unrelated_cfg = OidcAuthConfig::new(&issuer, "jj-server");
     unrelated_cfg.ca_cert = Some(unrelated_ca_file.path().to_path_buf());
     let unrelated_srv = TestGrpcServer::start(
         ServerAuthLayer::new(ServerAuthConfig {
@@ -3821,11 +3824,15 @@ async fn oidc_enforces_custom_ca_cert_over_loopback_https() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::Unavailable);
-    assert!(err.metadata().get(cc_common::CALLER_KEY_HEADER).is_none());
+    assert!(
+        err.metadata()
+            .get(jj_server_common::CALLER_KEY_HEADER)
+            .is_none()
+    );
     assert_eq!(https.requests(), 0);
 
     // Default system roots (`ca_cert: None`) also reject the private test CA and fail closed.
-    let no_ca_cfg = OidcAuthConfig::new(&issuer, "cloud-jj");
+    let no_ca_cfg = OidcAuthConfig::new(&issuer, "jj-server");
     let no_ca_srv = TestGrpcServer::start(
         ServerAuthLayer::new(ServerAuthConfig {
             oidc: Some(no_ca_cfg),
@@ -3840,11 +3847,15 @@ async fn oidc_enforces_custom_ca_cert_over_loopback_https() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::Unavailable);
-    assert!(err.metadata().get(cc_common::CALLER_KEY_HEADER).is_none());
+    assert!(
+        err.metadata()
+            .get(jj_server_common::CALLER_KEY_HEADER)
+            .is_none()
+    );
     assert_eq!(https.requests(), 0);
 
     // Matching custom CA succeeds across HTTPS discovery, JWKS fetch, and JWT verification.
-    let mut matching_cfg = OidcAuthConfig::new(&issuer, "cloud-jj");
+    let mut matching_cfg = OidcAuthConfig::new(&issuer, "jj-server");
     matching_cfg.ca_cert = Some(ca_file.path().to_path_buf());
     let matching_srv = TestGrpcServer::start(
         ServerAuthLayer::new(ServerAuthConfig {
@@ -3901,7 +3912,7 @@ async fn k8s_tokenreview_enforces_custom_ca_cert_over_loopback_https() {
                         "kind": "TokenReview",
                         "status": {
                             "authenticated": true,
-                            "audiences": ["cloud-jj"],
+                            "audiences": ["jj-server"],
                             "user": {
                                 "username": "system:serviceaccount:tls-ns:runner",
                                 "uid": "k8s-https-uid-1"
@@ -3926,7 +3937,7 @@ async fn k8s_tokenreview_enforces_custom_ca_cert_over_loopback_https() {
     let base_url = https.base_url();
 
     // Unrelated custom CA fails closed during the TLS handshake before reaching HTTP.
-    let mut unrelated_cfg = K8sTokenReviewConfig::new(&base_url, "cloud-jj");
+    let mut unrelated_cfg = K8sTokenReviewConfig::new(&base_url, "jj-server");
     unrelated_cfg.ca_cert = Some(unrelated_ca_file.path().to_path_buf());
     let unrelated_srv = TestGrpcServer::start(
         ServerAuthLayer::new(ServerAuthConfig {
@@ -3945,11 +3956,15 @@ async fn k8s_tokenreview_enforces_custom_ca_cert_over_loopback_https() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::Unavailable);
-    assert!(err.metadata().get(cc_common::CALLER_KEY_HEADER).is_none());
+    assert!(
+        err.metadata()
+            .get(jj_server_common::CALLER_KEY_HEADER)
+            .is_none()
+    );
     assert_eq!(https.requests(), 0);
 
     // Default system roots (`ca_cert: None`) also fail closed against the private test CA.
-    let no_ca_cfg = K8sTokenReviewConfig::new(&base_url, "cloud-jj");
+    let no_ca_cfg = K8sTokenReviewConfig::new(&base_url, "jj-server");
     let no_ca_srv = TestGrpcServer::start(
         ServerAuthLayer::new(ServerAuthConfig {
             k8s_tokenreview: Some(no_ca_cfg),
@@ -3967,12 +3982,16 @@ async fn k8s_tokenreview_enforces_custom_ca_cert_over_loopback_https() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::Unavailable);
-    assert!(err.metadata().get(cc_common::CALLER_KEY_HEADER).is_none());
+    assert!(
+        err.metadata()
+            .get(jj_server_common::CALLER_KEY_HEADER)
+            .is_none()
+    );
     assert_eq!(https.requests(), 0);
 
     // Matching custom CA succeeds over HTTPS TokenReview POST and synchronizes both prior
     // negative TLS handshake failures on the single-threaded accept loop.
-    let mut matching_cfg = K8sTokenReviewConfig::new(&base_url, "cloud-jj");
+    let mut matching_cfg = K8sTokenReviewConfig::new(&base_url, "jj-server");
     matching_cfg.ca_cert = Some(ca_file.path().to_path_buf());
     let matching_srv = TestGrpcServer::start(
         ServerAuthLayer::new(ServerAuthConfig {
@@ -4017,8 +4036,8 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
                 MockK8sReviewEntry {
                     username: "system:serviceaccount:dev:ci-runner".to_string(),
                     uid: Some("k8s-uid-rot".to_string()),
-                    required_audience: Some("cloud-jj".to_string()),
-                    response_audiences: Some(vec!["cloud-jj".to_string()]),
+                    required_audience: Some("jj-server".to_string()),
+                    response_audiences: Some(vec!["jj-server".to_string()]),
                 },
             );
         }
@@ -4029,8 +4048,8 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
     let srv = TestGrpcServer::start(
         ServerAuthLayer::new(ServerAuthConfig {
             static_tokens,
-            oidc: Some(OidcAuthConfig::new(&oidc.issuer, "cloud-jj")),
-            k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj")),
+            oidc: Some(OidcAuthConfig::new(&oidc.issuer, "jj-server")),
+            k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "jj-server")),
         })
         .unwrap(),
     )
@@ -4039,10 +4058,10 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
 
     let now = now_unix_secs();
     // 1. Two rotated OIDC JWTs (different `kid`, `jti`, `exp`) for the same actor emit the exact
-    //    same 64-char hex `x-jj-cc-caller-key` and a clamped TTL in `1..=30`.
+    //    same 64-char hex `x-jj-server-caller-key` and a clamped TTL in `1..=30`.
     let jwt_v1 = key1.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor/dev/alice",
         "jti": "rot-1",
         "exp": now + 300,
@@ -4050,7 +4069,7 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
     }));
     let jwt_v2 = key2.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor/dev/alice",
         "jti": "rot-2",
         "exp": now + 900,
@@ -4066,30 +4085,30 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
         .unwrap();
     let key_v1 = resp_v1
         .metadata()
-        .get(cc_common::CALLER_KEY_HEADER)
+        .get(jj_server_common::CALLER_KEY_HEADER)
         .expect("OIDC v1 must emit caller key")
         .to_str()
         .unwrap()
         .to_string();
     let key_v2 = resp_v2
         .metadata()
-        .get(cc_common::CALLER_KEY_HEADER)
+        .get(jj_server_common::CALLER_KEY_HEADER)
         .expect("OIDC v2 must emit caller key")
         .to_str()
         .unwrap()
         .to_string();
-    assert!(cc_common::is_valid_caller_key_hex(&key_v1));
+    assert!(jj_server_common::is_valid_caller_key_hex(&key_v1));
     assert_eq!(key_v1, key_v2, "rotated OIDC JWTs must share caller key");
     let ttl_v1: u64 = resp_v1
         .metadata()
-        .get(cc_common::CALLER_TTL_SECS_HEADER)
+        .get(jj_server_common::CALLER_TTL_SECS_HEADER)
         .unwrap()
         .to_str()
         .unwrap()
         .parse()
         .unwrap();
     assert!(
-        (1..=cc_common::MAX_CALLER_IDENTITY_TTL_SECS).contains(&ttl_v1),
+        (1..=jj_server_common::MAX_CALLER_IDENTITY_TTL_SECS).contains(&ttl_v1),
         "expected TTL in 1..=30, got {ttl_v1}"
     );
 
@@ -4097,7 +4116,7 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
     //    omits headers when rejected with PERMISSION_DENIED on write.
     let worker_jwt = key1.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor/dev/alice",
         "exp": now + 300,
         "actor.ate.dev": { "atespace": "dev", "actorName": "alice", "actorUID": "uid-alice" },
@@ -4109,7 +4128,7 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
         .unwrap();
     let worker_key = worker_resp
         .metadata()
-        .get(cc_common::CALLER_KEY_HEADER)
+        .get(jj_server_common::CALLER_KEY_HEADER)
         .unwrap()
         .to_str()
         .unwrap()
@@ -4126,14 +4145,14 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
     assert!(
         write_err
             .metadata()
-            .get(cc_common::CALLER_KEY_HEADER)
+            .get(jj_server_common::CALLER_KEY_HEADER)
             .is_none()
     );
 
     // 3. Expiring leeway JWT (`exp <= now` accepted within default 60s leeway) emits `ttl = 0`.
     let leeway_jwt = key1.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor/dev/alice",
         "exp": now.saturating_sub(5),
         "actor.ate.dev": { "atespace": "dev", "actorName": "alice", "actorUID": "uid-alice" }
@@ -4145,7 +4164,7 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
     assert_eq!(
         leeway_resp
             .metadata()
-            .get(cc_common::CALLER_KEY_HEADER)
+            .get(jj_server_common::CALLER_KEY_HEADER)
             .unwrap()
             .to_str()
             .unwrap(),
@@ -4154,7 +4173,7 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
     assert_eq!(
         leeway_resp
             .metadata()
-            .get(cc_common::CALLER_TTL_SECS_HEADER)
+            .get(jj_server_common::CALLER_TTL_SECS_HEADER)
             .unwrap()
             .to_str()
             .unwrap(),
@@ -4173,32 +4192,32 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
         .unwrap();
     let k8s_k1 = k8s_r1
         .metadata()
-        .get(cc_common::CALLER_KEY_HEADER)
+        .get(jj_server_common::CALLER_KEY_HEADER)
         .unwrap()
         .to_str()
         .unwrap()
         .to_string();
     let k8s_k2 = k8s_r2
         .metadata()
-        .get(cc_common::CALLER_KEY_HEADER)
+        .get(jj_server_common::CALLER_KEY_HEADER)
         .unwrap()
         .to_str()
         .unwrap()
         .to_string();
-    assert!(cc_common::is_valid_caller_key_hex(&k8s_k1));
+    assert!(jj_server_common::is_valid_caller_key_hex(&k8s_k1));
     assert_eq!(k8s_k1, k8s_k2);
     assert_ne!(k8s_k1, key_v1);
     let k8s_ttl: u64 = k8s_r1
         .metadata()
-        .get(cc_common::CALLER_TTL_SECS_HEADER)
+        .get(jj_server_common::CALLER_TTL_SECS_HEADER)
         .unwrap()
         .to_str()
         .unwrap()
         .parse()
         .unwrap();
-    assert!((1..=cc_common::MAX_CALLER_IDENTITY_TTL_SECS).contains(&k8s_ttl));
+    assert!((1..=jj_server_common::MAX_CALLER_IDENTITY_TTL_SECS).contains(&k8s_ttl));
 
-    // 5. Static Bearer tokens omit `x-jj-cc-caller-key` so distinct static tokens keep raw-auth
+    // 5. Static Bearer tokens omit `x-jj-server-caller-key` so distinct static tokens keep raw-auth
     //    fingerprint isolation in the daemon.
     let static_resp = backend
         .read_commit(with_bearer(ReadCommitRequest::default(), "static-secret"))
@@ -4207,19 +4226,19 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
     assert!(
         static_resp
             .metadata()
-            .get(cc_common::CALLER_KEY_HEADER)
+            .get(jj_server_common::CALLER_KEY_HEADER)
             .is_none()
     );
     assert!(
         static_resp
             .metadata()
-            .get(cc_common::CALLER_TTL_SECS_HEADER)
+            .get(jj_server_common::CALLER_TTL_SECS_HEADER)
             .is_none()
     );
 
     // 6. K8s TokenReview with `cache_ttl == Duration::ZERO` emits `ttl = 0`.
     let zero_cache_validator = K8sTokenReviewValidator::with_cache_ttl(
-        K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj"),
+        K8sTokenReviewConfig::new(&k8s.base_url, "jj-server"),
         Duration::ZERO,
     )
     .unwrap();
@@ -4237,7 +4256,7 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
     assert_eq!(
         zero_resp
             .metadata()
-            .get(cc_common::CALLER_TTL_SECS_HEADER)
+            .get(jj_server_common::CALLER_TTL_SECS_HEADER)
             .unwrap()
             .to_str()
             .unwrap(),
@@ -4260,21 +4279,21 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
     assert!(
         inner_err
             .metadata()
-            .get(cc_common::CALLER_KEY_HEADER)
+            .get(jj_server_common::CALLER_KEY_HEADER)
             .is_none()
     );
     assert!(
         inner_err
             .metadata()
-            .get(cc_common::CALLER_TTL_SECS_HEADER)
+            .get(jj_server_common::CALLER_TTL_SECS_HEADER)
             .is_none()
     );
 
     // 8. Slow RPCs finishing after the credential's remaining lifetime elapses must recompute
-    //    `x-jj-cc-caller-ttl-secs` post-handler and emit `"0"` for both OIDC and K8s TokenReview.
+    //    `x-jj-server-caller-ttl-secs` post-handler and emit `"0"` for both OIDC and K8s TokenReview.
     let short_oidc_jwt = key1.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor/dev/alice",
         "exp": now_unix_secs() + 1,
         "actor.ate.dev": {
@@ -4292,7 +4311,7 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
     assert_eq!(
         slow_oidc_resp
             .metadata()
-            .get(cc_common::CALLER_TTL_SECS_HEADER)
+            .get(jj_server_common::CALLER_TTL_SECS_HEADER)
             .unwrap()
             .to_str()
             .unwrap(),
@@ -4301,7 +4320,7 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
     );
 
     let short_k8s_validator = K8sTokenReviewValidator::with_cache_ttl(
-        K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj"),
+        K8sTokenReviewConfig::new(&k8s.base_url, "jj-server"),
         Duration::from_secs(1),
     )
     .unwrap();
@@ -4322,7 +4341,7 @@ async fn server_auth_emits_verified_caller_headers_for_rotating_oidc_and_k8s_and
     assert_eq!(
         slow_k8s_resp
             .metadata()
-            .get(cc_common::CALLER_TTL_SECS_HEADER)
+            .get(jj_server_common::CALLER_TTL_SECS_HEADER)
             .unwrap()
             .to_str()
             .unwrap(),
@@ -4345,17 +4364,17 @@ async fn auth_backend_outages_return_unavailable_while_invalid_credentials_retur
         &k8s_valid_tok,
         "system:serviceaccount:dev:runner",
         Some("uid-k8s-1"),
-        Some("cloud-jj"),
+        Some("jj-server"),
     );
 
     let oidc_validator = OidcValidator::with_cache_timings(
-        OidcAuthConfig::new(&oidc.issuer, "cloud-jj"),
+        OidcAuthConfig::new(&oidc.issuer, "jj-server"),
         Duration::from_secs(900),
         Duration::from_millis(80),
     )
     .unwrap();
     let k8s_validator = K8sTokenReviewValidator::with_cache_ttls(
-        K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj"),
+        K8sTokenReviewConfig::new(&k8s.base_url, "jj-server"),
         Duration::from_secs(30),
         Duration::from_millis(120),
     )
@@ -4371,13 +4390,13 @@ async fn auth_backend_outages_return_unavailable_while_invalid_credentials_retur
     let now = now_unix_secs();
     let valid_jwt = key1.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:dev:coder-1",
         "exp": now + 600,
     }));
     let expired_jwt = key1.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:dev:coder-1",
         "exp": now - 300,
     }));
@@ -4399,13 +4418,13 @@ async fn auth_backend_outages_return_unavailable_while_invalid_credentials_retur
     assert!(
         oidc_outage_err
             .metadata()
-            .get(cc_common::CALLER_KEY_HEADER)
+            .get(jj_server_common::CALLER_KEY_HEADER)
             .is_none()
     );
     assert!(
         oidc_outage_err
             .metadata()
-            .get(cc_common::CALLER_TTL_SECS_HEADER)
+            .get(jj_server_common::CALLER_TTL_SECS_HEADER)
             .is_none()
     );
 
@@ -4416,7 +4435,7 @@ async fn auth_backend_outages_return_unavailable_while_invalid_credentials_retur
     let alg_none_jwt = format!(
         "{}.{}.dummysig",
         b64(&json!({"alg": "none", "typ": "JWT"})),
-        b64(&json!({"iss": oidc.issuer, "aud": "cloud-jj", "sub": "alice", "exp": now + 600}))
+        b64(&json!({"iss": oidc.issuer, "aud": "jj-server", "sub": "alice", "exp": now + 600}))
     );
     assert_eq!(
         backend
@@ -4438,7 +4457,7 @@ async fn auth_backend_outages_return_unavailable_while_invalid_credentials_retur
     assert!(
         recovered_oidc
             .metadata()
-            .get(cc_common::CALLER_KEY_HEADER)
+            .get(jj_server_common::CALLER_KEY_HEADER)
             .is_some()
     );
     for (label, tok) in [("expired", &expired_jwt), ("wrong_aud", &wrong_aud_jwt)] {
@@ -4453,7 +4472,7 @@ async fn auth_backend_outages_return_unavailable_while_invalid_credentials_retur
     oidc.set_outage(true);
     let unknown_kid_jwt = key2.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:dev:coder-2",
         "exp": now + 600,
     }));
@@ -4476,13 +4495,13 @@ async fn auth_backend_outages_return_unavailable_while_invalid_credentials_retur
     assert!(
         k8s_outage_err
             .metadata()
-            .get(cc_common::CALLER_KEY_HEADER)
+            .get(jj_server_common::CALLER_KEY_HEADER)
             .is_none()
     );
     assert!(
         k8s_outage_err
             .metadata()
-            .get(cc_common::CALLER_TTL_SECS_HEADER)
+            .get(jj_server_common::CALLER_TTL_SECS_HEADER)
             .is_none()
     );
     assert_eq!(k8s.requests(), 1);
@@ -4495,7 +4514,7 @@ async fn auth_backend_outages_return_unavailable_while_invalid_credentials_retur
     assert!(
         recovered_k8s
             .metadata()
-            .get(cc_common::CALLER_KEY_HEADER)
+            .get(jj_server_common::CALLER_KEY_HEADER)
             .is_some()
     );
     assert_eq!(k8s.requests(), 2);
@@ -4535,8 +4554,8 @@ async fn auth_backend_outages_return_unavailable_while_invalid_credentials_retur
 
     let closed_srv = TestGrpcServer::start(
         ServerAuthLayer::new(ServerAuthConfig {
-            oidc: Some(OidcAuthConfig::new(&closed_base, "cloud-jj")),
-            k8s_tokenreview: Some(K8sTokenReviewConfig::new(&closed_base, "cloud-jj")),
+            oidc: Some(OidcAuthConfig::new(&closed_base, "jj-server")),
+            k8s_tokenreview: Some(K8sTokenReviewConfig::new(&closed_base, "jj-server")),
             ..Default::default()
         })
         .unwrap(),
@@ -4545,7 +4564,7 @@ async fn auth_backend_outages_return_unavailable_while_invalid_credentials_retur
     let mut closed_backend = BackendServiceClient::new(closed_srv.channel.clone());
     let closed_oidc_jwt = key1.sign(&json!({
         "iss": closed_base,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "alice",
         "exp": now + 600,
     }));
@@ -4583,7 +4602,7 @@ async fn warm_cache_oidc_forced_refresh_outage_cooldown_returns_unavailable_not_
     let oidc = MockOidcServer::start(vec![key1.jwk.clone()]).await;
 
     let oidc_validator = OidcValidator::with_cache_timings(
-        OidcAuthConfig::new(&oidc.issuer, "cloud-jj"),
+        OidcAuthConfig::new(&oidc.issuer, "jj-server"),
         Duration::from_secs(900),
         Duration::from_millis(160),
     )
@@ -4599,19 +4618,19 @@ async fn warm_cache_oidc_forced_refresh_outage_cooldown_returns_unavailable_not_
     let now = now_unix_secs();
     let jwt_k1 = key1.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:dev:warm-1",
         "exp": now + 600,
     }));
     let jwt_k2 = key2.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:dev:warm-2",
         "exp": now + 600,
     }));
     let jwt_k3 = key3.sign(&json!({
         "iss": oidc.issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "system:actor:dev:warm-3",
         "exp": now + 600,
     }));
@@ -4708,12 +4727,12 @@ async fn grpc_k8s_tokenreview_prefilter_survives_320_distinct_junk_tokens_withou
         &valid_sa_jwt,
         "system:serviceaccount:prod:jj-runner",
         Some("sa-uid-prod-1"),
-        Some("cloud-jj"),
+        Some("jj-server"),
     );
 
     let srv = TestGrpcServer::start(
         ServerAuthLayer::new(ServerAuthConfig {
-            k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "cloud-jj")),
+            k8s_tokenreview: Some(K8sTokenReviewConfig::new(&k8s.base_url, "jj-server")),
             ..Default::default()
         })
         .unwrap(),

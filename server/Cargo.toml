@@ -1,15 +1,15 @@
 [package]
-name = "jj-commit-cloud-server"
+name = "jj-server"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 
 [lib]
-name = "jj_commit_cloud_server"
+name = "jj_server"
 path = "src/lib.rs"
 
 [[bin]]
-name = "jj-cc-server"
+name = "jj-server"
 path = "src/main.rs"
 
 [dependencies]
@@ -20,8 +20,8 @@ tonic-health = "0.12"
 tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-cc-common = { path = "../common" }
-cc-lib = { path = "../lib" }
+jj-server-common = { path = "../common" }
+jj-server-lib = { path = "../lib" }
 jj-lib = "0.47.1"
 futures = "0.3"
 pollster = "0.4"

@@ -17,16 +17,16 @@ use tonic::Request;
 use super::*;
 use crate::hash_utils::serialize_canonical_git_commit;
 
-fn make_service() -> CommitCloudBackendService {
-    CommitCloudBackendService::new(Arc::new(CompositeStore::in_memory()))
+fn make_service() -> JjServerBackendService {
+    JjServerBackendService::new(Arc::new(CompositeStore::in_memory()))
 }
 
 fn base_commit() -> Commit {
     Commit {
         commit_id: vec![],
         change_id: vec![0x42; 16],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "honest commit\n".to_string(),
         author: Some(Signature {
             name: "Alice".to_string(),
@@ -304,7 +304,7 @@ async fn test_shared_project_object_rpcs_accept_both_project_id_and_repo_id() {
 #[tokio::test]
 async fn test_backend_validates_identifiers_digests_copy_id_and_symlink_nul() {
     let store = Arc::new(CompositeStore::in_memory());
-    let svc = CommitCloudBackendService::new(store.clone());
+    let svc = JjServerBackendService::new(store.clone());
     svc.register_project(Request::new(RegisterProjectRequest {
         project_id: Some("valid-proj".to_string()),
         name: None,
@@ -396,7 +396,7 @@ async fn test_backend_validates_identifiers_digests_copy_id_and_symlink_nul() {
 #[tokio::test]
 async fn test_write_and_read_symlink_roundtrip_nul_rejection_and_not_found() {
     let store = Arc::new(CompositeStore::in_memory());
-    let svc = CommitCloudBackendService::new(store.clone());
+    let svc = JjServerBackendService::new(store.clone());
     svc.register_project(tonic::Request::new(RegisterProjectRequest {
         project_id: Some("proj-sym".to_string()),
         name: None,
@@ -446,7 +446,7 @@ async fn test_write_and_read_symlink_roundtrip_nul_rejection_and_not_found() {
     let missing_err = svc
         .read_symlink(tonic::Request::new(ReadSymlinkRequest {
             project_id: "proj-sym".to_string(),
-            symlink_id: vec![0x99; cc_common::SYMLINK_ID_LENGTH],
+            symlink_id: vec![0x99; jj_server_common::SYMLINK_ID_LENGTH],
             path: String::new(),
         }))
         .await
@@ -454,7 +454,7 @@ async fn test_write_and_read_symlink_roundtrip_nul_rejection_and_not_found() {
     assert_eq!(missing_err.code(), tonic::Code::NotFound);
 
     // NUL-bearing persisted symlink target returns DATA_LOSS.
-    let bad_target_id = vec![0x9a; cc_common::SYMLINK_ID_LENGTH];
+    let bad_target_id = vec![0x9a; jj_server_common::SYMLINK_ID_LENGTH];
     store
         .metadata()
         .put_symlink("proj-sym", &bad_target_id, "corrupt\0link")
@@ -477,7 +477,7 @@ async fn test_read_commit_synthesizes_root_commit_on_registered_project_only() {
     let missing = svc
         .read_commit(Request::new(ReadCommitRequest {
             project_id: "unregistered-proj".to_string(),
-            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
         }))
         .await
         .unwrap_err();
@@ -493,19 +493,19 @@ async fn test_read_commit_synthesizes_root_commit_on_registered_project_only() {
     let root = svc
         .read_commit(Request::new(ReadCommitRequest {
             project_id: "root-proj".to_string(),
-            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
         }))
         .await
         .unwrap()
         .into_inner()
         .commit
         .expect("synthesized root commit must be present");
-    assert_eq!(root.commit_id, cc_common::ROOT_COMMIT_ID_BYTES);
-    assert_eq!(root.change_id, cc_common::ROOT_CHANGE_ID_BYTES);
+    assert_eq!(root.commit_id, jj_server_common::ROOT_COMMIT_ID_BYTES);
+    assert_eq!(root.change_id, jj_server_common::ROOT_CHANGE_ID_BYTES);
     assert!(root.parent_commit_ids.is_empty());
     assert_eq!(
         root.root_tree_id,
-        vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()]
+        vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()]
     );
 }
 
@@ -520,7 +520,7 @@ async fn test_register_repository_conflicting_rebinding_returns_already_exists_w
     ));
 
     for store in [mem_store, sqlite_store] {
-        let svc = CommitCloudBackendService::new(store.clone());
+        let svc = JjServerBackendService::new(store.clone());
         svc.register_repository(Request::new(RegisterRepositoryRequest {
             project_id: "proj-a".to_string(),
             repo_id: Some("shared-repo".to_string()),
@@ -653,7 +653,7 @@ async fn test_read_file_empty_and_end_offset_returns_zero_frames_and_past_eof_re
 #[tokio::test]
 async fn test_resolve_change_prefix_rejects_unscoped_and_honors_scoping_and_truncation() {
     let store = Arc::new(CompositeStore::in_memory());
-    let svc = CommitCloudBackendService::new(store.clone());
+    let svc = JjServerBackendService::new(store.clone());
     svc.register_project(Request::new(RegisterProjectRequest {
         project_id: Some("proj-change".to_string()),
         name: None,
@@ -799,16 +799,16 @@ async fn test_resolve_change_prefix_rejects_unscoped_and_honors_scoping_and_trun
             if let Some(wc) = wc_cid {
                 wc_commit_ids.insert("default".to_string(), wc);
             }
-            let view = cc_common::op_store::View {
+            let view = jj_server_common::op_store::View {
                 head_ids,
                 wc_commit_ids,
                 local_bookmarks: Default::default(),
                 remote_bookmarks: Default::default(),
             };
             let view_id = crate::hash_utils::hash_view(&view).unwrap();
-            let op = cc_common::op_store::Operation {
+            let op = jj_server_common::op_store::Operation {
                 view_id: view_id.clone(),
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 metadata: None,
                 commit_predecessors: Vec::new(),
                 commit_predecessors_set: true,
@@ -821,7 +821,7 @@ async fn test_resolve_change_prefix_rejects_unscoped_and_honors_scoping_and_trun
                     &view,
                     &op_id,
                     &op,
-                    &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                    &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 )
                 .await
                 .unwrap();
@@ -1098,9 +1098,11 @@ async fn test_register_project_and_repository_validate_optional_name_identically
 }
 
 async fn spawn_backend_client(
-    svc: CommitCloudBackendService,
+    svc: JjServerBackendService,
 ) -> (
-    cc_common::backend::backend_service_client::BackendServiceClient<tonic::transport::Channel>,
+    jj_server_common::backend::backend_service_client::BackendServiceClient<
+        tonic::transport::Channel,
+    >,
     tokio::task::JoinHandle<()>,
 ) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1108,7 +1110,9 @@ async fn spawn_backend_client(
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     let handle = tokio::spawn(async move {
         let _ = tonic::transport::Server::builder()
-            .add_service(cc_common::backend::backend_service_server::BackendServiceServer::new(svc))
+            .add_service(
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(svc),
+            )
             .serve_with_incoming(incoming)
             .await;
     });
@@ -1118,7 +1122,7 @@ async fn spawn_backend_client(
         .await
         .unwrap();
     (
-        cc_common::backend::backend_service_client::BackendServiceClient::new(channel),
+        jj_server_common::backend::backend_service_client::BackendServiceClient::new(channel),
         handle,
     )
 }
@@ -1126,7 +1130,7 @@ async fn spawn_backend_client(
 #[tokio::test]
 async fn test_write_file_stream_uploads_validation_and_empty_chunk_guards() {
     let store = Arc::new(CompositeStore::in_memory());
-    let svc = CommitCloudBackendService::new(store.clone());
+    let svc = JjServerBackendService::new(store.clone());
     svc.register_project(Request::new(RegisterProjectRequest {
         project_id: Some("proj-stream".to_string()),
         name: None,
@@ -1259,7 +1263,7 @@ async fn test_write_file_stream_uploads_validation_and_empty_chunk_guards() {
             project_id: "proj-stream".to_string(),
             chunk: b"actual".to_vec(),
             total_size: Some(6),
-            expected_file_id: Some(vec![0xaa; cc_common::FILE_ID_LENGTH]),
+            expected_file_id: Some(vec![0xaa; jj_server_common::FILE_ID_LENGTH]),
             path: String::new(),
         }]))
         .await
@@ -1324,7 +1328,7 @@ async fn test_write_file_stream_uploads_validation_and_empty_chunk_guards() {
                 project_id: String::new(),
                 chunk: b"part2".to_vec(),
                 total_size: None,
-                expected_file_id: Some(vec![0x11; cc_common::FILE_ID_LENGTH]),
+                expected_file_id: Some(vec![0x11; jj_server_common::FILE_ID_LENGTH]),
                 path: String::new(),
             },
         ],
@@ -1363,7 +1367,7 @@ async fn test_write_file_stream_uploads_validation_and_empty_chunk_guards() {
 #[tokio::test]
 async fn test_resolve_commit_prefix_rpc_outcomes_and_validation() {
     let store = Arc::new(CompositeStore::in_memory());
-    let svc = CommitCloudBackendService::new(store.clone());
+    let svc = JjServerBackendService::new(store.clone());
     svc.register_project(Request::new(RegisterProjectRequest {
         project_id: Some("proj-cid-prefix".to_string()),
         name: None,
@@ -1371,10 +1375,10 @@ async fn test_resolve_commit_prefix_rpc_outcomes_and_validation() {
     .await
     .unwrap();
 
-    let mut c1 = vec![0x00; cc_common::COMMIT_ID_LENGTH];
+    let mut c1 = vec![0x00; jj_server_common::COMMIT_ID_LENGTH];
     c1[0] = 0xab;
     c1[1] = 0x10;
-    let mut c2 = vec![0x00; cc_common::COMMIT_ID_LENGTH];
+    let mut c2 = vec![0x00; jj_server_common::COMMIT_ID_LENGTH];
     c2[0] = 0xab;
     c2[1] = 0x20;
     for cid in [&c1, &c2] {
@@ -1446,7 +1450,7 @@ async fn test_resolve_commit_prefix_rpc_outcomes_and_validation() {
     );
     assert_eq!(
         root_match.matched_commit_id,
-        cc_common::ROOT_COMMIT_ID_BYTES
+        jj_server_common::ROOT_COMMIT_ID_BYTES
     );
 
     // Malformed hex -> INVALID_ARGUMENT
@@ -1467,7 +1471,7 @@ async fn test_write_file_stream_spill_to_disk_and_read_file_streaming_and_trunca
         Arc::new(crate::store::SqliteMetadataStore::open(&dir.path().join("stream.db")).unwrap());
     let blobs = Arc::new(crate::store::LocalFsBlobStore::open(dir.path().join("blobs")).unwrap());
     let store = Arc::new(CompositeStore::new(meta, blobs).with_stream_memory_budget(64 * 1024));
-    let svc = CommitCloudBackendService::new(store.clone());
+    let svc = JjServerBackendService::new(store.clone());
     svc.register_project(Request::new(RegisterProjectRequest {
         project_id: Some("proj-big".to_string()),
         name: None,
@@ -1483,7 +1487,7 @@ async fn test_write_file_stream_spill_to_disk_and_read_file_streaming_and_trunca
     let expected_big_id = try_compute_git_blob_hash(&big_payload).unwrap();
     let mut big_chunks = Vec::new();
     for (idx, slice) in big_payload
-        .chunks(cc_common::FILE_STREAM_CHUNK_SIZE)
+        .chunks(jj_server_common::FILE_STREAM_CHUNK_SIZE)
         .enumerate()
     {
         big_chunks.push(WriteFileChunk {
@@ -1521,7 +1525,7 @@ async fn test_write_file_stream_spill_to_disk_and_read_file_streaming_and_trunca
     let mut frames = 0usize;
     while let Some(resp) = read_stream.next().await {
         let frame = resp.unwrap();
-        assert!(frame.chunk.len() <= cc_common::FILE_STREAM_CHUNK_SIZE);
+        assert!(frame.chunk.len() <= jj_server_common::FILE_STREAM_CHUNK_SIZE);
         read_back.extend_from_slice(&frame.chunk);
         frames += 1;
     }
@@ -1691,7 +1695,7 @@ async fn test_write_tree_utf8_order_size_bytes_and_duplicate_rejection() {
                     name: "foo".to_string(),
                     value: Some(TreeValue {
                         value: Some(tree_value::Value::TreeId(
-                            cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                            jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
                         )),
                     }),
                 },
@@ -1723,7 +1727,7 @@ async fn test_write_tree_utf8_order_size_bytes_and_duplicate_rejection() {
                     name: "foo".to_string(),
                     value: Some(TreeValue {
                         value: Some(tree_value::Value::TreeId(
-                            cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                            jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
                         )),
                     }),
                 },
@@ -1838,7 +1842,7 @@ async fn test_delete_repository_rpc_validation_precondition_and_metrics() {
     let _audit_guard = DELETE_REPOSITORY_AUDIT_TEST_LOCK.lock().await;
     let store = Arc::new(CompositeStore::in_memory());
     let metrics = ServerMetrics::new();
-    let svc = CommitCloudBackendService::with_metrics(store.clone(), metrics.clone());
+    let svc = JjServerBackendService::with_metrics(store.clone(), metrics.clone());
 
     // Invalid repo_id and empty/invalid optional project_id return INVALID_ARGUMENT.
     for (repo_id, project_id) in [
@@ -2165,7 +2169,9 @@ async fn test_delete_repository_emits_structured_audit_log_events() {
         let _ = tonic::transport::Server::builder()
             .layer(DispatchLayer(server_dispatch))
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(server_svc),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    server_svc,
+                ),
             )
             .serve_with_incoming(incoming)
             .await;
@@ -2175,7 +2181,8 @@ async fn test_delete_repository_emits_structured_audit_log_events() {
         .connect()
         .await
         .unwrap();
-    let mut client = cc_common::backend::backend_service_client::BackendServiceClient::new(channel);
+    let mut client =
+        jj_server_common::backend::backend_service_client::BackendServiceClient::new(channel);
     let tcp_err = client
         .delete_repository(Request::new(DeleteRepositoryRequest {
             repo_id: "repo-tcp".to_string(),
@@ -2494,7 +2501,7 @@ async fn test_optional_path_validation_across_file_symlink_and_tree_rpcs() {
     }
 
     // Malformed and oversized paths return INVALID_ARGUMENT on all 7 RPCs.
-    let oversized = "a".repeat(cc_common::MAX_REPO_PATH_BYTES + 1);
+    let oversized = "a".repeat(jj_server_common::MAX_REPO_PATH_BYTES + 1);
     for bad_path in [
         "/abs",
         "dir/",
@@ -2652,7 +2659,7 @@ async fn test_write_file_stream_spill_budget_exhaustion_and_release() {
     let meta = Arc::new(crate::store::MemoryMetadataStore::new());
     let blobs = Arc::new(crate::store::LocalFsBlobStore::open(dir.path().join("blobs")).unwrap());
     let store = Arc::new(CompositeStore::new(meta, blobs));
-    let svc = CommitCloudBackendService::new(store)
+    let svc = JjServerBackendService::new(store)
         .with_write_stream_spill_threshold(16 * 1024)
         .with_stream_spill_budget_bytes(64 * 1024);
     svc.register_project(Request::new(RegisterProjectRequest {
@@ -2818,7 +2825,7 @@ async fn test_write_file_stream_custom_spill_dir_uses_configured_dir_and_cleans_
     let meta = Arc::new(crate::store::MemoryMetadataStore::new());
     let blobs = Arc::new(crate::store::LocalFsBlobStore::open(dir.path().join("blobs")).unwrap());
     let store = Arc::new(CompositeStore::new(meta, blobs));
-    let svc = CommitCloudBackendService::new(store)
+    let svc = JjServerBackendService::new(store)
         .with_write_stream_spill_threshold(8 * 1024)
         .with_stream_spill_budget_bytes(128 * 1024)
         .with_spill_dir(&spill_dir);
@@ -2945,7 +2952,7 @@ async fn test_write_file_stream_stalled_declared_uploads_do_not_pin_spill_budget
     let blobs = Arc::new(crate::store::LocalFsBlobStore::open(dir.path().join("blobs")).unwrap());
     let store = Arc::new(CompositeStore::new(meta, blobs));
     // Default 1 GiB spill budget: two streams declaring 512 MiB each equal the entire budget.
-    let svc = CommitCloudBackendService::new(store).with_write_stream_spill_threshold(16 * 1024);
+    let svc = JjServerBackendService::new(store).with_write_stream_spill_threshold(16 * 1024);
     svc.register_project(Request::new(RegisterProjectRequest {
         project_id: Some("proj-stalled".to_string()),
         name: None,
@@ -3065,7 +3072,7 @@ async fn test_write_file_stream_aligns_size_limit_with_blob_store_capacity() {
 
     // 1) In-memory blob store (256 MiB fallback cap) rejects a declared 257 MiB stream on
     // frame 1 before reading the payload or consuming spill permits.
-    let mem_svc = CommitCloudBackendService::new(Arc::new(CompositeStore::in_memory()));
+    let mem_svc = JjServerBackendService::new(Arc::new(CompositeStore::in_memory()));
     mem_svc
         .register_project(Request::new(RegisterProjectRequest {
             project_id: Some("proj-mem-cap".to_string()),
@@ -3108,7 +3115,7 @@ async fn test_write_file_stream_aligns_size_limit_with_blob_store_capacity() {
         Arc::new(crate::store::MemoryMetadataStore::new()),
         Arc::new(crate::store::LocalFsBlobStore::open(dir.path().join("blobs")).unwrap()),
     ));
-    let fs_svc = CommitCloudBackendService::new(fs_store);
+    let fs_svc = JjServerBackendService::new(fs_store);
     fs_svc
         .register_project(Request::new(RegisterProjectRequest {
             project_id: Some("proj-fs-cap".to_string()),
@@ -3200,7 +3207,7 @@ async fn test_write_file_stream_aligns_size_limit_with_blob_store_capacity() {
         capped_blobs,
     ));
     let capped_svc =
-        CommitCloudBackendService::new(capped_store).with_write_stream_spill_threshold(8 * 1024);
+        JjServerBackendService::new(capped_store).with_write_stream_spill_threshold(8 * 1024);
     capped_svc
         .register_project(Request::new(RegisterProjectRequest {
             project_id: Some("proj-custom-cap".to_string()),
@@ -3289,7 +3296,7 @@ async fn test_resolve_change_prefix_verifies_and_evicts_stale_project_cache() {
             ..Default::default()
         },
     ));
-    let svc = CommitCloudBackendService::new(store.clone());
+    let svc = JjServerBackendService::new(store.clone());
 
     // Register repo in proj-a and warm repo_projects cache.
     store
@@ -3427,7 +3434,7 @@ async fn test_spill_and_hash_blocking_tasks_propagate_tracing_span() {
         let span = tracing::info_span!(
             "grpc_rpc",
             request_id = %"spill-span-req-1",
-            grpc_path = %"/commit_cloud.backend.BackendService/WriteFileStream",
+            grpc_path = %"/jj_server.backend.BackendService/WriteFileStream",
         );
         assert!(span.id().is_some(), "grpc_rpc span must be enabled");
 
@@ -3463,7 +3470,7 @@ async fn test_spill_and_hash_blocking_tasks_propagate_tracing_span() {
         assert!(
             line.contains("grpc_rpc")
                 && line.contains("request_id=spill-span-req-1")
-                && line.contains("grpc_path=/commit_cloud.backend.BackendService/WriteFileStream"),
+                && line.contains("grpc_path=/jj_server.backend.BackendService/WriteFileStream"),
             "blocking task log `{expected_msg}` missing grpc_rpc span fields: {line}"
         );
     }

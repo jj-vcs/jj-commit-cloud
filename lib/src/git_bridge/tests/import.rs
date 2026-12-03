@@ -17,15 +17,17 @@ use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cc_common::backend::{Commit, Signature, Timestamp};
-use cc_common::op_store::op_store_service_server::OpStoreServiceServer;
-use cc_common::op_store::{RefTarget, RefTargetTerm};
-use cc_common::{CHANGE_ID_LENGTH, COMMIT_ID_LENGTH, EMPTY_TREE_ID_BYTES, ROOT_COMMIT_ID_BYTES};
 use gix::objs::WriteTo as _;
 use gix::prelude::Write as _;
 use jj_lib::backend::CommitId;
 use jj_lib::hex_util::encode_reverse_hex;
 use jj_lib::object_id::ObjectId as _;
+use jj_server_common::backend::{Commit, Signature, Timestamp};
+use jj_server_common::op_store::op_store_service_server::OpStoreServiceServer;
+use jj_server_common::op_store::{RefTarget, RefTargetTerm};
+use jj_server_common::{
+    CHANGE_ID_LENGTH, COMMIT_ID_LENGTH, EMPTY_TREE_ID_BYTES, ROOT_COMMIT_ID_BYTES,
+};
 
 use super::*;
 use crate::util::{connect_backend_client, connect_op_store_client};
@@ -326,7 +328,9 @@ async fn import_tree_recursive_rejects_cyclic_git_trees() {
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -417,9 +421,9 @@ async fn import_tree_recursive_rejects_cyclic_git_trees() {
 async fn publish_imported_refs_merges_local_bookmarks_without_rewinding_or_erasing_conflicts() {
     let make_id = |b: u8| vec![b; COMMIT_ID_LENGTH];
     let base = make_id(0x10);
-    let cc_ahead = make_id(0x11);
+    let server_ahead = make_id(0x11);
     let git_ff = make_id(0x12);
-    let cc_div = make_id(0x13);
+    let server_div = make_id(0x13);
     let git_div = make_id(0x14);
     let conf_side_a = make_id(0x15);
     let conf_side_b = make_id(0x16);
@@ -440,9 +444,15 @@ async fn publish_imported_refs_merges_local_bookmarks_without_rewinding_or_erasi
             base.clone(),
             make_commit(&base, vec![ROOT_COMMIT_ID_BYTES.to_vec()]),
         ),
-        (cc_ahead.clone(), make_commit(&cc_ahead, vec![base.clone()])),
+        (
+            server_ahead.clone(),
+            make_commit(&server_ahead, vec![base.clone()]),
+        ),
         (git_ff.clone(), make_commit(&git_ff, vec![base.clone()])),
-        (cc_div.clone(), make_commit(&cc_div, vec![base.clone()])),
+        (
+            server_div.clone(),
+            make_commit(&server_div, vec![base.clone()]),
+        ),
         (git_div.clone(), make_commit(&git_div, vec![base.clone()])),
         (
             conf_side_a.clone(),
@@ -473,22 +483,22 @@ async fn publish_imported_refs_merges_local_bookmarks_without_rewinding_or_erasi
         }],
     };
 
-    let initial_view = cc_common::op_store::View {
+    let initial_view = jj_server_common::op_store::View {
         head_ids: vec![
-            cc_ahead.clone(),
+            server_ahead.clone(),
             base.clone(),
-            cc_div.clone(),
+            server_div.clone(),
             conf_side_a.clone(),
             conf_side_b.clone(),
         ],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::from([
-            // Commit Cloud is ahead of Git (`base -> cc_ahead`), Git imports `base`.
-            ("cc-ahead".to_string(), resolved(&cc_ahead)),
-            // Git fast-forwards ahead of Commit Cloud (`base -> git_ff`).
+            // JJ Server is ahead of Git (`base -> server_ahead`), Git imports `base`.
+            ("server-ahead".to_string(), resolved(&server_ahead)),
+            // Git fast-forwards ahead of JJ Server (`base -> git_ff`).
             ("git-ff".to_string(), resolved(&base)),
-            // Commit Cloud (`cc_div`) and Git (`git_div`) diverged from `base`.
-            ("diverged".to_string(), resolved(&cc_div)),
+            // JJ Server (`server_div`) and Git (`git_div`) diverged from `base`.
+            ("diverged".to_string(), resolved(&server_div)),
             // Pre-existing conflict where Git re-imports an ancestor (`base`).
             (
                 "conflicted-behind".to_string(),
@@ -574,14 +584,16 @@ async fn publish_imported_refs_merges_local_bookmarks_without_rewinding_or_erasi
         tonic::transport::Server::builder()
             .add_service(OpStoreServiceServer::new(op_store))
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
 
     let local_branches = BTreeMap::from([
         ("brand-new".to_string(), new_branch_tip.clone()),
-        ("cc-ahead".to_string(), base.clone()),
+        ("server-ahead".to_string(), base.clone()),
         ("git-ff".to_string(), git_ff.clone()),
         ("diverged".to_string(), git_div.clone()),
         ("conflicted-behind".to_string(), base.clone()),
@@ -630,16 +642,19 @@ async fn publish_imported_refs_merges_local_bookmarks_without_rewinding_or_erasi
         .clone()
         .expect("view must be published");
 
-    let jj_view = crate::cc_op_store::view_from_proto(view.clone())
+    let jj_view = crate::op_store::view_from_proto(view.clone())
         .expect("published view must be valid jj_lib::op_store::View");
 
     // New bookmark inserted.
     assert_eq!(view.local_bookmarks["brand-new"], resolved(&new_branch_tip));
 
-    // Commit Cloud ahead of Git: must NOT rewind.
-    assert_eq!(view.local_bookmarks["cc-ahead"], resolved(&cc_ahead));
+    // JJ Server ahead of Git: must NOT rewind.
+    assert_eq!(
+        view.local_bookmarks["server-ahead"],
+        resolved(&server_ahead)
+    );
 
-    // Git fast-forwarded ahead of Commit Cloud: must fast-forward.
+    // Git fast-forwarded ahead of JJ Server: must fast-forward.
     assert_eq!(view.local_bookmarks["git-ff"], resolved(&git_ff));
 
     // Diverged: must record conflicted RefTarget preserving both sides.
@@ -651,7 +666,7 @@ async fn publish_imported_refs_merges_local_bookmarks_without_rewinding_or_erasi
             .iter()
             .map(|t| t.commit_id.clone())
             .collect::<Vec<_>>(),
-        vec![cc_div.clone(), git_div.clone()]
+        vec![server_div.clone(), git_div.clone()]
     );
     let jj_div = &jj_view.local_bookmarks[jj_lib::ref_name::RefName::new("diverged")];
     assert!(!jj_div.is_resolved());
@@ -660,7 +675,7 @@ async fn publish_imported_refs_merges_local_bookmarks_without_rewinding_or_erasi
             .present_adds()
             .map(|id| id.as_bytes().to_vec())
             .collect::<Vec<_>>(),
-        vec![cc_div, git_div]
+        vec![server_div, git_div]
     );
 
     // Already conflicted with Git behind: conflict preserved verbatim.
@@ -1141,7 +1156,7 @@ async fn commit_graph_dfs_rejects_cycles_and_allows_diamonds_both_directions() {
         ),
     ] {
         let op_store = MockOpStoreService {
-            initial_view: cc_common::op_store::View {
+            initial_view: jj_server_common::op_store::View {
                 head_ids: vec![head.clone()],
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: HashMap::from([(
@@ -1169,7 +1184,9 @@ async fn commit_graph_dfs_rejects_cycles_and_allows_diamonds_both_directions() {
             tonic::transport::Server::builder()
                 .add_service(OpStoreServiceServer::new(op_store))
                 .add_service(
-                    cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                    jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                        backend,
+                    ),
                 )
                 .serve_with_incoming(incoming),
         );
@@ -1187,7 +1204,7 @@ async fn commit_graph_dfs_rejects_cycles_and_allows_diamonds_both_directions() {
         .expect_err("cyclic commit graph must fail export");
         assert!(
             err.to_string()
-                .contains("Cycle detected in Commit Cloud commit graph"),
+                .contains("Cycle detected in JJ Server commit graph"),
             "{label}: unexpected error: {err}"
         );
         assert!(!dst.exists());
@@ -1228,7 +1245,7 @@ async fn commit_graph_dfs_rejects_cycles_and_allows_diamonds_both_directions() {
     exp_d.commit_id = exp_d_id.clone();
 
     let op_store = MockOpStoreService {
-        initial_view: cc_common::op_store::View {
+        initial_view: jj_server_common::op_store::View {
             head_ids: vec![exp_d_id.clone()],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::from([(
@@ -1258,7 +1275,9 @@ async fn commit_graph_dfs_rejects_cycles_and_allows_diamonds_both_directions() {
         tonic::transport::Server::builder()
             .add_service(OpStoreServiceServer::new(op_store))
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -1634,14 +1653,14 @@ async fn op_store_digest_length_and_read_view_id_validation() {
             Self {
                 reconcile_unimplemented: false,
                 reconcile_client_res_required: false,
-                reconcile_op_head: vec![2; cc_common::OPERATION_ID_LENGTH],
-                reconcile_current_heads: vec![vec![2; cc_common::OPERATION_ID_LENGTH]],
-                get_op_heads: vec![vec![2; cc_common::OPERATION_ID_LENGTH]],
-                read_op_view_id: vec![1; cc_common::VIEW_ID_LENGTH],
-                read_view_resp_id: vec![1; cc_common::VIEW_ID_LENGTH],
+                reconcile_op_head: vec![2; jj_server_common::OPERATION_ID_LENGTH],
+                reconcile_current_heads: vec![vec![2; jj_server_common::OPERATION_ID_LENGTH]],
+                get_op_heads: vec![vec![2; jj_server_common::OPERATION_ID_LENGTH]],
+                read_op_view_id: vec![1; jj_server_common::VIEW_ID_LENGTH],
+                read_view_resp_id: vec![1; jj_server_common::VIEW_ID_LENGTH],
                 publish_unimplemented: false,
-                write_view_resp_id: vec![3; cc_common::VIEW_ID_LENGTH],
-                write_op_resp_id: vec![4; cc_common::OPERATION_ID_LENGTH],
+                write_view_resp_id: vec![3; jj_server_common::VIEW_ID_LENGTH],
+                write_op_resp_id: vec![4; jj_server_common::OPERATION_ID_LENGTH],
                 read_view_calls: Arc::new(AtomicUsize::new(0)),
                 write_op_calls: Arc::new(AtomicUsize::new(0)),
                 update_op_heads_calls: Arc::new(AtomicUsize::new(0)),
@@ -1658,7 +1677,7 @@ async fn op_store_digest_length_and_read_view_id_validation() {
             Ok(Response::new(ReadOperationResponse {
                 operation: Some(Operation {
                     view_id: self.read_op_view_id.clone(),
-                    parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                    parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                     ..Default::default()
                 }),
             }))
@@ -1688,7 +1707,7 @@ async fn op_store_digest_length_and_read_view_id_validation() {
             self.read_view_calls.fetch_add(1, Ordering::SeqCst);
             Ok(Response::new(ReadViewResponse {
                 view_id: self.read_view_resp_id.clone(),
-                view: Some(cc_common::op_store::View {
+                view: Some(jj_server_common::op_store::View {
                     head_ids: vec![ROOT_COMMIT_ID_BYTES.to_vec()],
                     wc_commit_ids: HashMap::new(),
                     local_bookmarks: HashMap::new(),
@@ -1745,9 +1764,9 @@ async fn op_store_digest_length_and_read_view_id_validation() {
                 return Err(Status::unimplemented("publish_operation"));
             }
             Ok(Response::new(PublishOperationResponse {
-                view_id: vec![3; cc_common::VIEW_ID_LENGTH],
-                operation_id: vec![4; cc_common::OPERATION_ID_LENGTH],
-                current_op_head_ids: vec![vec![4; cc_common::OPERATION_ID_LENGTH]],
+                view_id: vec![3; jj_server_common::VIEW_ID_LENGTH],
+                operation_id: vec![4; jj_server_common::OPERATION_ID_LENGTH],
+                current_op_head_ids: vec![vec![4; jj_server_common::OPERATION_ID_LENGTH]],
             }))
         }
     }
@@ -1767,7 +1786,9 @@ async fn op_store_digest_length_and_read_view_id_validation() {
             tonic::transport::Server::builder()
                 .add_service(OpStoreServiceServer::new(store))
                 .add_service(
-                    cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                    jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                        backend,
+                    ),
                 )
                 .serve_with_incoming(incoming),
         );
@@ -1865,7 +1886,7 @@ async fn op_store_digest_length_and_read_view_id_validation() {
     // `ReadViewResponse.view_id` remains accepted for backwards compatibility.
     {
         let url = spawn_store(ConfigurableOpStore {
-            read_view_resp_id: vec![9; cc_common::VIEW_ID_LENGTH],
+            read_view_resp_id: vec![9; jj_server_common::VIEW_ID_LENGTH],
             ..Default::default()
         })
         .await;
@@ -2007,7 +2028,9 @@ async fn import_tree_recursive_rejects_dot_git_entry_names() {
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -2074,36 +2097,39 @@ async fn commit_parent_cache_and_publish_prefetch_frontier_concurrently_with_bou
     }
 
     #[tonic::async_trait]
-    impl cc_common::backend::backend_service_server::BackendService for ConcurrentReadCommitBackend {
+    impl jj_server_common::backend::backend_service_server::BackendService
+        for ConcurrentReadCommitBackend
+    {
         type ReadFileStream = futures::stream::Iter<
-            std::vec::IntoIter<Result<cc_common::backend::ReadFileResponse, Status>>,
+            std::vec::IntoIter<Result<jj_server_common::backend::ReadFileResponse, Status>>,
         >;
 
         async fn register_project(
             &self,
-            _request: Request<cc_common::backend::RegisterProjectRequest>,
-        ) -> Result<Response<cc_common::backend::RegisterProjectResponse>, Status> {
+            _request: Request<jj_server_common::backend::RegisterProjectRequest>,
+        ) -> Result<Response<jj_server_common::backend::RegisterProjectResponse>, Status> {
             Err(Status::unimplemented("register_project"))
         }
 
         async fn register_repository(
             &self,
             _request: Request<RegisterRepositoryRequest>,
-        ) -> Result<Response<cc_common::backend::RegisterRepositoryResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::RegisterRepositoryResponse>, Status>
+        {
             Err(Status::unimplemented("register_repository"))
         }
 
         async fn delete_repository(
             &self,
-            _request: Request<cc_common::backend::DeleteRepositoryRequest>,
-        ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+            _request: Request<jj_server_common::backend::DeleteRepositoryRequest>,
+        ) -> Result<Response<jj_server_common::backend::DeleteRepositoryResponse>, Status> {
             Err(Status::unimplemented("delete_repository"))
         }
 
         async fn read_commit(
             &self,
             request: Request<ReadCommitRequest>,
-        ) -> Result<Response<cc_common::backend::ReadCommitResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::ReadCommitResponse>, Status> {
             let cid = request.into_inner().commit_id;
             *self.calls.lock().unwrap().entry(cid.clone()).or_insert(0) += 1;
 
@@ -2131,50 +2157,54 @@ async fn commit_parent_cache_and_publish_prefetch_frontier_concurrently_with_bou
             let commit = self.commits.get(&cid).cloned().ok_or_else(|| {
                 Status::not_found(format!("missing commit {}", hex::encode(&cid)))
             })?;
-            Ok(Response::new(cc_common::backend::ReadCommitResponse {
-                commit: Some(commit),
-            }))
+            Ok(Response::new(
+                jj_server_common::backend::ReadCommitResponse {
+                    commit: Some(commit),
+                },
+            ))
         }
 
         async fn write_commit(
             &self,
             _request: Request<WriteCommitRequest>,
-        ) -> Result<Response<cc_common::backend::WriteCommitResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::WriteCommitResponse>, Status> {
             Err(Status::unimplemented("write_commit"))
         }
 
         async fn list_commits(
             &self,
-            _request: Request<cc_common::backend::ListCommitsRequest>,
-        ) -> Result<Response<cc_common::backend::ListCommitsResponse>, Status> {
+            _request: Request<jj_server_common::backend::ListCommitsRequest>,
+        ) -> Result<Response<jj_server_common::backend::ListCommitsResponse>, Status> {
             Err(Status::unimplemented("list_commits"))
         }
 
         async fn resolve_commit_prefix(
             &self,
-            _request: Request<cc_common::backend::ResolveCommitPrefixRequest>,
-        ) -> Result<Response<cc_common::backend::ResolveCommitPrefixResponse>, Status> {
+            _request: Request<jj_server_common::backend::ResolveCommitPrefixRequest>,
+        ) -> Result<Response<jj_server_common::backend::ResolveCommitPrefixResponse>, Status>
+        {
             Err(Status::unimplemented("resolve_commit_prefix"))
         }
 
         async fn resolve_change_prefix(
             &self,
-            _request: Request<cc_common::backend::ResolveChangePrefixRequest>,
-        ) -> Result<Response<cc_common::backend::ResolveChangePrefixResponse>, Status> {
+            _request: Request<jj_server_common::backend::ResolveChangePrefixRequest>,
+        ) -> Result<Response<jj_server_common::backend::ResolveChangePrefixResponse>, Status>
+        {
             Err(Status::unimplemented("resolve_change_prefix"))
         }
 
         async fn read_tree(
             &self,
             _request: Request<ReadTreeRequest>,
-        ) -> Result<Response<cc_common::backend::ReadTreeResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::ReadTreeResponse>, Status> {
             Err(Status::unimplemented("read_tree"))
         }
 
         async fn write_tree(
             &self,
             _request: Request<WriteTreeRequest>,
-        ) -> Result<Response<cc_common::backend::WriteTreeResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::WriteTreeResponse>, Status> {
             Err(Status::unimplemented("write_tree"))
         }
 
@@ -2188,28 +2218,28 @@ async fn commit_parent_cache_and_publish_prefetch_frontier_concurrently_with_bou
         async fn write_file(
             &self,
             _request: Request<WriteFileRequest>,
-        ) -> Result<Response<cc_common::backend::WriteFileResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::WriteFileResponse>, Status> {
             Err(Status::unimplemented("write_file"))
         }
 
         async fn write_file_stream(
             &self,
             _request: Request<tonic::Streaming<WriteFileChunk>>,
-        ) -> Result<Response<cc_common::backend::WriteFileResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::WriteFileResponse>, Status> {
             Err(Status::unimplemented("write_file_stream"))
         }
 
         async fn read_symlink(
             &self,
             _request: Request<ReadSymlinkRequest>,
-        ) -> Result<Response<cc_common::backend::ReadSymlinkResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::ReadSymlinkResponse>, Status> {
             Err(Status::unimplemented("read_symlink"))
         }
 
         async fn write_symlink(
             &self,
             _request: Request<WriteSymlinkRequest>,
-        ) -> Result<Response<cc_common::backend::WriteSymlinkResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::WriteSymlinkResponse>, Status> {
             Err(Status::unimplemented("write_symlink"))
         }
     }
@@ -2254,7 +2284,9 @@ async fn commit_parent_cache_and_publish_prefetch_frontier_concurrently_with_bou
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(
-                    cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                    jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                        backend,
+                    ),
                 )
                 .serve_with_incoming(incoming),
         );
@@ -2314,7 +2346,9 @@ async fn commit_parent_cache_and_publish_prefetch_frontier_concurrently_with_bou
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(
-                    cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                    jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                        backend,
+                    ),
                 )
                 .serve_with_incoming(incoming),
         );
@@ -2372,7 +2406,9 @@ async fn commit_parent_cache_and_publish_prefetch_frontier_concurrently_with_bou
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(
-                    cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                    jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                        backend,
+                    ),
                 )
                 .serve_with_incoming(incoming),
         );
@@ -2434,7 +2470,7 @@ async fn commit_parent_cache_and_publish_prefetch_frontier_concurrently_with_bou
 
         let published_view = Arc::new(std::sync::Mutex::new(None));
         let op_store = MockOpStoreService {
-            initial_view: cc_common::op_store::View {
+            initial_view: jj_server_common::op_store::View {
                 head_ids: existing_heads.clone(),
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: HashMap::new(),
@@ -2452,7 +2488,9 @@ async fn commit_parent_cache_and_publish_prefetch_frontier_concurrently_with_bou
             tonic::transport::Server::builder()
                 .add_service(OpStoreServiceServer::new(op_store))
                 .add_service(
-                    cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                    jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                        backend,
+                    ),
                 )
                 .serve_with_incoming(incoming),
         );
@@ -2557,7 +2595,9 @@ async fn commit_parent_cache_rejects_mismatched_commit_id_and_handles_remote_cyc
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -2673,18 +2713,18 @@ async fn git_importer_skips_non_utf8_refs_and_imports_valid_utf8_refs() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    use cc_common::backend::{
+    use jj_server_common::backend::{
         RegisterProjectRequest, RegisterProjectResponse, RegisterRepositoryResponse,
         WriteCommitResponse, WriteFileResponse, WriteSymlinkResponse, WriteTreeResponse,
     };
-    use cc_common::op_store::op_store_service_server::OpStoreServiceServer;
+    use jj_server_common::op_store::op_store_service_server::OpStoreServiceServer;
 
     struct RecordingImportBackend;
 
     #[tonic::async_trait]
-    impl cc_common::backend::backend_service_server::BackendService for RecordingImportBackend {
+    impl jj_server_common::backend::backend_service_server::BackendService for RecordingImportBackend {
         type ReadFileStream = futures::stream::Iter<
-            std::vec::IntoIter<Result<cc_common::backend::ReadFileResponse, Status>>,
+            std::vec::IntoIter<Result<jj_server_common::backend::ReadFileResponse, Status>>,
         >;
 
         async fn register_project(
@@ -2707,15 +2747,15 @@ async fn git_importer_skips_non_utf8_refs_and_imports_valid_utf8_refs() {
 
         async fn delete_repository(
             &self,
-            _request: Request<cc_common::backend::DeleteRepositoryRequest>,
-        ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+            _request: Request<jj_server_common::backend::DeleteRepositoryRequest>,
+        ) -> Result<Response<jj_server_common::backend::DeleteRepositoryResponse>, Status> {
             Err(Status::unimplemented("delete_repository"))
         }
 
         async fn read_commit(
             &self,
             _request: Request<ReadCommitRequest>,
-        ) -> Result<Response<cc_common::backend::ReadCommitResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::ReadCommitResponse>, Status> {
             Err(Status::not_found("not found"))
         }
 
@@ -2737,29 +2777,31 @@ async fn git_importer_skips_non_utf8_refs_and_imports_valid_utf8_refs() {
 
         async fn list_commits(
             &self,
-            _request: Request<cc_common::backend::ListCommitsRequest>,
-        ) -> Result<Response<cc_common::backend::ListCommitsResponse>, Status> {
+            _request: Request<jj_server_common::backend::ListCommitsRequest>,
+        ) -> Result<Response<jj_server_common::backend::ListCommitsResponse>, Status> {
             Err(Status::unimplemented("list_commits"))
         }
 
         async fn resolve_commit_prefix(
             &self,
-            _request: Request<cc_common::backend::ResolveCommitPrefixRequest>,
-        ) -> Result<Response<cc_common::backend::ResolveCommitPrefixResponse>, Status> {
+            _request: Request<jj_server_common::backend::ResolveCommitPrefixRequest>,
+        ) -> Result<Response<jj_server_common::backend::ResolveCommitPrefixResponse>, Status>
+        {
             Err(Status::unimplemented("resolve_commit_prefix"))
         }
 
         async fn resolve_change_prefix(
             &self,
-            _request: Request<cc_common::backend::ResolveChangePrefixRequest>,
-        ) -> Result<Response<cc_common::backend::ResolveChangePrefixResponse>, Status> {
+            _request: Request<jj_server_common::backend::ResolveChangePrefixRequest>,
+        ) -> Result<Response<jj_server_common::backend::ResolveChangePrefixResponse>, Status>
+        {
             Err(Status::unimplemented("resolve_change_prefix"))
         }
 
         async fn read_tree(
             &self,
             _request: Request<ReadTreeRequest>,
-        ) -> Result<Response<cc_common::backend::ReadTreeResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::ReadTreeResponse>, Status> {
             Err(Status::unimplemented("read_tree"))
         }
 
@@ -2796,7 +2838,7 @@ async fn git_importer_skips_non_utf8_refs_and_imports_valid_utf8_refs() {
         async fn read_symlink(
             &self,
             _request: Request<ReadSymlinkRequest>,
-        ) -> Result<Response<cc_common::backend::ReadSymlinkResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::ReadSymlinkResponse>, Status> {
             Err(Status::unimplemented("read_symlink"))
         }
 
@@ -2848,7 +2890,7 @@ async fn git_importer_skips_non_utf8_refs_and_imports_valid_utf8_refs() {
 
     let published_view = Arc::new(std::sync::Mutex::new(None));
     let op_store = MockOpStoreService {
-        initial_view: cc_common::op_store::View::default(),
+        initial_view: jj_server_common::op_store::View::default(),
         published_view: Arc::clone(&published_view),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2860,7 +2902,7 @@ async fn git_importer_skips_non_utf8_refs_and_imports_valid_utf8_refs() {
         tonic::transport::Server::builder()
             .add_service(OpStoreServiceServer::new(op_store))
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
                     RecordingImportBackend,
                 ),
             )

@@ -98,7 +98,7 @@ fn test_memory_store_concurrent_blob_writes_and_tree_reads_do_not_deadlock() {
 
 fn test_view() -> View {
     View {
-        head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::new(),
         remote_bookmarks: HashMap::new(),
@@ -122,7 +122,7 @@ fn test_op(view_id: &[u8], parents: Vec<Vec<u8>>, desc: &str) -> Operation {
 async fn test_memory_publish_operation_tracks_published_flag_accurately() {
     let meta = MemoryMetadataStore::new();
     meta.register_repo("repo-pub", None).await.unwrap();
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let view_id = vec![0xaa; 16];
     let view = test_view();
     meta.put_view("repo-pub", &view_id, &view).await.unwrap();
@@ -303,10 +303,10 @@ async fn test_memory_list_workspaces_page_orders_and_paginates_by_keyset() {
             repo_id: "ws-repo".to_string(),
             user: user.to_string(),
             workspace_name: ws_name.to_string(),
-            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-            operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
-            tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-            tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             conflict_labels: Vec::new(),
             sparse_patterns: vec![String::new()],
             sparse_patterns_set: true,

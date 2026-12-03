@@ -17,10 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use cc_common::backend::backend_service_server::{BackendService, BackendServiceServer};
-use cc_common::backend::*;
-use cc_common::{EMPTY_TREE_ID_BYTES, MAX_GRPC_MESSAGE_BYTES};
 use futures::Stream;
+use jj_server_common::backend::backend_service_server::{BackendService, BackendServiceServer};
+use jj_server_common::backend::*;
+use jj_server_common::{EMPTY_TREE_ID_BYTES, MAX_GRPC_MESSAGE_BYTES};
 use tonic::{Request, Response, Status, Streaming};
 
 use super::super::backend_tree::{slice_tree_page, validate_sorted_tree_entries};
@@ -1669,8 +1669,8 @@ async fn write_tree_empty_caches_through_for_writer_and_isolates_other_scopes() 
 
 #[tokio::test]
 async fn read_tree_empty_tree_enforces_caller_verification_and_scope_caching() {
-    use cc_common::op_store::GetOpHeadsRequest;
-    use cc_common::op_store::op_store_service_server::OpStoreService;
+    use jj_server_common::op_store::GetOpHeadsRequest;
+    use jj_server_common::op_store::op_store_service_server::OpStoreService;
 
     use crate::cache::{fingerprint_auth_header, normalize_cache_upstream_url};
 
@@ -1682,9 +1682,9 @@ async fn read_tree_empty_tree_enforces_caller_verification_and_scope_caching() {
         st.caller_headers.insert(
             "Bearer valid-tree-jwt".to_string(),
             vec![
-                (cc_common::CALLER_KEY_HEADER.to_string(), caller_key),
+                (jj_server_common::CALLER_KEY_HEADER.to_string(), caller_key),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "30".to_string(),
                 ),
             ],

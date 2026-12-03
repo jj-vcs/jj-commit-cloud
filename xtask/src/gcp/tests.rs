@@ -67,11 +67,8 @@ fn default_bucket_and_resource_names_include_env_name() {
         blob_bucket_name("example-proj", "alice", "europe-west1").unwrap(),
         "example-proj-jj-blobs-alice-europe-west1"
     );
-    assert_eq!(env_resource_name("commit-cloud", "default"), "commit-cloud");
-    assert_eq!(
-        env_resource_name("commit-cloud", "alice"),
-        "commit-cloud-alice"
-    );
+    assert_eq!(env_resource_name("jj-server", "default"), "jj-server");
+    assert_eq!(env_resource_name("jj-server", "alice"), "jj-server-alice");
 
     assert!(validate_gcp_env_name("default").is_ok());
     assert!(validate_gcp_env_name("alice-1").is_ok());
@@ -169,9 +166,9 @@ fn sample_gcp_opts() -> GcpDeployOptions {
         project_id: "proj-a".to_string(),
         region: "us-central1".to_string(),
         peer_region: None,
-        spanner_instance: "jj-cc-dev".to_string(),
-        spanner_database: "commit-cloud-alice".to_string(),
-        gke_cluster: "jj-cc-cluster-alice".to_string(),
+        spanner_instance: "jj-server-dev".to_string(),
+        spanner_database: "jj-server-alice".to_string(),
+        gke_cluster: "jj-server-cluster-alice".to_string(),
         image_override: None,
         local_port: 8080,
         local_peer_port: 8082,
@@ -274,7 +271,7 @@ fn validate_gcp_options_rejects_blank_and_malformed_identifiers() {
         );
     }
     let mut underscore_db = sample_gcp_opts();
-    underscore_db.spanner_database = "commit_cloud_1".to_string();
+    underscore_db.spanner_database = "jj_server_1".to_string();
     assert!(validate_gcp_options("alice", GcpMode::CloudRun, &underscore_db).is_ok());
 
     for bad_cluster in ["", "  ", "Bad_Cluster", "cluster-", &"a".repeat(41)] {
@@ -302,8 +299,7 @@ fn validate_gcp_options_rejects_blank_and_malformed_identifiers() {
     }
     let mut digest_image = sample_gcp_opts();
     digest_image.image_override = Some(
-        "us-central1-docker.pkg.dev/proj-a/jj-commit-cloud/jj-cc-server@sha256:abcdef012345"
-            .to_string(),
+        "us-central1-docker.pkg.dev/proj-a/jj-server/jj-server@sha256:abcdef012345".to_string(),
     );
     assert!(validate_gcp_options("alice", GcpMode::Gke, &digest_image).is_ok());
 }
@@ -313,11 +309,11 @@ fn ensure_gcp_ownership_preserved_refuses_dropping_any_created_cloud_resource() 
     let mut prev_gke = EnvState::new("alice", "gke", "gcloud", "stopped", None, AuthMode::None);
     prev_gke.project_id = Some("proj-a".to_string());
     prev_gke.compute_stopped = true;
-    prev_gke.resources.spanner_instance = Some("jj-cc-dev".to_string());
+    prev_gke.resources.spanner_instance = Some("jj-server-dev".to_string());
     prev_gke.resources.spanner_instance_created = true;
-    prev_gke.resources.spanner_database = Some("commit-cloud-alice".to_string());
+    prev_gke.resources.spanner_database = Some("jj-server-alice".to_string());
     prev_gke.resources.spanner_database_created = true;
-    prev_gke.resources.gke_cluster = Some("jj-cc-cluster-alice".to_string());
+    prev_gke.resources.gke_cluster = Some("jj-server-cluster-alice".to_string());
     prev_gke.resources.gke_region = Some("us-central1".to_string());
     prev_gke.resources.gke_cluster_created = true;
     prev_gke.resources.gcs_buckets_created = vec!["proj-a-jj-blobs-alice-us-central1".to_string()];
@@ -330,7 +326,8 @@ fn ensure_gcp_ownership_preserved_refuses_dropping_any_created_cloud_resource() 
     let err =
         ensure_gcp_ownership_preserved(&prev_gke, "alice", GcpMode::CloudRun, &opts).unwrap_err();
     assert!(
-        err.to_string().contains("GKE cluster jj-cc-cluster-alice")
+        err.to_string()
+            .contains("GKE cluster jj-server-cluster-alice")
             && err.to_string().contains("down --env alice --purge"),
         "unexpected err: {err}"
     );
@@ -342,7 +339,7 @@ fn ensure_gcp_ownership_preserved_refuses_dropping_any_created_cloud_resource() 
 
     // Changing Spanner database or instance drops created Spanner storage.
     let mut other_db = sample_gcp_opts();
-    other_db.spanner_database = "commit-cloud-other".to_string();
+    other_db.spanner_database = "jj-server-other".to_string();
     let err =
         ensure_gcp_ownership_preserved(&prev_gke, "alice", GcpMode::Gke, &other_db).unwrap_err();
     assert!(err.to_string().contains("Spanner database"));
@@ -399,11 +396,11 @@ fn parse_gce_nat_ip_validates_non_empty_ip() {
 fn carry_forward_gcp_ownership_preserves_only_matching_created_resources() {
     let mut prev = EnvState::new("alice", "gke", "gcloud", "stopped", None, AuthMode::None);
     prev.project_id = Some("proj-a".to_string());
-    prev.resources.spanner_instance = Some("jj-cc-dev".to_string());
+    prev.resources.spanner_instance = Some("jj-server-dev".to_string());
     prev.resources.spanner_instance_created = true;
-    prev.resources.spanner_database = Some("commit-cloud-alice".to_string());
+    prev.resources.spanner_database = Some("jj-server-alice".to_string());
     prev.resources.spanner_database_created = true;
-    prev.resources.gke_cluster = Some("jj-cc-cluster-alice".to_string());
+    prev.resources.gke_cluster = Some("jj-server-cluster-alice".to_string());
     prev.resources.gke_region = Some("us-central1".to_string());
     prev.resources.gke_cluster_created = true;
     prev.resources.gcs_buckets_created = vec![
@@ -415,9 +412,9 @@ fn carry_forward_gcp_ownership_preserves_only_matching_created_resources() {
         project_id: "proj-a".to_string(),
         region: "us-central1".to_string(),
         peer_region: None,
-        spanner_instance: "jj-cc-dev".to_string(),
-        spanner_database: "commit-cloud-alice".to_string(),
-        gke_cluster: "jj-cc-cluster-alice".to_string(),
+        spanner_instance: "jj-server-dev".to_string(),
+        spanner_database: "jj-server-alice".to_string(),
+        gke_cluster: "jj-server-cluster-alice".to_string(),
         image_override: None,
         local_port: 8080,
         local_peer_port: 8082,
@@ -485,7 +482,7 @@ fn apply_gke_auth_secret_pipes_secret_json_without_exposing_token_in_argv() {
         ),
     );
 
-    apply_gke_auth_secret(&fake_kubectl, "gke_p_r_c", "jj-cc-server-auth", "tok-123").unwrap();
+    apply_gke_auth_secret(&fake_kubectl, "gke_p_r_c", "jj-server-auth", "tok-123").unwrap();
 
     let argv = fs::read_to_string(&argv_log).unwrap();
     assert!(argv.contains("--context gke_p_r_c --namespace default apply -f -"));
@@ -494,7 +491,7 @@ fn apply_gke_auth_secret_pipes_secret_json_without_exposing_token_in_argv() {
     let body: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&stdin_log).unwrap()).unwrap();
     assert_eq!(body["kind"], "Secret");
-    assert_eq!(body["metadata"]["name"], "jj-cc-server-auth");
+    assert_eq!(body["metadata"]["name"], "jj-server-auth");
     assert_eq!(body["stringData"]["tokens"], "tok-123\n");
 }
 
@@ -539,10 +536,10 @@ fn down_purge_only_deletes_created_resources_and_passes_kube_context() {
     st.resources.kube_context =
         Some("gke_example-proj_us-central1_preexisting-cluster".to_string());
     st.resources.kube_manifest = Some(manifest_path.display().to_string());
-    st.resources.gke_auth_secret = Some("jj-cc-server-auth".to_string());
+    st.resources.gke_auth_secret = Some("jj-server-auth".to_string());
     st.resources.spanner_instance = Some("preexisting-inst".to_string());
     st.resources.spanner_instance_created = false;
-    st.resources.spanner_database = Some("commit-cloud-alice".to_string());
+    st.resources.spanner_database = Some("jj-server-alice".to_string());
     st.resources.spanner_database_created = true;
     st.resources.gcs_buckets = vec![
         "preexisting-bkt".to_string(),
@@ -570,13 +567,13 @@ fn down_purge_only_deletes_created_resources_and_passes_kube_context() {
     );
     assert!(
         calls.contains(
-            "kubectl --context gke_example-proj_us-central1_preexisting-cluster --namespace default delete --ignore-not-found secret jj-cc-server-auth"
+            "kubectl --context gke_example-proj_us-central1_preexisting-cluster --namespace default delete --ignore-not-found secret jj-server-auth"
         ),
         "expected GKE auth secret deletion with --namespace default, got:\n{calls}"
     );
     assert!(
         calls.contains(
-            "gcloud spanner databases delete commit-cloud-alice --instance=preexisting-inst"
+            "gcloud spanner databases delete jj-server-alice --instance=preexisting-inst"
         ),
         "expected created Spanner database deletion, got:\n{calls}"
     );
@@ -612,13 +609,13 @@ fn down_without_purge_retains_storage_only_state_when_created_storage_exists() {
         "alice",
         "cloud-run",
         "gcloud",
-        "https://jj-cc.a.run.app",
+        "https://jj-server.a.run.app",
         None,
         AuthMode::GcloudIdentityToken,
     );
     st.project_id = Some("example-proj".to_string());
-    st.resources.cloud_run_services = vec!["us-central1/jj-cc-server-alice".to_string()];
-    st.resources.spanner_instance = Some("jj-cc-dev".to_string());
+    st.resources.cloud_run_services = vec!["us-central1/jj-server-alice".to_string()];
+    st.resources.spanner_instance = Some("jj-server-dev".to_string());
     st.resources.spanner_instance_created = true;
     st.resources.gcs_buckets = vec!["example-proj-jj-blobs-alice-us-central1".to_string()];
     st.resources.gcs_buckets_created = vec!["example-proj-jj-blobs-alice-us-central1".to_string()];
@@ -668,9 +665,9 @@ fn down_purge_deletes_empty_spanner_instance_when_db_was_preexisting_or_uncreate
         AuthMode::None,
     );
     st.project_id = Some("example-proj".to_string());
-    st.resources.spanner_instance = Some("jj-cc-dev".to_string());
+    st.resources.spanner_instance = Some("jj-server-dev".to_string());
     st.resources.spanner_instance_created = true;
-    st.resources.spanner_database = Some("commit-cloud-alice".to_string());
+    st.resources.spanner_database = Some("jj-server-alice".to_string());
     st.resources.spanner_database_created = false;
     save_state(tmp.path(), &st).unwrap();
 
@@ -686,7 +683,7 @@ fn down_purge_deletes_empty_spanner_instance_when_db_was_preexisting_or_uncreate
 
     let calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
-        calls.contains("gcloud spanner instances delete jj-cc-dev"),
+        calls.contains("gcloud spanner instances delete jj-server-dev"),
         "expected empty created instance to be deleted, got:\n{calls}"
     );
 }
@@ -702,7 +699,7 @@ fn down_purge_retains_state_when_created_spanner_instance_holds_other_databases(
     write_executable(
         &fake_gcloud,
         &format!(
-            "#!/bin/sh\necho \"gcloud $*\" >> \"{}\"\ncase \"$*\" in\n  \"spanner databases list \"*)\n    echo \"projects/example-proj/instances/jj-cc-dev/databases/commit-cloud-bob\"\n    exit 0\n    ;;\n  *)\n    exit 0\n    ;;\nesac\n",
+            "#!/bin/sh\necho \"gcloud $*\" >> \"{}\"\ncase \"$*\" in\n  \"spanner databases list \"*)\n    echo \"projects/example-proj/instances/jj-server-dev/databases/jj-server-bob\"\n    exit 0\n    ;;\n  *)\n    exit 0\n    ;;\nesac\n",
             calls_log.display()
         ),
     );
@@ -712,15 +709,15 @@ fn down_purge_retains_state_when_created_spanner_instance_holds_other_databases(
         "alice",
         "cloud-run",
         "gcloud",
-        "https://jj-cc.a.run.app",
+        "https://jj-server.a.run.app",
         None,
         AuthMode::GcloudIdentityToken,
     );
     st.project_id = Some("example-proj".to_string());
-    st.resources.cloud_run_services = vec!["us-central1/jj-cc-server-alice".to_string()];
-    st.resources.spanner_instance = Some("jj-cc-dev".to_string());
+    st.resources.cloud_run_services = vec!["us-central1/jj-server-alice".to_string()];
+    st.resources.spanner_instance = Some("jj-server-dev".to_string());
     st.resources.spanner_instance_created = true;
-    st.resources.spanner_database = Some("commit-cloud-alice".to_string());
+    st.resources.spanner_database = Some("jj-server-alice".to_string());
     st.resources.spanner_database_created = true;
     st.resources.gcs_buckets = vec!["example-proj-jj-blobs-alice-us-central1".to_string()];
     st.resources.gcs_buckets_created = vec!["example-proj-jj-blobs-alice-us-central1".to_string()];
@@ -738,7 +735,7 @@ fn down_purge_retains_state_when_created_spanner_instance_holds_other_databases(
 
     let calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
-        calls.contains("gcloud spanner databases delete commit-cloud-alice"),
+        calls.contains("gcloud spanner databases delete jj-server-alice"),
         "expected alice database to be deleted, got:\n{calls}"
     );
     assert!(
@@ -749,7 +746,10 @@ fn down_purge_retains_state_when_created_spanner_instance_holds_other_databases(
         st.compute_stopped,
         "state must stay retained with compute_stopped=true while created Spanner instance remains"
     );
-    assert_eq!(st.resources.spanner_instance.as_deref(), Some("jj-cc-dev"));
+    assert_eq!(
+        st.resources.spanner_instance.as_deref(),
+        Some("jj-server-dev")
+    );
     assert!(st.resources.spanner_instance_created);
     assert!(st.resources.spanner_database.is_none());
     assert!(!st.resources.spanner_database_created);
@@ -761,7 +761,7 @@ fn down_purge_retains_state_when_created_spanner_instance_holds_other_databases(
     assert!(persisted.compute_stopped);
     assert_eq!(
         persisted.resources.spanner_instance.as_deref(),
-        Some("jj-cc-dev")
+        Some("jj-server-dev")
     );
     assert!(persisted.resources.spanner_instance_created);
 
@@ -787,7 +787,7 @@ fn down_purge_retains_state_when_created_spanner_instance_holds_other_databases(
 
     let calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
-        calls.contains("gcloud spanner instances delete jj-cc-dev"),
+        calls.contains("gcloud spanner instances delete jj-server-dev"),
         "expected follow-up purge to delete now-empty Spanner instance, got:\n{calls}"
     );
     assert!(!st.compute_stopped);
@@ -807,7 +807,7 @@ fn down_purge_converges_when_created_spanner_instance_was_deleted_out_of_band() 
     write_executable(
         &fake_gcloud,
         &format!(
-            "#!/bin/sh\necho \"gcloud $*\" >> \"{}\"\ncase \"$*\" in\n  \"spanner databases list \"*)\n    echo \"ERROR: (gcloud.spanner.databases.list) NOT_FOUND: Instance not found: projects/example-proj/instances/jj-cc-dev\" >&2\n    exit 1\n    ;;\n  \"spanner databases delete \"*)\n    echo \"ERROR: (gcloud.spanner.databases.delete) NOT_FOUND: Instance not found\" >&2\n    exit 1\n    ;;\n  *)\n    exit 0\n    ;;\nesac\n",
+            "#!/bin/sh\necho \"gcloud $*\" >> \"{}\"\ncase \"$*\" in\n  \"spanner databases list \"*)\n    echo \"ERROR: (gcloud.spanner.databases.list) NOT_FOUND: Instance not found: projects/example-proj/instances/jj-server-dev\" >&2\n    exit 1\n    ;;\n  \"spanner databases delete \"*)\n    echo \"ERROR: (gcloud.spanner.databases.delete) NOT_FOUND: Instance not found\" >&2\n    exit 1\n    ;;\n  *)\n    exit 0\n    ;;\nesac\n",
             calls_log.display()
         ),
     );
@@ -823,9 +823,9 @@ fn down_purge_converges_when_created_spanner_instance_was_deleted_out_of_band() 
     );
     st.project_id = Some("example-proj".to_string());
     st.compute_stopped = true;
-    st.resources.spanner_instance = Some("jj-cc-dev".to_string());
+    st.resources.spanner_instance = Some("jj-server-dev".to_string());
     st.resources.spanner_instance_created = true;
-    st.resources.spanner_database = Some("commit-cloud-alice".to_string());
+    st.resources.spanner_database = Some("jj-server-alice".to_string());
     st.resources.spanner_database_created = true;
     save_state(tmp.path(), &st).unwrap();
 
@@ -871,7 +871,7 @@ fn down_purge_converges_when_created_spanner_instance_was_deleted_out_of_band() 
     );
     perm_st.project_id = Some("example-proj".to_string());
     perm_st.compute_stopped = true;
-    perm_st.resources.spanner_instance = Some("jj-cc-dev".to_string());
+    perm_st.resources.spanner_instance = Some("jj-server-dev".to_string());
     perm_st.resources.spanner_instance_created = true;
     save_state(tmp.path(), &perm_st).unwrap();
 
@@ -905,14 +905,14 @@ fn down_preserves_remaining_state_when_delete_fails() {
         "alice",
         "cloud-run",
         "gcloud",
-        "https://jj-cc.a.run.app",
+        "https://jj-server.a.run.app",
         None,
         AuthMode::GcloudIdentityToken,
     );
     st.project_id = Some("example-proj".to_string());
     st.resources.cloud_run_services = vec![
-        "us-central1/jj-cc-server-alice".to_string(),
-        "europe-west1/jj-cc-server-alice".to_string(),
+        "us-central1/jj-server-alice".to_string(),
+        "europe-west1/jj-server-alice".to_string(),
     ];
     save_state(tmp.path(), &st).unwrap();
 
@@ -926,7 +926,7 @@ fn down_preserves_remaining_state_when_delete_fails() {
     )
     .unwrap_err();
     assert!(
-        err.to_string().contains("europe-west1/jj-cc-server-alice")
+        err.to_string().contains("europe-west1/jj-server-alice")
             && err.to_string().contains("`cargo xtask down --env alice`"),
         "unexpected err: {err}"
     );
@@ -936,7 +936,7 @@ fn down_preserves_remaining_state_when_delete_fails() {
         .expect("state file must remain");
     assert_eq!(
         persisted.resources.cloud_run_services,
-        vec!["europe-west1/jj-cc-server-alice".to_string()]
+        vec!["europe-west1/jj-server-alice".to_string()]
     );
 }
 
@@ -948,10 +948,10 @@ fn manifests_and_dockerfile_follow_security_and_storage_invariants() {
     assert!(gke.contains("type: ClusterIP"));
     assert!(!gke.contains("LoadBalancer"));
     assert!(gke.contains(
-        "name: JJ_CC_SERVER_AUTH_TOKEN_FILE\n              value: \"/etc/jj-cc/auth/tokens\""
+        "name: JJ_SERVER_AUTH_TOKEN_FILE\n              value: \"/etc/jj-server/auth/tokens\""
     ));
-    assert!(!gke.contains("JJ_CC_ALLOW_UNAUTHENTICATED"));
-    assert!(gke.contains("secretName: jj-cc-server-auth"));
+    assert!(!gke.contains("JJ_SERVER_ALLOW_UNAUTHENTICATED"));
+    assert!(gke.contains("secretName: jj-server-auth"));
     assert!(gke.contains("defaultMode: 0440"));
     assert!(gke.contains(
         "      securityContext:\n        runAsNonRoot: true\n        runAsUser: 65532\n        runAsGroup: 65532\n        fsGroup: 65532"
@@ -992,7 +992,7 @@ fn manifests_and_dockerfile_follow_security_and_storage_invariants() {
     assert!(compose.contains("STORE_TYPE: \"postgres\""));
     assert!(compose.contains("BLOB_STORE: \"s3\""));
     assert!(compose.contains("- SMOKE_PEER_SERVER_URL"));
-    assert!(compose.contains("- JJ_CC_AUTH_TOKEN"));
+    assert!(compose.contains("- JJ_SERVER_CLIENT_AUTH_TOKEN"));
 
     for rel in [
         "deploy/k8s/postgres.yaml",
@@ -1045,7 +1045,7 @@ fn manifests_and_dockerfile_follow_security_and_storage_invariants() {
         assert_eq!(
             readiness_probes,
             expected_grpc_probe_ports.len(),
-            "{rel} must define a gRPC readinessProbe on every jj-cc-server container"
+            "{rel} must define a gRPC readinessProbe on every jj-server container"
         );
         for port in expected_grpc_probe_ports {
             assert!(
@@ -1081,7 +1081,7 @@ fn manifests_and_dockerfile_follow_security_and_storage_invariants() {
             "{rel} must not expose LoadBalancer or NodePort"
         );
         assert!(
-            !body.contains("JJ_CC_ALLOW_UNAUTHENTICATED"),
+            !body.contains("JJ_SERVER_ALLOW_UNAUTHENTICATED"),
             "{rel} must not enable unauthenticated binds"
         );
         assert!(body.contains("replicas: 4"), "{rel} must run 4 replicas");
@@ -1090,8 +1090,8 @@ fn manifests_and_dockerfile_follow_security_and_storage_invariants() {
         assert!(body.contains("fsGroup: 65532"));
         assert!(body.contains("METRICS_LISTEN"));
         assert!(body.contains("0.0.0.0:50052"));
-        assert!(body.contains("JJ_CC_AUTH_OIDC_ISSUER"));
-        assert!(body.contains("JJ_CC_AUTH_K8S_TOKENREVIEW_URL"));
+        assert!(body.contains("JJ_SERVER_AUTH_OIDC_ISSUER"));
+        assert!(body.contains("JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL"));
         assert!(body.contains("port: 50051"));
         assert!(body.contains("port: 50052"));
         assert_readonly_containers_have_writable_tmp_emptydir(
@@ -1104,17 +1104,18 @@ fn manifests_and_dockerfile_follow_security_and_storage_invariants() {
     let gke_sub_pg =
         fs::read_to_string(root.join("deploy/k8s/gcp/gke-substrate-postgres.yaml")).unwrap();
     assert!(gke_sub_pg.contains("secretKeyRef:"));
-    assert!(gke_sub_pg.contains("name: jj-cc-postgres-app"));
-    assert!(gke_sub_pg.contains("name: jj-cc-s3-credentials"));
+    assert!(gke_sub_pg.contains("name: jj-server-postgres-app"));
+    assert!(gke_sub_pg.contains("name: jj-server-s3-credentials"));
     let multiregion = fs::read_to_string(root.join("deploy/k8s/multiregion.yaml")).unwrap();
     assert!(multiregion.contains("value: \"gs://blobs-ew1\""));
     assert!(multiregion.contains("name: GCS_PEER_BUCKETS\n          value: \"gs://blobs-ew1\""));
 
     let dockerfile = fs::read_to_string(root.join("Dockerfile")).unwrap();
     assert!(!dockerfile.contains(".fingerprint/cc-*"));
-    assert!(dockerfile.contains(".fingerprint/cc-common*"));
-    assert!(dockerfile.contains(".fingerprint/cc-lib*"));
-    assert!(dockerfile.contains("ENV STORE_TYPE=sqlite SQLITE_PATH=/data/commit_cloud.db\n"));
+    assert!(dockerfile.contains("target/release/build/jj-server*"));
+    assert!(dockerfile.contains("target/release/.fingerprint/jj-server*"));
+    assert!(dockerfile.contains("target/release/deps/libjj_server*"));
+    assert!(dockerfile.contains("ENV STORE_TYPE=sqlite SQLITE_PATH=/data/jj_server.db\n"));
     assert!(!dockerfile.contains("BLOB_PATH=/data/blobs"));
 }
 
@@ -1476,8 +1477,8 @@ fn substrate_actor_init_enforces_injective_repo_id_format() {
         .arg(&script)
         .env("JJ_BIN", &fake_jj)
         .env("WORKSPACE_DIR", &ws_dir)
-        .env("JJ_CC_SERVER", "http://jj-cc-server:50051")
-        .env("JJ_CC_PROJECT_ID", "my-project.1")
+        .env("JJ_SERVER_URL", "http://jj-server:50051")
+        .env("JJ_SERVER_PROJECT_ID", "my-project.1")
         .env("ATESPACE", "team-alpha.1")
         .env("ACTOR_NAME", "coder-agent-7")
         .env("BASE_COMMIT", base_commit)
@@ -1502,9 +1503,9 @@ fn substrate_actor_init_enforces_injective_repo_id_format() {
     let recorded = fs::read_to_string(&args_log).unwrap();
     assert!(
         recorded.contains(&format!(
-            "cc init --server=http://jj-cc-server:50051 --project-id=my-project.1 --repo-id={repo_line}"
+            "server init --server=http://jj-server:50051 --project-id=my-project.1 --repo-id={repo_line}"
         )),
-        "expected `=`-separated flags in jj cc init, got:\n{recorded}"
+        "expected `=`-separated flags in jj server init, got:\n{recorded}"
     );
     assert!(
         recorded.contains(&format!(
@@ -1520,8 +1521,8 @@ fn substrate_actor_init_enforces_injective_repo_id_format() {
         cmd.arg(&script)
             .env("JJ_BIN", &fake_jj)
             .env("WORKSPACE_DIR", &ws_dir)
-            .env("JJ_CC_SERVER", "http://jj-cc-server:50051")
-            .env("JJ_CC_PROJECT_ID", project)
+            .env("JJ_SERVER_URL", "http://jj-server:50051")
+            .env("JJ_SERVER_PROJECT_ID", project)
             .env("ACTOR_NAME", actor)
             .env("BASE_COMMIT", base_commit);
         match atespace {
@@ -1550,10 +1551,10 @@ fn substrate_actor_init_enforces_injective_repo_id_format() {
     assert!(run_expect_fail("proj", Some("space"), "bad_actor").contains("ACTOR_NAME"));
     assert!(run_expect_fail("proj", Some("space"), ".dot").contains("ACTOR_NAME"));
 
-    // Invalid JJ_CC_PROJECT_ID rejected ('.', '..', or invalid chars).
-    assert!(run_expect_fail(".", Some("space"), "coder-1").contains("JJ_CC_PROJECT_ID"));
-    assert!(run_expect_fail("..", Some("space"), "coder-1").contains("JJ_CC_PROJECT_ID"));
-    assert!(run_expect_fail("bad/proj", Some("space"), "coder-1").contains("JJ_CC_PROJECT_ID"));
+    // Invalid JJ_SERVER_PROJECT_ID rejected ('.', '..', or invalid chars).
+    assert!(run_expect_fail(".", Some("space"), "coder-1").contains("JJ_SERVER_PROJECT_ID"));
+    assert!(run_expect_fail("..", Some("space"), "coder-1").contains("JJ_SERVER_PROJECT_ID"));
+    assert!(run_expect_fail("bad/proj", Some("space"), "coder-1").contains("JJ_SERVER_PROJECT_ID"));
 
     // Non-ASCII characters rejected even under UTF-8 locales (LC_ALL=C validation).
     assert!(run_expect_fail("proj", Some("space"), "café").contains("ACTOR_NAME"));
@@ -1675,7 +1676,7 @@ fn locate_kubectl_validates_explicit_and_candidate_binaries() {
 fn ensure_gke_workload_absent_blocks_existing_resources_and_fails_closed() {
     let _proc_guard = crate::lock_test_proc();
     let tmp = tempfile::tempdir().unwrap();
-    let ctx = "gke_example-proj_us-central1_jj-cc-cluster";
+    let ctx = "gke_example-proj_us-central1_jj-server-cluster";
 
     // Both deployment and auth Secret absent -> passes and invokes expected kubectl args.
     let calls_log = tmp.path().join("absent-calls.log");
@@ -1691,13 +1692,13 @@ fn ensure_gke_workload_absent_blocks_existing_resources_and_fails_closed() {
     let calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
         calls.contains(&format!(
-            "--context {ctx} --namespace default get deployment jj-cc-server"
+            "--context {ctx} --namespace default get deployment jj-server"
         )),
         "expected deployment check, got:\n{calls}"
     );
     assert!(
         calls.contains(&format!(
-            "--context {ctx} --namespace default get secret jj-cc-server-auth"
+            "--context {ctx} --namespace default get secret jj-server-auth"
         )),
         "expected secret check, got:\n{calls}"
     );
@@ -1706,13 +1707,13 @@ fn ensure_gke_workload_absent_blocks_existing_resources_and_fails_closed() {
     let kubectl_has_deploy = tmp.path().join("kubectl-has-deploy.sh");
     write_executable(
         &kubectl_has_deploy,
-        "#!/bin/sh\ncase \"$*\" in\n  *\"get deployment jj-cc-server\"*)\n    echo 'NAME READY'\n    exit 0\n    ;;\n  *)\n    echo 'Error from server (NotFound): secrets \"jj-cc-server-auth\" not found' >&2\n    exit 1\n    ;;\nesac\n",
+        "#!/bin/sh\ncase \"$*\" in\n  *\"get deployment jj-server\"*)\n    echo 'NAME READY'\n    exit 0\n    ;;\n  *)\n    echo 'Error from server (NotFound): secrets \"jj-server-auth\" not found' >&2\n    exit 1\n    ;;\nesac\n",
     );
     let err = ensure_gke_workload_absent(&kubectl_has_deploy, ctx).unwrap_err();
     assert!(
-        err.to_string().contains("deployment jj-cc-server")
+        err.to_string().contains("deployment jj-server")
             && err.to_string().contains(&format!(
-                "kubectl --context {ctx} --namespace default delete deployment jj-cc-server"
+                "kubectl --context {ctx} --namespace default delete deployment jj-server"
             )),
         "unexpected deployment-exists error: {err}"
     );
@@ -1721,21 +1722,21 @@ fn ensure_gke_workload_absent_blocks_existing_resources_and_fails_closed() {
     let kubectl_has_secret = tmp.path().join("kubectl-has-secret.sh");
     write_executable(
         &kubectl_has_secret,
-        "#!/bin/sh\ncase \"$*\" in\n  *\"get secret jj-cc-server-auth\"*)\n    echo 'NAME TYPE'\n    exit 0\n    ;;\n  *)\n    echo 'Error from server (NotFound): deployments.apps \"jj-cc-server\" not found' >&2\n    exit 1\n    ;;\nesac\n",
+        "#!/bin/sh\ncase \"$*\" in\n  *\"get secret jj-server-auth\"*)\n    echo 'NAME TYPE'\n    exit 0\n    ;;\n  *)\n    echo 'Error from server (NotFound): deployments.apps \"jj-server\" not found' >&2\n    exit 1\n    ;;\nesac\n",
     );
     let err = ensure_gke_workload_absent(&kubectl_has_secret, ctx).unwrap_err();
     assert!(
-        err.to_string().contains("secret jj-cc-server-auth")
+        err.to_string().contains("secret jj-server-auth")
             && err.to_string().contains(&format!(
-                "kubectl --context {ctx} --namespace default delete secret jj-cc-server-auth"
+                "kubectl --context {ctx} --namespace default delete secret jj-server-auth"
             )),
         "unexpected secret-exists error: {err}"
     );
 
     // Non-NotFound failures (RBAC Forbidden, missing context, missing auth plugin) fail closed.
     for (idx, stderr_msg) in [
-        "Error from server (Forbidden): deployments.apps \"jj-cc-server\" is forbidden",
-        "error: context \"gke_example-proj_us-central1_jj-cc-cluster\" does not exist",
+        "Error from server (Forbidden): deployments.apps \"jj-server\" is forbidden",
+        "error: context \"gke_example-proj_us-central1_jj-server-cluster\" does not exist",
         "Unable to connect to the server: getting credentials: exec: executable gke-gcloud-auth-plugin not found",
     ]
     .iter()
@@ -1817,7 +1818,7 @@ fn down_gcp_honors_kubectl_bin_and_skips_kubectl_for_non_gke() {
     );
     assert!(
         calls.contains(
-            "custom-kubectl --context gke_example-proj_us-central1_preexisting-cluster --namespace default delete --ignore-not-found secret jj-cc-server-auth"
+            "custom-kubectl --context gke_example-proj_us-central1_preexisting-cluster --namespace default delete --ignore-not-found secret jj-server-auth"
         ),
         "expected custom KUBECTL_BIN to delete auth secret, got:\n{calls}"
     );
@@ -1855,12 +1856,12 @@ fn down_gcp_honors_kubectl_bin_and_skips_kubectl_for_non_gke() {
         "cr-env",
         "cloud-run",
         "gcloud",
-        "https://jj-cc.a.run.app",
+        "https://jj-server.a.run.app",
         None,
         AuthMode::GcloudIdentityToken,
     );
     cr_st.project_id = Some("example-proj".to_string());
-    cr_st.resources.cloud_run_services = vec!["us-central1/jj-cc-server-cr-env".to_string()];
+    cr_st.resources.cloud_run_services = vec!["us-central1/jj-server-cr-env".to_string()];
     save_state(tmp.path(), &cr_st).unwrap();
     down_gcp_with(
         tmp.path(),
@@ -1880,7 +1881,8 @@ fn down_gcp_honors_kubectl_bin_and_skips_kubectl_for_non_gke() {
         AuthMode::None,
     );
     gce_st.project_id = Some("example-proj".to_string());
-    gce_st.resources.gce_instances = vec!["us-central1-a/jj-cc-gce-env-us-central1".to_string()];
+    gce_st.resources.gce_instances =
+        vec!["us-central1-a/jj-server-gce-env-us-central1".to_string()];
     save_state(tmp.path(), &gce_st).unwrap();
     down_gcp_with(
         tmp.path(),
@@ -1919,19 +1921,19 @@ fn down_purge_on_created_gke_cluster_succeeds_without_kubectl() {
         AuthMode::None,
     );
     st.project_id = Some("example-proj".to_string());
-    st.resources.gke_cluster = Some("jj-cc-cluster-gke-created".to_string());
+    st.resources.gke_cluster = Some("jj-server-cluster-gke-created".to_string());
     st.resources.gke_region = Some("us-central1".to_string());
     st.resources.gke_cluster_created = true;
     st.resources.kube_context =
-        Some("gke_example-proj_us-central1_jj-cc-cluster-gke-created".to_string());
+        Some("gke_example-proj_us-central1_jj-server-cluster-gke-created".to_string());
     st.resources.kube_manifest = Some(manifest_path.display().to_string());
     st.resources.gke_auth_secret = Some(GKE_AUTH_SECRET_NAME.to_string());
     st.resources.gcs_buckets = vec!["example-proj-jj-blobs-gke-created-us-central1".to_string()];
     st.resources.gcs_buckets_created =
         vec!["example-proj-jj-blobs-gke-created-us-central1".to_string()];
-    st.resources.spanner_instance = Some("jj-cc-dev".to_string());
+    st.resources.spanner_instance = Some("jj-server-dev".to_string());
     st.resources.spanner_instance_created = true;
-    st.resources.spanner_database = Some("commit-cloud-gke-created".to_string());
+    st.resources.spanner_database = Some("jj-server-gke-created".to_string());
     st.resources.spanner_database_created = true;
     save_state(tmp.path(), &st).unwrap();
 
@@ -1946,7 +1948,7 @@ fn down_purge_on_created_gke_cluster_succeeds_without_kubectl() {
 
     let calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
-        calls.contains("gcloud container clusters delete jj-cc-cluster-gke-created"),
+        calls.contains("gcloud container clusters delete jj-server-cluster-gke-created"),
         "expected GKE cluster deletion, got:\n{calls}"
     );
     assert!(
@@ -1956,11 +1958,11 @@ fn down_purge_on_created_gke_cluster_succeeds_without_kubectl() {
         "expected Cloud Storage bucket deletion, got:\n{calls}"
     );
     assert!(
-        calls.contains("gcloud spanner databases delete commit-cloud-gke-created"),
+        calls.contains("gcloud spanner databases delete jj-server-gke-created"),
         "expected Spanner database deletion, got:\n{calls}"
     );
     assert!(
-        calls.contains("gcloud spanner instances delete jj-cc-dev"),
+        calls.contains("gcloud spanner instances delete jj-server-dev"),
         "expected Spanner instance deletion, got:\n{calls}"
     );
     assert!(st.resources.kube_manifest.is_none());
@@ -2007,8 +2009,8 @@ fn down_purge_still_deletes_storage_when_kubectl_resolution_fails() {
         vec!["example-proj-jj-blobs-gke-preexisting-us-central1".to_string()];
     st.resources.gcs_buckets_created =
         vec!["example-proj-jj-blobs-gke-preexisting-us-central1".to_string()];
-    st.resources.spanner_instance = Some("jj-cc-dev".to_string());
-    st.resources.spanner_database = Some("commit-cloud-gke-preexisting".to_string());
+    st.resources.spanner_instance = Some("jj-server-dev".to_string());
+    st.resources.spanner_database = Some("jj-server-gke-preexisting".to_string());
     st.resources.spanner_database_created = true;
     save_state(tmp.path(), &st).unwrap();
 
@@ -2036,7 +2038,7 @@ fn down_purge_still_deletes_storage_when_kubectl_resolution_fails() {
         "expected Cloud Storage bucket deletion even when kubectl is missing, got:\n{calls}"
     );
     assert!(
-        calls.contains("gcloud spanner databases delete commit-cloud-gke-preexisting"),
+        calls.contains("gcloud spanner databases delete jj-server-gke-preexisting"),
         "expected Spanner database deletion even when kubectl is missing, got:\n{calls}"
     );
     assert!(st.resources.gcs_buckets_created.is_empty());
@@ -2052,7 +2054,7 @@ fn teardown_result_formats_rerun_command_with_env_and_purge_flags() {
         "default",
         "cloud-run",
         "gcloud",
-        "https://jj-cc.a.run.app",
+        "https://jj-server.a.run.app",
         None,
         AuthMode::GcloudIdentityToken,
     );
@@ -2060,7 +2062,7 @@ fn teardown_result_formats_rerun_command_with_env_and_purge_flags() {
         "staging",
         "cloud-run",
         "gcloud",
-        "https://jj-cc.a.run.app",
+        "https://jj-server.a.run.app",
         None,
         AuthMode::GcloudIdentityToken,
     );
@@ -2138,14 +2140,14 @@ exit 0
         ),
     );
 
-    let pinned_img = "us-central1-docker.pkg.dev/proj-a/jj-commit-cloud/jj-cc-server@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let pinned_img = "us-central1-docker.pkg.dev/proj-a/jj-server/jj-server@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     // Blank, path-traversal, or control-char secret names fail closed before calling gcloud.
     for bad_secret in [
         "",
         "   ",
         "../other",
-        "secret\nJJ_CC_ALLOW_UNAUTHENTICATED=true",
+        "secret\nJJ_SERVER_ALLOW_UNAUTHENTICATED=true",
         "secret'quote",
     ] {
         assert!(
@@ -2154,11 +2156,11 @@ exit 0
                 "proj-a",
                 "us-central1",
                 "us-central1-a",
-                "jj-cc-alice-us-central1",
-                "jj-cc-alice-server",
+                "jj-server-alice-us-central1",
+                "jj-server-alice-server",
                 pinned_img,
-                "jj-cc-server-sa@proj-a.iam.gserviceaccount.com",
-                "projects/proj-a/instances/jj-cc-dev/databases/commit-cloud-alice",
+                "jj-server-sa@proj-a.iam.gserviceaccount.com",
+                "projects/proj-a/instances/jj-server-dev/databases/jj-server-alice",
                 "gs://proj-a-jj-blobs-alice-us-central1",
                 None,
                 false,
@@ -2176,15 +2178,15 @@ exit 0
         "proj-a",
         "us-central1",
         "us-central1-a",
-        "jj-cc-alice-us-central1",
-        "jj-cc-alice-server",
+        "jj-server-alice-us-central1",
+        "jj-server-alice-server",
         pinned_img,
-        "jj-cc-server-sa@proj-a.iam.gserviceaccount.com",
-        "projects/proj-a/instances/jj-cc-dev/databases/commit-cloud-alice",
+        "jj-server-sa@proj-a.iam.gserviceaccount.com",
+        "projects/proj-a/instances/jj-server-dev/databases/jj-server-alice",
         "gs://proj-a-jj-blobs-alice-us-central1",
         Some("gs://proj-a-jj-blobs-alice-europe-west1"),
         false,
-        "jj-cc-alice-auth-token",
+        "jj-server-alice-auth-token",
     )
     .unwrap();
     assert_eq!(iap_ip, "");
@@ -2198,7 +2200,7 @@ exit 0
         "expected private IP Google access update in IAP mode:\n{iap_calls}"
     );
     assert!(
-        iap_calls.contains("compute instances create jj-cc-alice-us-central1"),
+        iap_calls.contains("compute instances create jj-server-alice-us-central1"),
         "expected `compute instances create`:\n{iap_calls}"
     );
     assert!(
@@ -2223,7 +2225,7 @@ exit 0
         "expected --no-address in IAP mode:\n{iap_calls}"
     );
     assert!(
-        !iap_calls.contains("JJ_CC_ALLOW_UNAUTHENTICATED"),
+        !iap_calls.contains("JJ_SERVER_ALLOW_UNAUTHENTICATED"),
         "GCE must never enable unauthenticated mode:\n{iap_calls}"
     );
     assert_eq!(
@@ -2246,12 +2248,12 @@ exit 0
         "bash -n failed on generated startup script:\n{iap_script}"
     );
     assert!(iap_script.starts_with("#!/bin/bash\nset -euo pipefail\n"));
-    assert!(iap_script.contains("install -d -m 0700 /run/jjcc"));
+    assert!(iap_script.contains("install -d -m 0700 /run/jj-server"));
     assert!(iap_script.contains(
         "'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token'"
     ));
     assert!(iap_script.contains(
-        "'https://secretmanager.googleapis.com/v1/projects/proj-a/secrets/jj-cc-alice-auth-token/versions/latest:access'"
+        "'https://secretmanager.googleapis.com/v1/projects/proj-a/secrets/jj-server-alice-auth-token/versions/latest:access'"
     ));
     assert!(
         iap_script.contains("-K -"),
@@ -2263,26 +2265,26 @@ exit 0
             && iap_script.contains("if [ -z \"$AUTH_TOKEN\" ]; then"),
         "startup script must fail closed on empty metadata token, secret payload, or decoded token:\n{iap_script}"
     );
-    assert!(iap_script.contains("chmod 0600 /run/jjcc/env.tmp"));
-    assert!(iap_script.contains("mv -f /run/jjcc/env.tmp /run/jjcc/env"));
+    assert!(iap_script.contains("chmod 0600 /run/jj-server/env.tmp"));
+    assert!(iap_script.contains("mv -f /run/jj-server/env.tmp /run/jj-server/env"));
     assert!(iap_script.contains("HOST=0.0.0.0\n"));
     assert!(iap_script.contains("PORT=8080\n"));
     assert!(iap_script.contains("STORE_TYPE=spanner\n"));
     assert!(iap_script.contains("BLOB_STORE=gcs\n"));
     assert!(iap_script.contains(
-        "SPANNER_DATABASE=projects/proj-a/instances/jj-cc-dev/databases/commit-cloud-alice\n"
+        "SPANNER_DATABASE=projects/proj-a/instances/jj-server-dev/databases/jj-server-alice\n"
     ));
     assert!(iap_script.contains("GCS_BUCKET=gs://proj-a-jj-blobs-alice-us-central1\n"));
     assert!(iap_script.contains("GCS_PEER_BUCKETS=gs://proj-a-jj-blobs-alice-europe-west1\n"));
     assert!(
-        iap_script.contains("printf 'JJ_CC_SERVER_AUTH_TOKEN=%s\\n' \"$AUTH_TOKEN\"\n"),
+        iap_script.contains("printf 'JJ_SERVER_AUTH_TOKEN=%s\\n' \"$AUTH_TOKEN\"\n"),
         "startup script must write fetched token via bash builtin printf:\n{iap_script}"
     );
     assert!(
-        !iap_script.contains("JJ_CC_SERVER_AUTH_TOKEN=jj-cc-alice-auth-token"),
+        !iap_script.contains("JJ_SERVER_AUTH_TOKEN=jj-server-alice-auth-token"),
         "secret name must not be written as the bearer token literal:\n{iap_script}"
     );
-    assert!(!iap_script.contains("JJ_CC_ALLOW_UNAUTHENTICATED"));
+    assert!(!iap_script.contains("JJ_SERVER_ALLOW_UNAUTHENTICATED"));
     assert!(
         iap_script.contains(
             "docker-credential-gcr configure-docker --registries=us-central1-docker.pkg.dev\n"
@@ -2294,18 +2296,18 @@ exit 0
         "expected pinned image pull:\n{iap_script}"
     );
     assert!(
-        iap_script.contains("docker rm -f jj-cc-server >/dev/null 2>&1 || true\n"),
+        iap_script.contains("docker rm -f jj-server >/dev/null 2>&1 || true\n"),
         "expected idempotent container removal:\n{iap_script}"
     );
     assert!(
         iap_script.contains(&format!(
-            "docker run -d --name jj-cc-server --restart=always -p 8080:8080 --env-file /run/jjcc/env '{pinned_img}'\n"
+            "docker run -d --name jj-server --restart=always -p 8080:8080 --env-file /run/jj-server/env '{pinned_img}'\n"
         )),
         "expected docker run with --env-file:\n{iap_script}"
     );
     assert!(
         !iap_script.contains("docker run -d -e")
-            && !iap_script.contains(" -e JJ_CC_SERVER_AUTH_TOKEN"),
+            && !iap_script.contains(" -e JJ_SERVER_AUTH_TOKEN"),
         "secrets must never be passed on docker run -e argv:\n{iap_script}"
     );
 
@@ -2318,15 +2320,15 @@ exit 0
         "proj-a",
         "us-central1",
         "us-central1-a",
-        "jj-cc-alice-us-central1",
-        "jj-cc-alice-server",
+        "jj-server-alice-us-central1",
+        "jj-server-alice-server",
         pinned_img,
-        "jj-cc-server-sa@proj-a.iam.gserviceaccount.com",
-        "projects/proj-a/instances/jj-cc-dev/databases/commit-cloud-alice",
+        "jj-server-sa@proj-a.iam.gserviceaccount.com",
+        "projects/proj-a/instances/jj-server-dev/databases/jj-server-alice",
         "gs://proj-a-jj-blobs-alice-us-central1",
         None,
         true,
-        "jj-cc-alice-auth-token",
+        "jj-server-alice-auth-token",
     )
     .unwrap();
     assert_eq!(pub_ip, "203.0.113.99");
@@ -2348,10 +2350,10 @@ exit 0
         "expected COS + startup-script in public IP mode:\n{pub_calls}"
     );
     assert!(
-        !pub_calls.contains("JJ_CC_ALLOW_UNAUTHENTICATED"),
+        !pub_calls.contains("JJ_SERVER_ALLOW_UNAUTHENTICATED"),
         "public IP mode must never enable unauthenticated mode:\n{pub_calls}"
     );
-    assert!(pub_script.contains("printf 'JJ_CC_SERVER_AUTH_TOKEN=%s\\n' \"$AUTH_TOKEN\"\n"));
+    assert!(pub_script.contains("printf 'JJ_SERVER_AUTH_TOKEN=%s\\n' \"$AUTH_TOKEN\"\n"));
     assert_eq!(
         fs::read_to_string(&script_mode_capture).unwrap().trim(),
         "600"
@@ -2360,20 +2362,20 @@ exit 0
     // Non-Google registry overrides omit `docker-credential-gcr`.
     let custom_script = render_gce_startup_script(
         "proj-a",
-        "jj-cc-alice-auth-token",
-        "ghcr.io/example/jj-cc-server:v1.0.0",
+        "jj-server-alice-auth-token",
+        "ghcr.io/example/jj-server:v1.0.0",
         "projects/p/instances/i/databases/d",
         "gs://bucket",
         None,
     )
     .unwrap();
     assert!(!custom_script.contains("docker-credential-gcr"));
-    assert!(custom_script.contains("cat <<'__JJ_CC_ENV_EOF__'\n"));
+    assert!(custom_script.contains("cat <<'__JJ_SERVER_ENV_EOF__'\n"));
 
     // Leading-dot hosts like `.pkg.dev` must not be treated as valid Artifact Registry hosts.
     let leading_dot_script = render_gce_startup_script(
         "proj-a",
-        "jj-cc-alice-auth-token",
+        "jj-server-alice-auth-token",
         ".pkg.dev/proj/img:v1",
         "projects/p/instances/i/databases/d",
         "gs://bucket",
@@ -2427,7 +2429,7 @@ exit 0
     // Blank, multiline, or NUL tokens fail closed before calling gcloud.
     for bad_token in [
         "   ",
-        "tok\nJJ_CC_ALLOW_UNAUTHENTICATED=true",
+        "tok\nJJ_SERVER_ALLOW_UNAUTHENTICATED=true",
         "tok\rBAD=1",
         "tok\0bad",
     ] {
@@ -2435,8 +2437,8 @@ exit 0
             ensure_gce_auth_secret(
                 &fake_gcloud,
                 "proj-a",
-                "jj-cc-alice-auth-token",
-                "jj-cc-server-sa@proj-a.iam.gserviceaccount.com",
+                "jj-server-alice-auth-token",
+                "jj-server-sa@proj-a.iam.gserviceaccount.com",
                 bad_token,
             )
             .is_err(),
@@ -2449,8 +2451,8 @@ exit 0
     ensure_gce_auth_secret(
         &fake_gcloud,
         "proj-a",
-        "jj-cc-alice-auth-token",
-        "jj-cc-server-sa@proj-a.iam.gserviceaccount.com",
+        "jj-server-alice-auth-token",
+        "jj-server-sa@proj-a.iam.gserviceaccount.com",
         "tok-secret-value-1",
     )
     .unwrap();
@@ -2458,18 +2460,19 @@ exit 0
     let calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
         calls.contains(
-            "secrets create jj-cc-alice-auth-token --replication-policy=automatic --project=proj-a"
+            "secrets create jj-server-alice-auth-token --replication-policy=automatic --project=proj-a"
         ),
         "expected secret create:\n{calls}"
     );
     assert!(
-        calls
-            .contains("secrets versions add jj-cc-alice-auth-token --project=proj-a --data-file=-"),
+        calls.contains(
+            "secrets versions add jj-server-alice-auth-token --project=proj-a --data-file=-"
+        ),
         "expected secret version add via stdin:\n{calls}"
     );
     assert!(
         calls.contains(
-            "secrets add-iam-policy-binding jj-cc-alice-auth-token --project=proj-a --member=serviceAccount:jj-cc-server-sa@proj-a.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor"
+            "secrets add-iam-policy-binding jj-server-alice-auth-token --project=proj-a --member=serviceAccount:jj-server-sa@proj-a.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor"
         ),
         "expected per-secret secretAccessor IAM binding:\n{calls}"
     );
@@ -2505,8 +2508,8 @@ exit 0
     ensure_gce_auth_secret(
         &fake_gcloud_exists,
         "proj-a",
-        "jj-cc-alice-auth-token",
-        "jj-cc-server-sa@proj-a.iam.gserviceaccount.com",
+        "jj-server-alice-auth-token",
+        "jj-server-sa@proj-a.iam.gserviceaccount.com",
         "tok-secret-value-2",
     )
     .unwrap();
@@ -2516,8 +2519,8 @@ exit 0
         !exists_calls.contains("secrets create"),
         "idempotent create must skip `secrets create` when secret exists:\n{exists_calls}"
     );
-    assert!(exists_calls.contains("secrets versions add jj-cc-alice-auth-token"));
-    assert!(exists_calls.contains("secrets add-iam-policy-binding jj-cc-alice-auth-token"));
+    assert!(exists_calls.contains("secrets versions add jj-server-alice-auth-token"));
+    assert!(exists_calls.contains("secrets add-iam-policy-binding jj-server-alice-auth-token"));
     assert_eq!(
         fs::read_to_string(&stdin_log).unwrap(),
         "tok-secret-value-2"
@@ -2551,9 +2554,9 @@ fn down_gce_deletes_secret_manager_auth_secret_without_purge() {
     );
     st.project_id = Some("example-proj".to_string());
     st.auth_token = Some("tok-gce".to_string());
-    st.resources.gce_instances = vec!["us-central1-a/jj-cc-alice-us-central1".to_string()];
-    st.resources.gce_firewall_rule = Some("jj-cc-alice-allow-grpc".to_string());
-    st.resources.gce_auth_secret = Some("jj-cc-alice-auth-token".to_string());
+    st.resources.gce_instances = vec!["us-central1-a/jj-server-alice-us-central1".to_string()];
+    st.resources.gce_firewall_rule = Some("jj-server-alice-allow-grpc".to_string());
+    st.resources.gce_auth_secret = Some("jj-server-alice-auth-token".to_string());
     save_state(tmp.path(), &st).unwrap();
 
     down_gcp_resources(
@@ -2569,7 +2572,7 @@ fn down_gce_deletes_secret_manager_auth_secret_without_purge() {
     let calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
         calls.contains(
-            "gcloud secrets delete jj-cc-alice-auth-token --project=example-proj --quiet"
+            "gcloud secrets delete jj-server-alice-auth-token --project=example-proj --quiet"
         ),
         "expected Secret Manager secret deletion on GCE teardown:\n{calls}"
     );
@@ -2581,27 +2584,27 @@ fn env_image_tag_uris_are_env_scoped_unique_and_valid_oci_tags() {
     let uri_default = build_env_image_tag_uri(
         "us-central1",
         "proj-a",
-        "jj-commit-cloud",
+        "jj-server",
         "default",
         "1764514400-deadbeef",
     );
     let uri_alice = build_env_image_tag_uri(
         "us-central1",
         "proj-a",
-        "jj-commit-cloud",
+        "jj-server",
         "alice",
         "1764514400-deadbeef",
     );
     let uri_bob = build_env_image_tag_uri(
         "us-central1",
         "proj-a",
-        "jj-commit-cloud",
+        "jj-server",
         "bob",
         "1764514400-deadbeef",
     );
     assert_eq!(
         uri_default,
-        "us-central1-docker.pkg.dev/proj-a/jj-commit-cloud/jj-cc-server:default-1764514400-deadbeef"
+        "us-central1-docker.pkg.dev/proj-a/jj-server/jj-server:default-1764514400-deadbeef"
     );
     assert_ne!(uri_default, uri_alice);
     assert_ne!(uri_alice, uri_bob);
@@ -2612,13 +2615,8 @@ fn env_image_tag_uris_are_env_scoped_unique_and_valid_oci_tags() {
     // Sanitization handles punctuation, slashes, and overly long inputs within OCI's 128-char cap.
     let long_env = format!("---{}/bad:env---", "a".repeat(80));
     let long_id = format!("..{}..", "b".repeat(120));
-    let sanitized = build_env_image_tag_uri(
-        "europe-west1",
-        "proj-a",
-        "jj-commit-cloud",
-        &long_env,
-        &long_id,
-    );
+    let sanitized =
+        build_env_image_tag_uri("europe-west1", "proj-a", "jj-server", &long_env, &long_id);
     let tag = sanitized.rsplit_once(':').unwrap().1;
     assert!(
         !tag.is_empty() && tag.len() <= 128,
@@ -2640,12 +2638,12 @@ fn env_image_tag_uris_are_env_scoped_unique_and_valid_oci_tags() {
     let fallback_env = build_env_image_tag_uri(
         "us-central1",
         "proj-a",
-        "jj-commit-cloud",
+        "jj-server",
         "...",
         "1764514400-12345678",
     );
     assert!(
-        fallback_env.ends_with("/jj-cc-server:env-1764514400-12345678"),
+        fallback_env.ends_with("/jj-server:env-1764514400-12345678"),
         "unexpected fallback URI: {fallback_env}"
     );
 
@@ -2660,23 +2658,19 @@ fn pin_image_uri_with_digest_strips_tag_preserves_port_and_validates_sha256() {
     let valid_digest = "sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef";
     let expected_lower = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    let tag_uri =
-        "us-central1-docker.pkg.dev/proj-a/jj-commit-cloud/jj-cc-server:alice-1764514400-deadbeef";
+    let tag_uri = "us-central1-docker.pkg.dev/proj-a/jj-server/jj-server:alice-1764514400-deadbeef";
     assert_eq!(
         pin_image_uri_with_digest(tag_uri, &format!("  {valid_digest}\n")).as_deref(),
         Some(
-            format!(
-                "us-central1-docker.pkg.dev/proj-a/jj-commit-cloud/jj-cc-server@{expected_lower}"
-            )
-            .as_str()
+            format!("us-central1-docker.pkg.dev/proj-a/jj-server/jj-server@{expected_lower}")
+                .as_str()
         )
     );
 
     // Registry port before the first slash is preserved while stripping the `:tag`.
     assert_eq!(
-        pin_image_uri_with_digest("localhost:5000/repo/jj-cc-server:alice-1", valid_digest)
-            .as_deref(),
-        Some(format!("localhost:5000/repo/jj-cc-server@{expected_lower}").as_str())
+        pin_image_uri_with_digest("localhost:5000/repo/jj-server:alice-1", valid_digest).as_deref(),
+        Some(format!("localhost:5000/repo/jj-server@{expected_lower}").as_str())
     );
 
     // Reject empty or tag-only image URIs that would produce a bare `@sha256:...` reference.
@@ -2710,8 +2704,7 @@ fn resolve_pinned_image_uri_pins_digest_and_falls_back_to_env_tag() {
     let _proc_guard = crate::lock_test_proc();
     let tmp = tempfile::tempdir().unwrap();
     let calls_log = tmp.path().join("describe-calls.log");
-    let tag_uri =
-        "us-central1-docker.pkg.dev/proj-a/jj-commit-cloud/jj-cc-server:alice-1764514400-deadbeef";
+    let tag_uri = "us-central1-docker.pkg.dev/proj-a/jj-server/jj-server:alice-1764514400-deadbeef";
     let digest = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
     let fake_ok = tmp.path().join("gcloud-ok.sh");
@@ -2725,7 +2718,7 @@ fn resolve_pinned_image_uri_pins_digest_and_falls_back_to_env_tag() {
     let pinned = resolve_pinned_image_uri(&fake_ok, "proj-a", tag_uri);
     assert_eq!(
         pinned,
-        format!("us-central1-docker.pkg.dev/proj-a/jj-commit-cloud/jj-cc-server@{digest}")
+        format!("us-central1-docker.pkg.dev/proj-a/jj-server/jj-server@{digest}")
     );
     let calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
@@ -2786,8 +2779,7 @@ fn submit_cloud_build_image_uses_buildkit_config_and_image_substitution() {
             calls_log.display()
         ),
     );
-    let tag_uri =
-        "us-central1-docker.pkg.dev/proj-a/jj-commit-cloud/jj-cc-server:alice-1764514400-deadbeef";
+    let tag_uri = "us-central1-docker.pkg.dev/proj-a/jj-server/jj-server:alice-1764514400-deadbeef";
     submit_cloud_build_image(&fake_gcloud, &repo_root, "proj-a", tag_uri).unwrap();
 
     let calls = fs::read_to_string(&calls_log).unwrap();
@@ -2864,7 +2856,7 @@ exec sleep 30
             tmp.path(),
             "proj-a",
             "us-central1-a",
-            "jj-cc-alice-us-central1",
+            "jj-server-alice-us-central1",
             free_port,
             IapTunnelRetry {
                 timeout: std::time::Duration::from_secs(5),
@@ -2899,7 +2891,7 @@ exec sleep 30
             tmp.path(),
             "proj-a",
             "us-central1-a",
-            "jj-cc-alice-us-central1",
+            "jj-server-alice-us-central1",
             fail_port,
             IapTunnelRetry {
                 timeout: std::time::Duration::from_millis(150),

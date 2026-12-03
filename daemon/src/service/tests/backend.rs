@@ -15,13 +15,13 @@
 use std::fs;
 use std::sync::Arc;
 
-use cc_common::backend::backend_service_server::BackendService;
-use cc_common::backend::*;
-use cc_common::op_store::op_store_service_server::OpStoreService;
-use cc_common::op_store::*;
-use cc_common::workspace::workspace_service_server::WorkspaceService;
-use cc_common::workspace::*;
-use cc_common::{
+use jj_server_common::backend::backend_service_server::BackendService;
+use jj_server_common::backend::*;
+use jj_server_common::op_store::op_store_service_server::OpStoreService;
+use jj_server_common::op_store::*;
+use jj_server_common::workspace::workspace_service_server::WorkspaceService;
+use jj_server_common::workspace::*;
+use jj_server_common::{
     EMPTY_TREE_ID_BYTES, ROOT_COMMIT_ID_BYTES, ROOT_OPERATION_ID_BYTES, ROOT_VIEW_ID_BYTES,
 };
 use tonic::Request;
@@ -1549,7 +1549,7 @@ async fn daemon_proxy_enforces_wire_version_header_and_allows_unversioned_caller
         .expect_err("mismatched wire-version header must be rejected");
     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
     assert!(
-        err.message().contains("jj cc daemon stop"),
+        err.message().contains("jj server daemon stop"),
         "error must guide user to restart daemon: {err}"
     );
 
@@ -1622,8 +1622,8 @@ async fn rotating_oidc_tokens_share_warm_l1_l2_cache_and_single_scope_dir() {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use cc_common::backend::File;
     use futures::StreamExt as _;
+    use jj_server_common::backend::File;
 
     let alice_key = "a".repeat(64);
     let worker_key = "b".repeat(64);
@@ -1644,9 +1644,12 @@ async fn rotating_oidc_tokens_share_warm_l1_l2_cache_and_single_scope_dir() {
             st.caller_headers.insert(
                 tok.to_string(),
                 vec![
-                    (cc_common::CALLER_KEY_HEADER.to_string(), alice_key.clone()),
                     (
-                        cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                        jj_server_common::CALLER_KEY_HEADER.to_string(),
+                        alice_key.clone(),
+                    ),
+                    (
+                        jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                         "30".to_string(),
                     ),
                 ],
@@ -1655,9 +1658,12 @@ async fn rotating_oidc_tokens_share_warm_l1_l2_cache_and_single_scope_dir() {
         st.caller_headers.insert(
             "Bearer worker-jwt-v1".to_string(),
             vec![
-                (cc_common::CALLER_KEY_HEADER.to_string(), worker_key.clone()),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_KEY_HEADER.to_string(),
+                    worker_key.clone(),
+                ),
+                (
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "30".to_string(),
                 ),
             ],
@@ -1994,7 +2000,7 @@ async fn rotating_oidc_tokens_share_warm_l1_l2_cache_and_single_scope_dir() {
         "restarted daemon must hit L2 disk cache under rotated verified JWT"
     );
 
-    // 4. Forged/unknown token carrying a client-spoofed `x-jj-cc-caller-key` header MUST fail
+    // 4. Forged/unknown token carrying a client-spoofed `x-jj-server-caller-key` header MUST fail
     //    closed with UNAUTHENTICATED and never read Alice's warm cache.
     let mut forged_req = req_with_upstream(
         ReadCommitRequest {
@@ -2004,12 +2010,14 @@ async fn rotating_oidc_tokens_share_warm_l1_l2_cache_and_single_scope_dir() {
         &url,
         Some("Bearer forged-jwt"),
     );
-    forged_req
-        .metadata_mut()
-        .insert(cc_common::CALLER_KEY_HEADER, alice_key.parse().unwrap());
-    forged_req
-        .metadata_mut()
-        .insert(cc_common::CALLER_TTL_SECS_HEADER, "30".parse().unwrap());
+    forged_req.metadata_mut().insert(
+        jj_server_common::CALLER_KEY_HEADER,
+        alice_key.parse().unwrap(),
+    );
+    forged_req.metadata_mut().insert(
+        jj_server_common::CALLER_TTL_SECS_HEADER,
+        "30".parse().unwrap(),
+    );
     let forged_err = BackendService::read_commit(&restarted_proxy, forged_req)
         .await
         .expect_err("forged token with spoofed caller header must fail closed");
@@ -2084,9 +2092,12 @@ async fn zero_ttl_and_malformed_caller_headers_do_not_cache_token_mapping() {
         st.caller_headers.insert(
             "Bearer ttl-zero-jwt".to_string(),
             vec![
-                (cc_common::CALLER_KEY_HEADER.to_string(), valid_key.clone()),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_KEY_HEADER.to_string(),
+                    valid_key.clone(),
+                ),
+                (
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "0".to_string(),
                 ),
             ],
@@ -2095,11 +2106,11 @@ async fn zero_ttl_and_malformed_caller_headers_do_not_cache_token_mapping() {
             "Bearer malformed-hex-jwt".to_string(),
             vec![
                 (
-                    cc_common::CALLER_KEY_HEADER.to_string(),
+                    jj_server_common::CALLER_KEY_HEADER.to_string(),
                     "NOT-VALID-HEX".to_string(),
                 ),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "30".to_string(),
                 ),
             ],
@@ -2107,10 +2118,16 @@ async fn zero_ttl_and_malformed_caller_headers_do_not_cache_token_mapping() {
         st.caller_headers.insert(
             "Bearer duplicate-key-jwt".to_string(),
             vec![
-                (cc_common::CALLER_KEY_HEADER.to_string(), valid_key.clone()),
-                (cc_common::CALLER_KEY_HEADER.to_string(), "d".repeat(64)),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_KEY_HEADER.to_string(),
+                    valid_key.clone(),
+                ),
+                (
+                    jj_server_common::CALLER_KEY_HEADER.to_string(),
+                    "d".repeat(64),
+                ),
+                (
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "30".to_string(),
                 ),
             ],
@@ -2118,9 +2135,9 @@ async fn zero_ttl_and_malformed_caller_headers_do_not_cache_token_mapping() {
         st.caller_headers.insert(
             "Bearer signed-ttl-jwt".to_string(),
             vec![
-                (cc_common::CALLER_KEY_HEADER.to_string(), valid_key),
+                (jj_server_common::CALLER_KEY_HEADER.to_string(), valid_key),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "+30".to_string(),
                 ),
             ],
@@ -2193,9 +2210,12 @@ async fn slow_ok_after_concurrent_unauthenticated_does_not_resurrect_revoked_tok
         st.caller_headers.insert(
             "Bearer revocable-jwt".to_string(),
             vec![
-                (cc_common::CALLER_KEY_HEADER.to_string(), caller_key.clone()),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_KEY_HEADER.to_string(),
+                    caller_key.clone(),
+                ),
+                (
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "30".to_string(),
                 ),
             ],
@@ -2235,7 +2255,7 @@ async fn slow_ok_after_concurrent_unauthenticated_does_not_resurrect_revoked_tok
     .unwrap();
 
     // 2. Start slow RPC A (`commit_slow`) that clears server auth before revocation and pauses
-    //    before returning `Ok` with `x-jj-cc-caller-ttl-secs: 30`.
+    //    before returning `Ok` with `x-jj-server-caller-ttl-secs: 30`.
     mock.state.lock().unwrap().read_commit_gate = Some((
         "Bearer revocable-jwt".to_string(),
         false,
@@ -2329,9 +2349,12 @@ async fn singleflight_unauthenticated_leader_does_not_fail_rotated_token_waiter(
             st.caller_headers.insert(
                 tok.to_string(),
                 vec![
-                    (cc_common::CALLER_KEY_HEADER.to_string(), alice_key.clone()),
                     (
-                        cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                        jj_server_common::CALLER_KEY_HEADER.to_string(),
+                        alice_key.clone(),
+                    ),
+                    (
+                        jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                         "30".to_string(),
                     ),
                 ],
@@ -2466,9 +2489,9 @@ async fn ranged_read_file_mid_stream_unauthenticated_evicts_verified_caller() {
         st.caller_headers.insert(
             "Bearer ranged-jwt".to_string(),
             vec![
-                (cc_common::CALLER_KEY_HEADER.to_string(), caller_key),
+                (jj_server_common::CALLER_KEY_HEADER.to_string(), caller_key),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "30".to_string(),
                 ),
             ],
@@ -2578,9 +2601,12 @@ async fn unavailable_preserves_verified_caller_and_cached_reads() {
         st.caller_headers.insert(
             token.to_string(),
             vec![
-                (cc_common::CALLER_KEY_HEADER.to_string(), caller_key.clone()),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_KEY_HEADER.to_string(),
+                    caller_key.clone(),
+                ),
+                (
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "30".to_string(),
                 ),
             ],

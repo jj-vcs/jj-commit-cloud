@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Commit-Cloud-to-Git export orchestration and bounded recursive tree and file
+//! JJ-Server-to-Git export orchestration and bounded recursive tree and file
 //! materialization into a local Git object database.
 //!
 //! # Authority and Crash-Safety Ordering
@@ -27,7 +27,7 @@
 //! and commits cleanup last.
 //!
 //! # Cross-Process and RPC Boundaries
-//! Export is strictly read-only on Commit Cloud (`GetOpHeads` plus read RPCs
+//! Export is strictly read-only on JJ Server (`GetOpHeads` plus read RPCs
 //! only, never `ReconcileOpHeads`) unless `--project-id` is explicitly passed
 //! (which verifies the project binding via `RegisterRepository`); divergent
 //! repositories must be reconciled with write credentials first. Paginated
@@ -37,18 +37,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use cc_common::backend::{
-    Commit, ReadCommitRequest, ReadFileRequest, ReadSymlinkRequest, ReadTreeRequest,
-    RegisterRepositoryRequest, tree_value,
-};
-use cc_common::op_store::RefTarget;
-use cc_common::{
-    COMMIT_ID_LENGTH, EMPTY_TREE_ID_BYTES, FILE_ID_LENGTH, ROOT_COMMIT_ID_BYTES, SYMLINK_ID_LENGTH,
-    TREE_ID_LENGTH,
-};
 use futures::StreamExt as _;
 use gix::objs::WriteTo as _;
 use gix::prelude::{Header as _, Write as _};
+use jj_server_common::backend::{
+    Commit, ReadCommitRequest, ReadFileRequest, ReadSymlinkRequest, ReadTreeRequest,
+    RegisterRepositoryRequest, tree_value,
+};
+use jj_server_common::op_store::RefTarget;
+use jj_server_common::{
+    COMMIT_ID_LENGTH, EMPTY_TREE_ID_BYTES, FILE_ID_LENGTH, ROOT_COMMIT_ID_BYTES, SYMLINK_ID_LENGTH,
+    TREE_ID_LENGTH,
+};
 
 use super::git_repo::{
     checkout_git_worktree, ensure_no_checked_out_branch_conflict, open_or_init_git_repo,
@@ -79,9 +79,9 @@ impl GitExporter {
         Self { opts }
     }
 
-    /// Materializes a Commit Cloud repository into a local Git repository.
+    /// Materializes a JJ Server repository into a local Git repository.
     ///
-    /// Strictly read-only on Commit Cloud (`GetOpHeads` plus read RPCs only) unless `project_id`
+    /// Strictly read-only on JJ Server (`GetOpHeads` plus read RPCs only) unless `project_id`
     /// is explicitly set (which verifies the binding via `RegisterRepository`). Never calls
     /// `ReconcileOpHeads`; fails if the repository currently has multiple divergent op heads.
     pub async fn run(&self) -> Result<GitExportReport, Box<dyn std::error::Error + Send + Sync>> {
@@ -106,7 +106,7 @@ impl GitExporter {
                     project_id: proj,
                     repo_id: Some(repo_id.clone()),
                     name: None,
-                    hash_algorithm: cc_common::backend::HashAlgorithm::Sha1 as i32,
+                    hash_algorithm: jj_server_common::backend::HashAlgorithm::Sha1 as i32,
                 })
                 .await
                 .map_err(|e| {
@@ -255,7 +255,7 @@ impl GitExporter {
             }
         }
 
-        // Fetch reachable commit graph from Commit Cloud topological oldest-first, stopping at
+        // Fetch reachable commit graph from JJ Server topological oldest-first, stopping at
         // commits already present in a non-shallow, non-partial target Git ODB.
         let mut commit_map: HashMap<Vec<u8>, Commit> = HashMap::new();
         let mut topo_commits: Vec<Vec<u8>> = Vec::new();
@@ -278,7 +278,7 @@ impl GitExporter {
                     Some(&2) => continue,
                     Some(&1) => {
                         return Err(format!(
-                            "Cycle detected in Commit Cloud commit graph at commit {}",
+                            "Cycle detected in JJ Server commit graph at commit {}",
                             hex::encode(&cid)
                         )
                         .into());
@@ -316,7 +316,7 @@ impl GitExporter {
                         Some(&2) => {}
                         Some(&1) => {
                             return Err(format!(
-                                "Cycle detected in Commit Cloud commit graph at commit {}",
+                                "Cycle detected in JJ Server commit graph at commit {}",
                                 hex::encode(p)
                             )
                             .into());
@@ -738,7 +738,7 @@ fn find_local_ancestor_heads(
 }
 
 /// Selects a deterministic fallback `main` target from exported non-root leaf heads when a
-/// Commit Cloud repository has zero local bookmarks: picks the head with the newest
+/// JJ Server repository has zero local bookmarks: picks the head with the newest
 /// committer timestamp (whole seconds, matching Git's native resolution), breaking ties by
 /// lexicographically largest commit ID.
 #[cfg(test)]
@@ -901,7 +901,7 @@ pub(super) async fn export_tree_recursive_with_max_file_bytes(
     }
     if !state.in_progress.insert(tree_id.to_vec()) {
         return Err(format!(
-            "Cycle detected in Commit Cloud tree graph at tree {}",
+            "Cycle detected in JJ Server tree graph at tree {}",
             hex::encode(tree_id)
         )
         .into());

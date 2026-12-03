@@ -24,7 +24,7 @@ fn test_parents_first_order_handles_deep_chain_without_stack_overflow() {
     };
 
     let mut parents = HashMap::with_capacity(DEPTH);
-    let root = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     for idx in 0..DEPTH {
         let cid = make_id(idx);
         let parent = if idx == 0 {
@@ -108,44 +108,48 @@ struct MockListCommitsBackend {
 }
 
 #[tonic::async_trait]
-impl cc_common::backend::backend_service_server::BackendService for MockListCommitsBackend {
+impl jj_server_common::backend::backend_service_server::BackendService for MockListCommitsBackend {
     async fn register_project(
         &self,
-        _: tonic::Request<cc_common::backend::RegisterProjectRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::RegisterProjectResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::RegisterProjectRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::RegisterProjectResponse>, tonic::Status>
+    {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn register_repository(
         &self,
-        _: tonic::Request<cc_common::backend::RegisterRepositoryRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::RegisterRepositoryResponse>, tonic::Status>
+        _: tonic::Request<jj_server_common::backend::RegisterRepositoryRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::RegisterRepositoryResponse>, tonic::Status>
     {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn delete_repository(
         &self,
-        _: tonic::Request<cc_common::backend::DeleteRepositoryRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::DeleteRepositoryResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::DeleteRepositoryRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::DeleteRepositoryResponse>, tonic::Status>
+    {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn read_commit(
         &self,
-        _: tonic::Request<cc_common::backend::ReadCommitRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::ReadCommitResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::ReadCommitRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::ReadCommitResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn write_commit(
         &self,
-        _: tonic::Request<cc_common::backend::WriteCommitRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::WriteCommitResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::WriteCommitRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteCommitResponse>, tonic::Status>
+    {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn list_commits(
         &self,
-        _: tonic::Request<cc_common::backend::ListCommitsRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::ListCommitsResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::ListCommitsRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::ListCommitsResponse>, tonic::Status>
+    {
         Ok(tonic::Response::new(
-            cc_common::backend::ListCommitsResponse {
+            jj_server_common::backend::ListCommitsResponse {
                 commit_ids: self.commit_ids.clone(),
                 next_page_token: self.next_page_token.clone(),
                 sync_token: Vec::new(),
@@ -154,65 +158,72 @@ impl cc_common::backend::backend_service_server::BackendService for MockListComm
     }
     async fn resolve_commit_prefix(
         &self,
-        _: tonic::Request<cc_common::backend::ResolveCommitPrefixRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::ResolveCommitPrefixResponse>, tonic::Status>
-    {
+        _: tonic::Request<jj_server_common::backend::ResolveCommitPrefixRequest>,
+    ) -> Result<
+        tonic::Response<jj_server_common::backend::ResolveCommitPrefixResponse>,
+        tonic::Status,
+    > {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn resolve_change_prefix(
         &self,
-        _: tonic::Request<cc_common::backend::ResolveChangePrefixRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::ResolveChangePrefixResponse>, tonic::Status>
-    {
+        _: tonic::Request<jj_server_common::backend::ResolveChangePrefixRequest>,
+    ) -> Result<
+        tonic::Response<jj_server_common::backend::ResolveChangePrefixResponse>,
+        tonic::Status,
+    > {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn read_tree(
         &self,
-        _: tonic::Request<cc_common::backend::ReadTreeRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::ReadTreeResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::ReadTreeRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::ReadTreeResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn write_tree(
         &self,
-        _: tonic::Request<cc_common::backend::WriteTreeRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::WriteTreeResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::WriteTreeRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteTreeResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
     type ReadFileStream = std::pin::Pin<
         Box<
-            dyn futures::Stream<Item = Result<cc_common::backend::ReadFileResponse, tonic::Status>>
-                + Send
+            dyn futures::Stream<
+                    Item = Result<jj_server_common::backend::ReadFileResponse, tonic::Status>,
+                > + Send
                 + 'static,
         >,
     >;
     async fn read_file(
         &self,
-        _: tonic::Request<cc_common::backend::ReadFileRequest>,
+        _: tonic::Request<jj_server_common::backend::ReadFileRequest>,
     ) -> Result<tonic::Response<Self::ReadFileStream>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn write_file(
         &self,
-        _: tonic::Request<cc_common::backend::WriteFileRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::WriteFileResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::WriteFileRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFileResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn write_file_stream(
         &self,
-        _: tonic::Request<tonic::Streaming<cc_common::backend::WriteFileChunk>>,
-    ) -> Result<tonic::Response<cc_common::backend::WriteFileResponse>, tonic::Status> {
+        _: tonic::Request<tonic::Streaming<jj_server_common::backend::WriteFileChunk>>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFileResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn read_symlink(
         &self,
-        _: tonic::Request<cc_common::backend::ReadSymlinkRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::ReadSymlinkResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::ReadSymlinkRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::ReadSymlinkResponse>, tonic::Status>
+    {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn write_symlink(
         &self,
-        _: tonic::Request<cc_common::backend::WriteSymlinkRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::WriteSymlinkResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::WriteSymlinkRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteSymlinkResponse>, tonic::Status>
+    {
         Err(tonic::Status::unimplemented("unused"))
     }
 }
@@ -226,7 +237,9 @@ async fn spawn_mock_list_commits_server(svc: MockListCommitsBackend) -> String {
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(
-                    cc_common::backend::backend_service_server::BackendServiceServer::new(svc),
+                    jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                        svc,
+                    ),
                 )
                 .serve_with_incoming(incoming),
         );
@@ -239,7 +252,7 @@ async fn spawn_mock_list_commits_server(svc: MockListCommitsBackend) -> String {
 #[tokio::test]
 async fn test_list_project_commits_rejects_stuck_pagination_cursor() {
     let url = spawn_mock_list_commits_server(MockListCommitsBackend {
-        commit_ids: vec![vec![0x11; cc_common::COMMIT_ID_LENGTH]],
+        commit_ids: vec![vec![0x11; jj_server_common::COMMIT_ID_LENGTH]],
         next_page_token: b"stuck-cursor".to_vec(),
     })
     .await;
@@ -311,51 +324,57 @@ async fn test_list_project_commits_enforces_max_page_cap() {
     }
 
     #[tonic::async_trait]
-    impl cc_common::backend::backend_service_server::BackendService for InfinitePagesBackend {
+    impl jj_server_common::backend::backend_service_server::BackendService for InfinitePagesBackend {
         async fn register_project(
             &self,
-            _: tonic::Request<cc_common::backend::RegisterProjectRequest>,
-        ) -> Result<tonic::Response<cc_common::backend::RegisterProjectResponse>, tonic::Status>
-        {
+            _: tonic::Request<jj_server_common::backend::RegisterProjectRequest>,
+        ) -> Result<
+            tonic::Response<jj_server_common::backend::RegisterProjectResponse>,
+            tonic::Status,
+        > {
             Err(tonic::Status::unimplemented("unused"))
         }
         async fn register_repository(
             &self,
-            _: tonic::Request<cc_common::backend::RegisterRepositoryRequest>,
-        ) -> Result<tonic::Response<cc_common::backend::RegisterRepositoryResponse>, tonic::Status>
-        {
+            _: tonic::Request<jj_server_common::backend::RegisterRepositoryRequest>,
+        ) -> Result<
+            tonic::Response<jj_server_common::backend::RegisterRepositoryResponse>,
+            tonic::Status,
+        > {
             Err(tonic::Status::unimplemented("unused"))
         }
         async fn delete_repository(
             &self,
-            _: tonic::Request<cc_common::backend::DeleteRepositoryRequest>,
-        ) -> Result<tonic::Response<cc_common::backend::DeleteRepositoryResponse>, tonic::Status>
-        {
+            _: tonic::Request<jj_server_common::backend::DeleteRepositoryRequest>,
+        ) -> Result<
+            tonic::Response<jj_server_common::backend::DeleteRepositoryResponse>,
+            tonic::Status,
+        > {
             Err(tonic::Status::unimplemented("unused"))
         }
         async fn read_commit(
             &self,
-            _: tonic::Request<cc_common::backend::ReadCommitRequest>,
-        ) -> Result<tonic::Response<cc_common::backend::ReadCommitResponse>, tonic::Status>
+            _: tonic::Request<jj_server_common::backend::ReadCommitRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::ReadCommitResponse>, tonic::Status>
         {
             Err(tonic::Status::unimplemented("unused"))
         }
         async fn write_commit(
             &self,
-            _: tonic::Request<cc_common::backend::WriteCommitRequest>,
-        ) -> Result<tonic::Response<cc_common::backend::WriteCommitResponse>, tonic::Status>
+            _: tonic::Request<jj_server_common::backend::WriteCommitRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteCommitResponse>, tonic::Status>
         {
             Err(tonic::Status::unimplemented("unused"))
         }
         async fn list_commits(
             &self,
-            _: tonic::Request<cc_common::backend::ListCommitsRequest>,
-        ) -> Result<tonic::Response<cc_common::backend::ListCommitsResponse>, tonic::Status>
+            _: tonic::Request<jj_server_common::backend::ListCommitsRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::ListCommitsResponse>, tonic::Status>
         {
             let page = self.pages_served.fetch_add(1, Ordering::SeqCst) + 1;
             Ok(tonic::Response::new(
-                cc_common::backend::ListCommitsResponse {
-                    commit_ids: vec![vec![0x11; cc_common::COMMIT_ID_LENGTH]],
+                jj_server_common::backend::ListCommitsResponse {
+                    commit_ids: vec![vec![0x11; jj_server_common::COMMIT_ID_LENGTH]],
                     next_page_token: format!("page-{page}").into_bytes(),
                     sync_token: Vec::new(),
                 },
@@ -363,67 +382,75 @@ async fn test_list_project_commits_enforces_max_page_cap() {
         }
         async fn resolve_commit_prefix(
             &self,
-            _: tonic::Request<cc_common::backend::ResolveCommitPrefixRequest>,
-        ) -> Result<tonic::Response<cc_common::backend::ResolveCommitPrefixResponse>, tonic::Status>
-        {
+            _: tonic::Request<jj_server_common::backend::ResolveCommitPrefixRequest>,
+        ) -> Result<
+            tonic::Response<jj_server_common::backend::ResolveCommitPrefixResponse>,
+            tonic::Status,
+        > {
             Err(tonic::Status::unimplemented("unused"))
         }
         async fn resolve_change_prefix(
             &self,
-            _: tonic::Request<cc_common::backend::ResolveChangePrefixRequest>,
-        ) -> Result<tonic::Response<cc_common::backend::ResolveChangePrefixResponse>, tonic::Status>
-        {
+            _: tonic::Request<jj_server_common::backend::ResolveChangePrefixRequest>,
+        ) -> Result<
+            tonic::Response<jj_server_common::backend::ResolveChangePrefixResponse>,
+            tonic::Status,
+        > {
             Err(tonic::Status::unimplemented("unused"))
         }
         async fn read_tree(
             &self,
-            _: tonic::Request<cc_common::backend::ReadTreeRequest>,
-        ) -> Result<tonic::Response<cc_common::backend::ReadTreeResponse>, tonic::Status> {
+            _: tonic::Request<jj_server_common::backend::ReadTreeRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::ReadTreeResponse>, tonic::Status>
+        {
             Err(tonic::Status::unimplemented("unused"))
         }
         async fn write_tree(
             &self,
-            _: tonic::Request<cc_common::backend::WriteTreeRequest>,
-        ) -> Result<tonic::Response<cc_common::backend::WriteTreeResponse>, tonic::Status> {
+            _: tonic::Request<jj_server_common::backend::WriteTreeRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteTreeResponse>, tonic::Status>
+        {
             Err(tonic::Status::unimplemented("unused"))
         }
         type ReadFileStream = std::pin::Pin<
             Box<
                 dyn futures::Stream<
-                        Item = Result<cc_common::backend::ReadFileResponse, tonic::Status>,
+                        Item = Result<jj_server_common::backend::ReadFileResponse, tonic::Status>,
                     > + Send
                     + 'static,
             >,
         >;
         async fn read_file(
             &self,
-            _: tonic::Request<cc_common::backend::ReadFileRequest>,
+            _: tonic::Request<jj_server_common::backend::ReadFileRequest>,
         ) -> Result<tonic::Response<Self::ReadFileStream>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused"))
         }
         async fn write_file(
             &self,
-            _: tonic::Request<cc_common::backend::WriteFileRequest>,
-        ) -> Result<tonic::Response<cc_common::backend::WriteFileResponse>, tonic::Status> {
+            _: tonic::Request<jj_server_common::backend::WriteFileRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFileResponse>, tonic::Status>
+        {
             Err(tonic::Status::unimplemented("unused"))
         }
         async fn write_file_stream(
             &self,
-            _: tonic::Request<tonic::Streaming<cc_common::backend::WriteFileChunk>>,
-        ) -> Result<tonic::Response<cc_common::backend::WriteFileResponse>, tonic::Status> {
+            _: tonic::Request<tonic::Streaming<jj_server_common::backend::WriteFileChunk>>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteFileResponse>, tonic::Status>
+        {
             Err(tonic::Status::unimplemented("unused"))
         }
         async fn read_symlink(
             &self,
-            _: tonic::Request<cc_common::backend::ReadSymlinkRequest>,
-        ) -> Result<tonic::Response<cc_common::backend::ReadSymlinkResponse>, tonic::Status>
+            _: tonic::Request<jj_server_common::backend::ReadSymlinkRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::ReadSymlinkResponse>, tonic::Status>
         {
             Err(tonic::Status::unimplemented("unused"))
         }
         async fn write_symlink(
             &self,
-            _: tonic::Request<cc_common::backend::WriteSymlinkRequest>,
-        ) -> Result<tonic::Response<cc_common::backend::WriteSymlinkResponse>, tonic::Status>
+            _: tonic::Request<jj_server_common::backend::WriteSymlinkRequest>,
+        ) -> Result<tonic::Response<jj_server_common::backend::WriteSymlinkResponse>, tonic::Status>
         {
             Err(tonic::Status::unimplemented("unused"))
         }
@@ -439,7 +466,7 @@ async fn test_list_project_commits_enforces_max_page_cap() {
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(
-                    cc_common::backend::backend_service_server::BackendServiceServer::new(
+                    jj_server_common::backend::backend_service_server::BackendServiceServer::new(
                         InfinitePagesBackend {
                             pages_served: pages_for_svc,
                         },
@@ -476,7 +503,7 @@ async fn test_list_project_commits_enforces_max_page_cap() {
 }
 
 struct DynamicListCommitsState {
-    commits: HashMap<Vec<u8>, cc_common::backend::Commit>,
+    commits: HashMap<Vec<u8>, jj_server_common::backend::Commit>,
     log: Vec<(u64, Vec<u8>)>,
     reject_since_with_unimplemented: bool,
     reject_all_list_with_unimplemented: bool,
@@ -498,30 +525,34 @@ struct DynamicListCommitsBackend {
 }
 
 #[tonic::async_trait]
-impl cc_common::backend::backend_service_server::BackendService for DynamicListCommitsBackend {
+impl jj_server_common::backend::backend_service_server::BackendService
+    for DynamicListCommitsBackend
+{
     async fn register_project(
         &self,
-        _: tonic::Request<cc_common::backend::RegisterProjectRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::RegisterProjectResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::RegisterProjectRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::RegisterProjectResponse>, tonic::Status>
+    {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn register_repository(
         &self,
-        _: tonic::Request<cc_common::backend::RegisterRepositoryRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::RegisterRepositoryResponse>, tonic::Status>
+        _: tonic::Request<jj_server_common::backend::RegisterRepositoryRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::RegisterRepositoryResponse>, tonic::Status>
     {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn delete_repository(
         &self,
-        _: tonic::Request<cc_common::backend::DeleteRepositoryRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::DeleteRepositoryResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::DeleteRepositoryRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::DeleteRepositoryResponse>, tonic::Status>
+    {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn read_commit(
         &self,
-        req: tonic::Request<cc_common::backend::ReadCommitRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::ReadCommitResponse>, tonic::Status> {
+        req: tonic::Request<jj_server_common::backend::ReadCommitRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::ReadCommitResponse>, tonic::Status> {
         self.read_commit_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let cid = req.into_inner().commit_id;
@@ -531,7 +562,7 @@ impl cc_common::backend::backend_service_server::BackendService for DynamicListC
         let guard = self.state.lock().unwrap();
         match guard.commits.get(&cid) {
             Some(commit) => Ok(tonic::Response::new(
-                cc_common::backend::ReadCommitResponse {
+                jj_server_common::backend::ReadCommitResponse {
                     commit: Some(commit.clone()),
                 },
             )),
@@ -540,14 +571,16 @@ impl cc_common::backend::backend_service_server::BackendService for DynamicListC
     }
     async fn write_commit(
         &self,
-        _: tonic::Request<cc_common::backend::WriteCommitRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::WriteCommitResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::WriteCommitRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteCommitResponse>, tonic::Status>
+    {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn list_commits(
         &self,
-        req: tonic::Request<cc_common::backend::ListCommitsRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::ListCommitsResponse>, tonic::Status> {
+        req: tonic::Request<jj_server_common::backend::ListCommitsRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::ListCommitsResponse>, tonic::Status>
+    {
         let r = req.into_inner();
         {
             let faults = self.faults.lock().unwrap();
@@ -595,7 +628,7 @@ impl cc_common::backend::backend_service_server::BackendService for DynamicListC
                 .unwrap_or_default()
         };
         Ok(tonic::Response::new(
-            cc_common::backend::ListCommitsResponse {
+            jj_server_common::backend::ListCommitsResponse {
                 commit_ids,
                 next_page_token: Vec::new(),
                 sync_token,
@@ -604,65 +637,72 @@ impl cc_common::backend::backend_service_server::BackendService for DynamicListC
     }
     async fn resolve_commit_prefix(
         &self,
-        _: tonic::Request<cc_common::backend::ResolveCommitPrefixRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::ResolveCommitPrefixResponse>, tonic::Status>
-    {
+        _: tonic::Request<jj_server_common::backend::ResolveCommitPrefixRequest>,
+    ) -> Result<
+        tonic::Response<jj_server_common::backend::ResolveCommitPrefixResponse>,
+        tonic::Status,
+    > {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn resolve_change_prefix(
         &self,
-        _: tonic::Request<cc_common::backend::ResolveChangePrefixRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::ResolveChangePrefixResponse>, tonic::Status>
-    {
+        _: tonic::Request<jj_server_common::backend::ResolveChangePrefixRequest>,
+    ) -> Result<
+        tonic::Response<jj_server_common::backend::ResolveChangePrefixResponse>,
+        tonic::Status,
+    > {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn read_tree(
         &self,
-        _: tonic::Request<cc_common::backend::ReadTreeRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::ReadTreeResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::ReadTreeRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::ReadTreeResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn write_tree(
         &self,
-        _: tonic::Request<cc_common::backend::WriteTreeRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::WriteTreeResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::WriteTreeRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteTreeResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
     type ReadFileStream = std::pin::Pin<
         Box<
-            dyn futures::Stream<Item = Result<cc_common::backend::ReadFileResponse, tonic::Status>>
-                + Send
+            dyn futures::Stream<
+                    Item = Result<jj_server_common::backend::ReadFileResponse, tonic::Status>,
+                > + Send
                 + 'static,
         >,
     >;
     async fn read_file(
         &self,
-        _: tonic::Request<cc_common::backend::ReadFileRequest>,
+        _: tonic::Request<jj_server_common::backend::ReadFileRequest>,
     ) -> Result<tonic::Response<Self::ReadFileStream>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn write_file(
         &self,
-        _: tonic::Request<cc_common::backend::WriteFileRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::WriteFileResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::WriteFileRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFileResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn write_file_stream(
         &self,
-        _: tonic::Request<tonic::Streaming<cc_common::backend::WriteFileChunk>>,
-    ) -> Result<tonic::Response<cc_common::backend::WriteFileResponse>, tonic::Status> {
+        _: tonic::Request<tonic::Streaming<jj_server_common::backend::WriteFileChunk>>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteFileResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn read_symlink(
         &self,
-        _: tonic::Request<cc_common::backend::ReadSymlinkRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::ReadSymlinkResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::ReadSymlinkRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::ReadSymlinkResponse>, tonic::Status>
+    {
         Err(tonic::Status::unimplemented("unused"))
     }
     async fn write_symlink(
         &self,
-        _: tonic::Request<cc_common::backend::WriteSymlinkRequest>,
-    ) -> Result<tonic::Response<cc_common::backend::WriteSymlinkResponse>, tonic::Status> {
+        _: tonic::Request<jj_server_common::backend::WriteSymlinkRequest>,
+    ) -> Result<tonic::Response<jj_server_common::backend::WriteSymlinkResponse>, tonic::Status>
+    {
         Err(tonic::Status::unimplemented("unused"))
     }
 }
@@ -699,7 +739,7 @@ async fn spawn_dynamic_list_commits_server_with_faults(
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(
-                    cc_common::backend::backend_service_server::BackendServiceServer::new(
+                    jj_server_common::backend::backend_service_server::BackendServiceServer::new(
                         DynamicListCommitsBackend {
                             state,
                             read_commit_calls: counter_bg,
@@ -718,7 +758,7 @@ async fn spawn_dynamic_list_commits_server_with_faults(
 
 #[tokio::test]
 async fn test_list_project_commits_falls_back_to_full_scan_on_since_token_unimplemented() {
-    let cid = vec![0x22; cc_common::COMMIT_ID_LENGTH];
+    let cid = vec![0x22; jj_server_common::COMMIT_ID_LENGTH];
     let state = Arc::new(Mutex::new(DynamicListCommitsState {
         commits: HashMap::new(),
         log: vec![(1, cid.clone())],
@@ -775,13 +815,13 @@ fn make_verified_proto_commit(
     parent_ids: &[CommitId],
     change_id_byte: u8,
     description: &str,
-) -> (CommitId, cc_common::backend::Commit) {
+) -> (CommitId, jj_server_common::backend::Commit) {
     use gix::objs::WriteTo as _;
 
-    let change_id = [change_id_byte; cc_common::CHANGE_ID_LENGTH];
+    let change_id = [change_id_byte; jj_server_common::CHANGE_ID_LENGTH];
     let gix_parents: Vec<gix::hash::ObjectId> = parent_ids
         .iter()
-        .filter(|id| id.as_bytes() != cc_common::ROOT_COMMIT_ID_BYTES)
+        .filter(|id| id.as_bytes() != jj_server_common::ROOT_COMMIT_ID_BYTES)
         .map(|id| gix::hash::ObjectId::try_from(id.as_bytes()).unwrap())
         .collect();
     let raw_gix = gix::objs::Commit {
@@ -809,19 +849,19 @@ fn make_verified_proto_commit(
     let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Commit, &raw_bytes)
         .unwrap();
     let commit_id = CommitId::from_bytes(hash.as_bytes());
-    let sig = cc_common::backend::Signature {
+    let sig = jj_server_common::backend::Signature {
         name: "Test".to_string(),
         email: "test@example.com".to_string(),
-        timestamp: Some(cc_common::backend::Timestamp {
+        timestamp: Some(jj_server_common::backend::Timestamp {
             millis_since_epoch: 1_700_000_000_000,
             tz_offset: 0,
         }),
     };
-    let proto = cc_common::backend::Commit {
+    let proto = jj_server_common::backend::Commit {
         commit_id: commit_id.as_bytes().to_vec(),
         change_id: change_id.to_vec(),
         parent_commit_ids: parent_ids.iter().map(|p| p.as_bytes().to_vec()).collect(),
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: description.to_string(),
         author: Some(sig.clone()),
         committer: Some(sig),
@@ -898,7 +938,7 @@ impl jj_lib::op_store::OpStore for InMemoryOpStore {
 
 #[tokio::test]
 async fn test_incremental_no_missing_ids_sync_advances_anchor_for_earlier_op() {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0x11, "commit C1");
     let (c2_id, c2_proto) =
@@ -917,7 +957,7 @@ async fn test_incremental_no_missing_ids_sync_advances_anchor_for_earlier_op() {
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url,
         repo_id: "repo-anchor".to_string(),
         project_id: Some("proj-anchor".to_string()),
@@ -930,18 +970,21 @@ async fn test_incremental_no_missing_ids_sync_advances_anchor_for_earlier_op() {
         None,
     )
     .unwrap();
-    let index_store = CommitCloudIndexStore::init(&settings, &index_dir).unwrap();
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let index_store = JjServerIndexStore::init(&settings, &index_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
-    let op1_id = jj_lib::op_store::OperationId::from_bytes(&[0x01; cc_common::OPERATION_ID_LENGTH]);
-    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0x01; cc_common::VIEW_ID_LENGTH]);
-    let op2_id = jj_lib::op_store::OperationId::from_bytes(&[0x02; cc_common::OPERATION_ID_LENGTH]);
-    let view2_id = jj_lib::op_store::ViewId::from_bytes(&[0x02; cc_common::VIEW_ID_LENGTH]);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
+    let op1_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0x01; jj_server_common::OPERATION_ID_LENGTH]);
+    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0x01; jj_server_common::VIEW_ID_LENGTH]);
+    let op2_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0x02; jj_server_common::OPERATION_ID_LENGTH]);
+    let view2_id = jj_lib::op_store::ViewId::from_bytes(&[0x02; jj_server_common::VIEW_ID_LENGTH]);
 
     let make_meta = |desc: &str| jj_lib::op_store::OperationMetadata {
         time: jj_lib::op_store::TimestampRange {
@@ -1008,7 +1051,7 @@ async fn test_incremental_no_missing_ids_sync_advances_anchor_for_earlier_op() {
     assert!(idx1.as_index().has_id(&c1_id).await.unwrap());
     assert!(!idx1.as_index().has_id(&c2_id).await.unwrap());
 
-    // A no-op repeat sync at op1 must leave cc_sync_cursor.json untouched (no rewrite/fsync).
+    // A no-op repeat sync at op1 must leave jj_server_sync_cursor.json untouched (no rewrite/fsync).
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -1018,7 +1061,7 @@ async fn test_incremental_no_missing_ids_sync_advances_anchor_for_earlier_op() {
         let ino_after = fs::metadata(&cursor_path).unwrap().ino();
         assert_eq!(
             ino_before, ino_after,
-            "no-op incremental sync must skip rewriting cc_sync_cursor.json"
+            "no-op incremental sync must skip rewriting jj_server_sync_cursor.json"
         );
     }
 
@@ -1064,7 +1107,7 @@ fn make_test_op_meta(desc: &str) -> jj_lib::op_store::OperationMetadata {
 
 #[tokio::test]
 async fn test_per_op_watermark_prevents_sibling_commit_loss_across_ops() {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0x11, "commit C1");
     let (c2_id, c2_proto) =
@@ -1085,7 +1128,7 @@ async fn test_per_op_watermark_prevents_sibling_commit_loss_across_ops() {
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url,
         repo_id: "repo-per-op".to_string(),
         project_id: Some("proj-per-op".to_string()),
@@ -1098,18 +1141,21 @@ async fn test_per_op_watermark_prevents_sibling_commit_loss_across_ops() {
         None,
     )
     .unwrap();
-    let index_store = CommitCloudIndexStore::init(&settings, &index_dir).unwrap();
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let index_store = JjServerIndexStore::init(&settings, &index_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
-    let op1_id = jj_lib::op_store::OperationId::from_bytes(&[0x11; cc_common::OPERATION_ID_LENGTH]);
-    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0x11; cc_common::VIEW_ID_LENGTH]);
-    let op2_id = jj_lib::op_store::OperationId::from_bytes(&[0x22; cc_common::OPERATION_ID_LENGTH]);
-    let view2_id = jj_lib::op_store::ViewId::from_bytes(&[0x22; cc_common::VIEW_ID_LENGTH]);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
+    let op1_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0x11; jj_server_common::OPERATION_ID_LENGTH]);
+    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0x11; jj_server_common::VIEW_ID_LENGTH]);
+    let op2_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0x22; jj_server_common::OPERATION_ID_LENGTH]);
+    let view2_id = jj_lib::op_store::ViewId::from_bytes(&[0x22; jj_server_common::VIEW_ID_LENGTH]);
 
     let root_view = jj_lib::op_store::View::make_root(root_commit_id.clone());
     let mut view1 = root_view.clone();
@@ -1200,7 +1246,7 @@ async fn test_per_op_watermark_prevents_sibling_commit_loss_across_ops() {
 
 #[tokio::test]
 async fn test_write_index_merge_op_propagates_only_identical_parent_watermarks() {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0x11, "commit C1");
     let (c2_id, c2_proto) =
@@ -1219,7 +1265,7 @@ async fn test_write_index_merge_op_propagates_only_identical_parent_watermarks()
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url,
         repo_id: "repo-merge".to_string(),
         project_id: Some("proj-merge".to_string()),
@@ -1232,27 +1278,28 @@ async fn test_write_index_merge_op_propagates_only_identical_parent_watermarks()
         None,
     )
     .unwrap();
-    let index_store = CommitCloudIndexStore::init(&settings, &index_dir).unwrap();
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let index_store = JjServerIndexStore::init(&settings, &index_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
     let op_a_id =
-        jj_lib::op_store::OperationId::from_bytes(&[0xa1; cc_common::OPERATION_ID_LENGTH]);
+        jj_lib::op_store::OperationId::from_bytes(&[0xa1; jj_server_common::OPERATION_ID_LENGTH]);
     let op_b_id =
-        jj_lib::op_store::OperationId::from_bytes(&[0xb1; cc_common::OPERATION_ID_LENGTH]);
+        jj_lib::op_store::OperationId::from_bytes(&[0xb1; jj_server_common::OPERATION_ID_LENGTH]);
     let op_unsynced_id =
-        jj_lib::op_store::OperationId::from_bytes(&[0xc1; cc_common::OPERATION_ID_LENGTH]);
+        jj_lib::op_store::OperationId::from_bytes(&[0xc1; jj_server_common::OPERATION_ID_LENGTH]);
     let op_merge_same_id =
-        jj_lib::op_store::OperationId::from_bytes(&[0xd1; cc_common::OPERATION_ID_LENGTH]);
+        jj_lib::op_store::OperationId::from_bytes(&[0xd1; jj_server_common::OPERATION_ID_LENGTH]);
     let op_merge_diff_id =
-        jj_lib::op_store::OperationId::from_bytes(&[0xd2; cc_common::OPERATION_ID_LENGTH]);
+        jj_lib::op_store::OperationId::from_bytes(&[0xd2; jj_server_common::OPERATION_ID_LENGTH]);
     let op_merge_missing_id =
-        jj_lib::op_store::OperationId::from_bytes(&[0xd3; cc_common::OPERATION_ID_LENGTH]);
-    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0x51; cc_common::VIEW_ID_LENGTH]);
+        jj_lib::op_store::OperationId::from_bytes(&[0xd3; jj_server_common::OPERATION_ID_LENGTH]);
+    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0x51; jj_server_common::VIEW_ID_LENGTH]);
 
     let root_view = jj_lib::op_store::View::make_root(root_commit_id.clone());
     let mut view1 = root_view.clone();
@@ -1351,7 +1398,7 @@ async fn test_write_index_merge_op_propagates_only_identical_parent_watermarks()
 
 #[tokio::test]
 async fn test_unknown_cursor_version_falls_back_to_full_scan_and_evicts_past_limit() {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0x11, "commit C1");
 
@@ -1368,7 +1415,7 @@ async fn test_unknown_cursor_version_falls_back_to_full_scan_and_evicts_past_lim
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url.clone(),
         repo_id: "repo-cursor-ver".to_string(),
         project_id: Some("proj-cursor-ver".to_string()),
@@ -1388,15 +1435,17 @@ async fn test_unknown_cursor_version_falls_back_to_full_scan_and_evicts_past_lim
         None,
     )
     .unwrap();
-    let index_store = CommitCloudIndexStore::init(&settings, &index_dir).unwrap();
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let index_store = JjServerIndexStore::init(&settings, &index_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
-    let op1_id = jj_lib::op_store::OperationId::from_bytes(&[0x01; cc_common::OPERATION_ID_LENGTH]);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
+    let op1_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0x01; jj_server_common::OPERATION_ID_LENGTH]);
     let root_view = jj_lib::op_store::View::make_root(root_commit_id);
     let root_op_data = jj_lib::op_store::Operation {
         view_id: root_view_id.clone(),
@@ -1455,7 +1504,7 @@ async fn test_unknown_cursor_version_falls_back_to_full_scan_and_evicts_past_lim
 
 #[tokio::test]
 async fn test_anchor_prefers_missing_sibling_over_already_indexed_local_commit() {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0x11, "commit C1");
     let (c_sibling_id, c_sibling_proto) =
@@ -1476,7 +1525,7 @@ async fn test_anchor_prefers_missing_sibling_over_already_indexed_local_commit()
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url,
         repo_id: "repo-anchor-missing".to_string(),
         project_id: Some("proj-anchor-missing".to_string()),
@@ -1489,18 +1538,21 @@ async fn test_anchor_prefers_missing_sibling_over_already_indexed_local_commit()
         None,
     )
     .unwrap();
-    let index_store = CommitCloudIndexStore::init(&settings, &index_dir).unwrap();
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let index_store = JjServerIndexStore::init(&settings, &index_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
-    let op1_id = jj_lib::op_store::OperationId::from_bytes(&[0x41; cc_common::OPERATION_ID_LENGTH]);
-    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0x41; cc_common::VIEW_ID_LENGTH]);
-    let op2_id = jj_lib::op_store::OperationId::from_bytes(&[0x42; cc_common::OPERATION_ID_LENGTH]);
-    let view2_id = jj_lib::op_store::ViewId::from_bytes(&[0x42; cc_common::VIEW_ID_LENGTH]);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
+    let op1_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0x41; jj_server_common::OPERATION_ID_LENGTH]);
+    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0x41; jj_server_common::VIEW_ID_LENGTH]);
+    let op2_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0x42; jj_server_common::OPERATION_ID_LENGTH]);
+    let view2_id = jj_lib::op_store::ViewId::from_bytes(&[0x42; jj_server_common::VIEW_ID_LENGTH]);
 
     let root_view = jj_lib::op_store::View::make_root(root_commit_id);
     let mut view1 = root_view.clone();
@@ -1625,7 +1677,7 @@ async fn test_anchor_prefers_missing_sibling_over_already_indexed_local_commit()
 
 #[tokio::test]
 async fn test_no_missing_ids_incremental_sync_preserves_non_view_prev_anchor() {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0x71, "commit C1");
     let (c_sibling_id, c_sibling_proto) =
@@ -1653,7 +1705,7 @@ async fn test_no_missing_ids_incremental_sync_preserves_non_view_prev_anchor() {
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url,
         repo_id: "repo-preserve-anchor".to_string(),
         project_id: Some("proj-preserve-anchor".to_string()),
@@ -1666,16 +1718,18 @@ async fn test_no_missing_ids_incremental_sync_preserves_non_view_prev_anchor() {
         None,
     )
     .unwrap();
-    let index_store = CommitCloudIndexStore::init(&settings, &index_dir).unwrap();
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let index_store = JjServerIndexStore::init(&settings, &index_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
-    let op1_id = jj_lib::op_store::OperationId::from_bytes(&[0x71; cc_common::OPERATION_ID_LENGTH]);
-    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0x71; cc_common::VIEW_ID_LENGTH]);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
+    let op1_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0x71; jj_server_common::OPERATION_ID_LENGTH]);
+    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0x71; jj_server_common::VIEW_ID_LENGTH]);
 
     let root_view = jj_lib::op_store::View::make_root(root_commit_id);
     let mut view1 = root_view.clone();
@@ -1781,7 +1835,7 @@ fn test_save_op_watermark_serializes_with_cross_process_file_lock() {
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: "http://127.0.0.1:1".to_string(),
         repo_id: "repo-lock".to_string(),
         project_id: Some("proj-lock".to_string()),
@@ -1794,10 +1848,10 @@ fn test_save_op_watermark_serializes_with_cross_process_file_lock() {
         None,
     )
     .unwrap();
-    let _store_a = CommitCloudIndexStore::init(&settings, &index_dir).unwrap();
-    let store_b = CommitCloudIndexStore::load(&settings, &index_dir).unwrap();
+    let _store_a = JjServerIndexStore::init(&settings, &index_dir).unwrap();
+    let store_b = JjServerIndexStore::load(&settings, &index_dir).unwrap();
 
-    // Hold `cc_sync_cursor.lock` as if another process is mid read-modify-write.
+    // Hold `jj_server_sync_cursor.lock` as if another process is mid read-modify-write.
     let held_lock = FileLock::lock(index_dir.join(SYNC_CURSOR_LOCK_FILENAME)).unwrap();
 
     let wm_a = OpSyncWatermark {
@@ -1823,7 +1877,7 @@ fn test_save_op_watermark_serializes_with_cross_process_file_lock() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     assert!(
         !index_dir.join(SYNC_CURSOR_FILENAME).exists(),
-        "save_op_watermark must block while cc_sync_cursor.lock is held"
+        "save_op_watermark must block while jj_server_sync_cursor.lock is held"
     );
 
     // Process A finishes writing `wm_a` before releasing the lock.
@@ -1856,7 +1910,7 @@ fn test_save_op_watermark_serializes_with_cross_process_file_lock() {
 
 #[tokio::test]
 async fn test_fetch_missing_commits_deduplicates_frontier() {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0x55, "commit C1");
 
@@ -1874,7 +1928,7 @@ async fn test_fetch_missing_commits_deduplicates_frontier() {
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url,
         repo_id: "repo-dedup".to_string(),
         project_id: Some("proj-dedup".to_string()),
@@ -1888,13 +1942,14 @@ async fn test_fetch_missing_commits_deduplicates_frontier() {
     )
     .unwrap();
     let default_index_store = DefaultIndexStore::init(&index_dir).unwrap();
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
     let root_view = jj_lib::op_store::View::make_root(root_commit_id);
     let root_op_data = jj_lib::op_store::Operation {
         view_id: root_view_id.clone(),
@@ -1931,12 +1986,12 @@ async fn test_fetch_missing_commits_deduplicates_frontier() {
 
 #[tokio::test]
 async fn test_index_hinted_commits_retains_probed_commits_and_skips_not_found() {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0x61, "hinted base");
     let (c2_id, c2_proto) =
         make_verified_proto_commit(std::slice::from_ref(&c1_id), 0x62, "hinted tip");
-    let missing_id = CommitId::from_bytes(&[0xee; cc_common::COMMIT_ID_LENGTH]);
+    let missing_id = CommitId::from_bytes(&[0xee; jj_server_common::COMMIT_ID_LENGTH]);
 
     let state = Arc::new(Mutex::new(DynamicListCommitsState {
         commits: HashMap::from([
@@ -1958,7 +2013,7 @@ async fn test_index_hinted_commits_retains_probed_commits_and_skips_not_found() 
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url,
         repo_id: "repo-hints".to_string(),
         project_id: Some("proj-hints".to_string()),
@@ -1971,14 +2026,15 @@ async fn test_index_hinted_commits_retains_probed_commits_and_skips_not_found() 
         None,
     )
     .unwrap();
-    let index_store = CommitCloudIndexStore::init(&settings, &index_dir).unwrap();
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let index_store = JjServerIndexStore::init(&settings, &index_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
     let root_view = jj_lib::op_store::View::make_root(root_commit_id);
     let root_op_data = jj_lib::op_store::Operation {
         view_id: root_view_id.clone(),
@@ -2039,7 +2095,7 @@ fn test_decode_segment_control_commit_segment_id_ignores_changed_path_fields() {
 
 #[tokio::test]
 async fn test_index_rebuild_invalidates_stale_sync_token_and_refetches_previously_synced_commits() {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0x81, "local C1");
     let (c_sib_id, c_sib_proto) =
@@ -2067,7 +2123,7 @@ async fn test_index_rebuild_invalidates_stale_sync_token_and_refetches_previousl
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url,
         repo_id: "repo-rebuild".to_string(),
         project_id: Some("proj-rebuild".to_string()),
@@ -2080,18 +2136,21 @@ async fn test_index_rebuild_invalidates_stale_sync_token_and_refetches_previousl
         None,
     )
     .unwrap();
-    let index_store = CommitCloudIndexStore::init(&settings, &index_dir).unwrap();
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let index_store = JjServerIndexStore::init(&settings, &index_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
-    let op1_id = jj_lib::op_store::OperationId::from_bytes(&[0x91; cc_common::OPERATION_ID_LENGTH]);
-    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0x91; cc_common::VIEW_ID_LENGTH]);
-    let op2_id = jj_lib::op_store::OperationId::from_bytes(&[0x92; cc_common::OPERATION_ID_LENGTH]);
-    let view2_id = jj_lib::op_store::ViewId::from_bytes(&[0x92; cc_common::VIEW_ID_LENGTH]);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
+    let op1_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0x91; jj_server_common::OPERATION_ID_LENGTH]);
+    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0x91; jj_server_common::VIEW_ID_LENGTH]);
+    let op2_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0x92; jj_server_common::OPERATION_ID_LENGTH]);
+    let view2_id = jj_lib::op_store::ViewId::from_bytes(&[0x92; jj_server_common::VIEW_ID_LENGTH]);
 
     let root_view = jj_lib::op_store::View::make_root(root_commit_id);
     let mut view1 = root_view.clone();
@@ -2156,12 +2215,12 @@ async fn test_index_rebuild_invalidates_stale_sync_token_and_refetches_previousl
     assert_eq!(saved_wm.sync_token_hex, hex::encode(3u64.to_be_bytes()));
 
     // 3a. Trigger an automatic index rebuild by corrupting the commit segment file on disk
-    // while leaving `cc_sync_cursor.json` intact.
+    // while leaving `jj_server_sync_cursor.json` intact.
     let seg_hex = read_op_commit_segment_id(&index_dir, op2.id()).expect("op2 segment id");
     fs::write(index_dir.join("segments").join(&seg_hex), b"corrupt").unwrap();
 
     state.lock().unwrap().recorded_since_tokens.clear();
-    let fresh_store = CommitCloudIndexStore::load(&settings, &index_dir).unwrap();
+    let fresh_store = JjServerIndexStore::load(&settings, &index_dir).unwrap();
     let rebuilt_idx2 = fresh_store.get_index_at_op(&op2, &store).await.unwrap();
     assert_eq!(
         state.lock().unwrap().recorded_since_tokens,
@@ -2174,7 +2233,7 @@ async fn test_index_rebuild_invalidates_stale_sync_token_and_refetches_previousl
     );
 
     // 3b. Trigger an external rebuild (`DefaultIndexStore::reinit()` + view-only
-    // `build_index_at_operation`) while `cc_sync_cursor.json` still holds token 3, simulating
+    // `build_index_at_operation`) while `jj_server_sync_cursor.json` still holds token 3, simulating
     // a rebuild that already ran before the next online `get_index_at_op`.
     let raw_default = DefaultIndexStore::load(&index_dir);
     raw_default.reinit().unwrap();
@@ -2196,7 +2255,7 @@ async fn test_index_rebuild_invalidates_stale_sync_token_and_refetches_previousl
     );
 
     state.lock().unwrap().recorded_since_tokens.clear();
-    let fresh_store_2 = CommitCloudIndexStore::load(&settings, &index_dir).unwrap();
+    let fresh_store_2 = JjServerIndexStore::load(&settings, &index_dir).unwrap();
     let resynced_idx2 = fresh_store_2.get_index_at_op(&op2, &store).await.unwrap();
     assert_eq!(
         state.lock().unwrap().recorded_since_tokens,
@@ -2222,7 +2281,7 @@ async fn test_index_rebuild_invalidates_stale_sync_token_and_refetches_previousl
 #[tokio::test]
 async fn test_batched_sync_persists_completed_batches_without_advancing_watermark_on_partial_failure()
  {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0xa1, "batch C1");
     let (c2_id, c2_proto) =
@@ -2266,7 +2325,7 @@ async fn test_batched_sync_persists_completed_batches_without_advancing_watermar
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url,
         repo_id: "repo-batch".to_string(),
         project_id: Some("proj-batch".to_string()),
@@ -2279,17 +2338,19 @@ async fn test_batched_sync_persists_completed_batches_without_advancing_watermar
         None,
     )
     .unwrap();
-    let index_store = CommitCloudIndexStore::init(&settings, &index_dir)
+    let index_store = JjServerIndexStore::init(&settings, &index_dir)
         .unwrap()
         .with_sync_batch_size(2);
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
-    let op1_id = jj_lib::op_store::OperationId::from_bytes(&[0xa1; cc_common::OPERATION_ID_LENGTH]);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
+    let op1_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0xa1; jj_server_common::OPERATION_ID_LENGTH]);
     let root_view = jj_lib::op_store::View::make_root(root_commit_id);
     let root_op_data = jj_lib::op_store::Operation {
         view_id: root_view_id.clone(),
@@ -2345,7 +2406,7 @@ async fn test_batched_sync_persists_completed_batches_without_advancing_watermar
     assert!(persisted_raw.as_index().has_id(&c1_id).await.unwrap());
     assert!(persisted_raw.as_index().has_id(&c2_id).await.unwrap());
 
-    // Clear the transient timeout and reload via a fresh `CommitCloudIndexStore` and cold
+    // Clear the transient timeout and reload via a fresh `JjServerIndexStore` and cold
     // `Store` (matching cross-process retry semantics where a sibling commit from the aborted
     // batch 2 is not cached in memory): already-persisted C1 and C2 must NOT be re-fetched,
     // remaining C3..C5 must be fetched and indexed, and only after the final batch completes
@@ -2353,10 +2414,10 @@ async fn test_batched_sync_persists_completed_batches_without_advancing_watermar
     faults.lock().unwrap().read_commit_statuses.clear();
     read_commit_calls.store(0, std::sync::atomic::Ordering::SeqCst);
 
-    let fresh_store = CommitCloudIndexStore::load(&settings, &index_dir)
+    let fresh_store = JjServerIndexStore::load(&settings, &index_dir)
         .unwrap()
         .with_sync_batch_size(2);
-    let retry_backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let retry_backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let retry_signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let retry_merge_options = settings.merge_options().unwrap();
     let retry_store = Store::new(Box::new(retry_backend), retry_signer, retry_merge_options);
@@ -2383,7 +2444,7 @@ async fn test_batched_sync_persists_completed_batches_without_advancing_watermar
 
 #[tokio::test]
 async fn test_get_index_at_op_falls_back_on_transient_errors_and_fails_loudly_on_auth_errors() {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0xb1, "local C1");
     let (c2_id, c2_proto) =
@@ -2406,7 +2467,7 @@ async fn test_get_index_at_op_falls_back_on_transient_errors_and_fails_loudly_on
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url,
         repo_id: "repo-fallback".to_string(),
         project_id: Some("proj-fallback".to_string()),
@@ -2419,16 +2480,18 @@ async fn test_get_index_at_op_falls_back_on_transient_errors_and_fails_loudly_on
         None,
     )
     .unwrap();
-    let index_store = CommitCloudIndexStore::init(&settings, &index_dir).unwrap();
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let index_store = JjServerIndexStore::init(&settings, &index_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
-    let op1_id = jj_lib::op_store::OperationId::from_bytes(&[0xb1; cc_common::OPERATION_ID_LENGTH]);
-    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0xb1; cc_common::VIEW_ID_LENGTH]);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
+    let op1_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0xb1; jj_server_common::OPERATION_ID_LENGTH]);
+    let view1_id = jj_lib::op_store::ViewId::from_bytes(&[0xb1; jj_server_common::VIEW_ID_LENGTH]);
 
     let root_view = jj_lib::op_store::View::make_root(root_commit_id);
     let mut view1 = root_view.clone();
@@ -2511,7 +2574,7 @@ async fn test_get_index_at_op_falls_back_on_transient_errors_and_fails_loudly_on
 
 #[tokio::test]
 async fn test_incremental_batched_sync_partial_failure_preserves_prior_watermark_token() {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0xc1, "seed C1");
     let (c2_id, c2_proto) =
@@ -2543,7 +2606,7 @@ async fn test_incremental_batched_sync_partial_failure_preserves_prior_watermark
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url,
         repo_id: "repo-incr-batch".to_string(),
         project_id: Some("proj-incr-batch".to_string()),
@@ -2556,17 +2619,19 @@ async fn test_incremental_batched_sync_partial_failure_preserves_prior_watermark
         None,
     )
     .unwrap();
-    let index_store = CommitCloudIndexStore::init(&settings, &index_dir)
+    let index_store = JjServerIndexStore::init(&settings, &index_dir)
         .unwrap()
         .with_sync_batch_size(2);
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
-    let op1_id = jj_lib::op_store::OperationId::from_bytes(&[0xc1; cc_common::OPERATION_ID_LENGTH]);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
+    let op1_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0xc1; jj_server_common::OPERATION_ID_LENGTH]);
     let root_view = jj_lib::op_store::View::make_root(root_commit_id);
     let root_op_data = jj_lib::op_store::Operation {
         view_id: root_view_id.clone(),
@@ -2644,10 +2709,10 @@ async fn test_incremental_batched_sync_partial_failure_preserves_prior_watermark
     state.lock().unwrap().recorded_since_tokens.clear();
     read_commit_calls.store(0, std::sync::atomic::Ordering::SeqCst);
 
-    let fresh_store = CommitCloudIndexStore::load(&settings, &index_dir)
+    let fresh_store = JjServerIndexStore::load(&settings, &index_dir)
         .unwrap()
         .with_sync_batch_size(2);
-    let retry_backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let retry_backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let retry_signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let retry_merge_options = settings.merge_options().unwrap();
     let retry_store = Store::new(Box::new(retry_backend), retry_signer, retry_merge_options);
@@ -2676,7 +2741,7 @@ async fn test_incremental_batched_sync_partial_failure_preserves_prior_watermark
 
 #[tokio::test]
 async fn test_incremental_sync_omitting_sync_token_preserves_child_watermark_inheritance() {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0xd1, "seed C1");
     let (c2_id, c2_proto) =
@@ -2699,7 +2764,7 @@ async fn test_incremental_sync_omitting_sync_token_preserves_child_watermark_inh
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url,
         repo_id: "repo-omit-token".to_string(),
         project_id: Some("proj-omit-token".to_string()),
@@ -2712,19 +2777,21 @@ async fn test_incremental_sync_omitting_sync_token_preserves_child_watermark_inh
         None,
     )
     .unwrap();
-    let index_store = CommitCloudIndexStore::init(&settings, &index_dir).unwrap();
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let index_store = JjServerIndexStore::init(&settings, &index_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
-    let op1_id = jj_lib::op_store::OperationId::from_bytes(&[0xd1; cc_common::OPERATION_ID_LENGTH]);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
+    let op1_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0xd1; jj_server_common::OPERATION_ID_LENGTH]);
     let op2_empty_id =
-        jj_lib::op_store::OperationId::from_bytes(&[0xd2; cc_common::OPERATION_ID_LENGTH]);
+        jj_lib::op_store::OperationId::from_bytes(&[0xd2; jj_server_common::OPERATION_ID_LENGTH]);
     let op2_delta_id =
-        jj_lib::op_store::OperationId::from_bytes(&[0xd3; cc_common::OPERATION_ID_LENGTH]);
+        jj_lib::op_store::OperationId::from_bytes(&[0xd3; jj_server_common::OPERATION_ID_LENGTH]);
     let root_view = jj_lib::op_store::View::make_root(root_commit_id);
     let root_op_data = jj_lib::op_store::Operation {
         view_id: root_view_id.clone(),
@@ -2806,7 +2873,7 @@ async fn test_incremental_sync_omitting_sync_token_preserves_child_watermark_inh
 
 #[tokio::test]
 async fn test_cursor_reset_followed_by_degraded_full_scan_clears_in_memory_watermarks() {
-    let root_commit_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+    let root_commit_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
     let (c1_id, c1_proto) =
         make_verified_proto_commit(std::slice::from_ref(&root_commit_id), 0xe1, "seed C1");
 
@@ -2824,7 +2891,7 @@ async fn test_cursor_reset_followed_by_degraded_full_scan_clears_in_memory_water
     let store_dir = dir.path().join(".jj/repo/store");
     let index_dir = dir.path().join(".jj/repo/index");
     fs::create_dir_all(&index_dir).unwrap();
-    CommitCloudConfig {
+    JjServerConfig {
         server_url: url,
         repo_id: "repo-reset-err".to_string(),
         project_id: Some("proj-reset-err".to_string()),
@@ -2837,16 +2904,19 @@ async fn test_cursor_reset_followed_by_degraded_full_scan_clears_in_memory_water
         None,
     )
     .unwrap();
-    let index_store = CommitCloudIndexStore::init(&settings, &index_dir).unwrap();
-    let backend = crate::cc_backend::CommitCloudBackend::load(&store_dir).unwrap();
+    let index_store = JjServerIndexStore::init(&settings, &index_dir).unwrap();
+    let backend = crate::backend::JjServerBackend::load(&store_dir).unwrap();
     let signer = jj_lib::signing_factory::signer_from_settings(&settings).unwrap();
     let merge_options = settings.merge_options().unwrap();
     let store = Store::new(Box::new(backend), signer, merge_options);
 
-    let root_op_id = jj_lib::op_store::OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
-    let op1_id = jj_lib::op_store::OperationId::from_bytes(&[0xe1; cc_common::OPERATION_ID_LENGTH]);
-    let op2_id = jj_lib::op_store::OperationId::from_bytes(&[0xe2; cc_common::OPERATION_ID_LENGTH]);
+    let root_op_id =
+        jj_lib::op_store::OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let root_view_id = jj_lib::op_store::ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
+    let op1_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0xe1; jj_server_common::OPERATION_ID_LENGTH]);
+    let op2_id =
+        jj_lib::op_store::OperationId::from_bytes(&[0xe2; jj_server_common::OPERATION_ID_LENGTH]);
     let root_view = jj_lib::op_store::View::make_root(root_commit_id);
     let root_op_data = jj_lib::op_store::Operation {
         view_id: root_view_id.clone(),
@@ -2907,6 +2977,6 @@ async fn test_cursor_reset_followed_by_degraded_full_scan_clears_in_memory_water
     );
     assert!(
         !index_dir.join(SYNC_CURSOR_FILENAME).exists(),
-        "writing child op after cursor reset must not resurrect cc_sync_cursor.json"
+        "writing child op after cursor reset must not resurrect jj_server_sync_cursor.json"
     );
 }

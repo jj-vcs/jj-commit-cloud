@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Deterministic content-addressed object hashing and digest verification for jj-commit-cloud.
+//! Deterministic content-addressed object hashing and digest verification for jj-server.
 //!
 //! # Authority and Crash-Safety Ordering
 //! RPC handlers validate objects and compute canonical digests before persisting to
@@ -85,7 +85,7 @@ fn encode_forward_hex(data: &[u8]) -> String {
 }
 
 fn signature_to_git(
-    sig: Option<&cc_common::backend::Signature>,
+    sig: Option<&jj_server_common::backend::Signature>,
 ) -> Result<gix::actor::Signature, String> {
     let (name, email) = match sig {
         Some(s) => (
@@ -127,7 +127,7 @@ fn signature_to_git(
 /// Fails when a tree or parent ID is not a 20-byte SHA-1 ID, or when Git cannot represent a
 /// field, such as `<`, `>`, or a newline in a signature name or email.
 pub fn serialize_canonical_git_commit(
-    commit: &cc_common::backend::Commit,
+    commit: &jj_server_common::backend::Commit,
     include_sig: bool,
 ) -> Result<Vec<u8>, String> {
     use gix::objs::WriteTo;
@@ -145,7 +145,7 @@ pub fn serialize_canonical_git_commit(
     let parents: Vec<gix::hash::ObjectId> = commit
         .parent_commit_ids
         .iter()
-        .filter(|id| id.as_slice() != cc_common::ROOT_COMMIT_ID_BYTES)
+        .filter(|id| id.as_slice() != jj_server_common::ROOT_COMMIT_ID_BYTES)
         .map(|id| sha1_object_id(id, "parent_commit_ids"))
         .collect::<Result<_, _>>()?;
 
@@ -196,7 +196,9 @@ pub fn serialize_canonical_git_commit(
 
 /// Computes a 20-byte Git commit SHA-1 digest over [`serialize_canonical_git_commit`]
 /// (or over `raw_git_commit` when preserved from a native Git import).
-pub fn compute_git_commit_hash(commit: &cc_common::backend::Commit) -> Result<Vec<u8>, String> {
+pub fn compute_git_commit_hash(
+    commit: &jj_server_common::backend::Commit,
+) -> Result<Vec<u8>, String> {
     if !commit.raw_git_commit.is_empty() {
         let hash = gix::objs::compute_hash(
             gix::hash::Kind::Sha1,
@@ -219,12 +221,13 @@ pub fn compute_git_commit_hash(commit: &cc_common::backend::Commit) -> Result<Ve
 /// On success, `commit.secure_sig.data` holds the payload that `secure_sig.sig` signs, as
 /// derived on the server (see [`derive_secure_sig_data`]).
 pub fn verify_or_compute_git_commit_hash(
-    commit: &mut cc_common::backend::Commit,
+    commit: &mut jj_server_common::backend::Commit,
 ) -> Result<Vec<u8>, String> {
-    if !commit.commit_id.is_empty() && commit.commit_id.len() != cc_common::COMMIT_ID_LENGTH {
+    if !commit.commit_id.is_empty() && commit.commit_id.len() != jj_server_common::COMMIT_ID_LENGTH
+    {
         return Err(format!(
             "commit_id must be empty or {} bytes (got {} bytes)",
-            cc_common::COMMIT_ID_LENGTH,
+            jj_server_common::COMMIT_ID_LENGTH,
             commit.commit_id.len()
         ));
     }
@@ -250,7 +253,7 @@ pub fn verify_or_compute_git_commit_hash(
                 .root_tree_id
                 .first()
                 .map(Vec::as_slice)
-                .unwrap_or(&cc_common::EMPTY_TREE_ID_BYTES);
+                .unwrap_or(&jj_server_common::EMPTY_TREE_ID_BYTES);
             if parsed.tree().as_bytes() != expected_first_tree {
                 return Err(format!(
                     "raw_git_commit tree header {} does not match commit.root_tree_id {}",
@@ -264,7 +267,7 @@ pub fn verify_or_compute_git_commit_hash(
             .parent_commit_ids
             .iter()
             .map(Vec::as_slice)
-            .filter(|id| *id != cc_common::ROOT_COMMIT_ID_BYTES)
+            .filter(|id| *id != jj_server_common::ROOT_COMMIT_ID_BYTES)
             .collect();
         let raw_parents: Vec<gix::hash::ObjectId> = parsed.parents().collect();
         if raw_parents.len() != structured_parents.len()
@@ -298,7 +301,7 @@ pub fn verify_or_compute_git_commit_hash(
 /// Validates structural `Commit` fields and canonicalizes all-empty `conflict_labels`
 /// (including legacy `[""]` and per-tree all-empty labels) to `[]`.
 pub(crate) fn validate_and_canonicalize_commit_fields(
-    commit: &mut cc_common::backend::Commit,
+    commit: &mut jj_server_common::backend::Commit,
 ) -> Result<(), String> {
     validate_commit_fields(commit)?;
     if commit.conflict_labels.iter().all(|label| label.is_empty()) {
@@ -309,11 +312,11 @@ pub(crate) fn validate_and_canonicalize_commit_fields(
 
 /// Rejects commits that jj clients cannot load or that the Git serialization would not
 /// cover exactly.
-fn validate_commit_fields(commit: &cc_common::backend::Commit) -> Result<(), String> {
-    if commit.change_id.len() != cc_common::CHANGE_ID_LENGTH {
+fn validate_commit_fields(commit: &jj_server_common::backend::Commit) -> Result<(), String> {
+    if commit.change_id.len() != jj_server_common::CHANGE_ID_LENGTH {
         return Err(format!(
             "change_id must be {} bytes (got {} bytes)",
-            cc_common::CHANGE_ID_LENGTH,
+            jj_server_common::CHANGE_ID_LENGTH,
             commit.change_id.len()
         ));
     }
@@ -349,7 +352,7 @@ fn validate_commit_fields(commit: &cc_common::backend::Commit) -> Result<(), Str
     let has_root_parent = commit
         .parent_commit_ids
         .iter()
-        .any(|id| id.as_slice() == cc_common::ROOT_COMMIT_ID_BYTES);
+        .any(|id| id.as_slice() == jj_server_common::ROOT_COMMIT_ID_BYTES);
     if has_root_parent && commit.parent_commit_ids.len() != 1 {
         return Err(
             "ROOT_COMMIT_ID may only appear as the sole entry in parent_commit_ids".to_string(),
@@ -368,14 +371,14 @@ fn validate_commit_fields(commit: &cc_common::backend::Commit) -> Result<(), Str
 fn validate_external_ids(
     external_ids: &std::collections::HashMap<String, Vec<u8>>,
 ) -> Result<(), String> {
-    cc_common::validate_external_ids(external_ids)
+    jj_server_common::validate_external_ids(external_ids)
 }
 
 /// Checks the fields that jj reads from a commit against the `raw_git_commit` message and
 /// headers, parsing them the way `jj_lib`'s `GitBackend` does. The caller has already
 /// checked the `tree` and `parent` headers.
 fn verify_raw_git_commit_metadata(
-    commit: &cc_common::backend::Commit,
+    commit: &jj_server_common::backend::Commit,
     parsed: &gix::objs::CommitRef<'_>,
     commit_id: &[u8],
 ) -> Result<(), String> {
@@ -399,7 +402,7 @@ fn verify_raw_git_commit_metadata(
         .extra_headers()
         .find("change-id")
         .and_then(jj_lib::hex_util::decode_reverse_hex)
-        .filter(|id| id.len() == cc_common::CHANGE_ID_LENGTH)
+        .filter(|id| id.len() == jj_server_common::CHANGE_ID_LENGTH)
         .unwrap_or_else(|| {
             use jj_lib::object_id::ObjectId as _;
             let jj_commit_id = jj_lib::backend::CommitId::from_bytes(commit_id);
@@ -479,7 +482,7 @@ fn verify_raw_git_commit_metadata(
 /// Compares a structured signature with a raw Git author or committer line, accepting either
 /// form of jj's `JJ_EMPTY_STRING` placeholder for empty names and emails.
 fn raw_signature_matches(
-    sig: Option<&cc_common::backend::Signature>,
+    sig: Option<&jj_server_common::backend::Signature>,
     raw: gix::actor::SignatureRef<'_>,
 ) -> bool {
     let text_matches = |structured: &str, raw: &gix::bstr::BStr| {
@@ -504,7 +507,7 @@ fn raw_signature_matches(
 /// it), or the canonical unsigned serialization. A non-empty client-supplied `data` must
 /// already equal that payload, so a signature cannot be replayed onto another commit. A
 /// `secure_sig` without a signature is dropped.
-fn derive_secure_sig_data(commit: &mut cc_common::backend::Commit) -> Result<(), String> {
+fn derive_secure_sig_data(commit: &mut jj_server_common::backend::Commit) -> Result<(), String> {
     use gix::bstr::ByteSlice as _;
 
     let client_sig = commit
@@ -569,7 +572,9 @@ pub fn verify_git_blob_hash(blob_id: &[u8], content: &[u8]) -> bool {
 /// Rejects entries that the digest could not cover exactly: missing or `ConflictId` values,
 /// object IDs that are not 20 bytes, and names that are empty, `.`, `..`, duplicated, or
 /// contain `/` or NUL.
-pub fn compute_git_tree_hash(entries: &[cc_common::backend::TreeEntry]) -> Result<Vec<u8>, String> {
+pub fn compute_git_tree_hash(
+    entries: &[jj_server_common::backend::TreeEntry],
+) -> Result<Vec<u8>, String> {
     use gix::objs::WriteTo;
 
     let mut names = std::collections::HashSet::with_capacity(entries.len());
@@ -583,7 +588,7 @@ pub fn compute_git_tree_hash(entries: &[cc_common::backend::TreeEntry]) -> Resul
             return Err(format!("duplicate tree entry name {name:?}"));
         }
         let (kind, id_bytes) = match entry.value.as_ref().and_then(|v| v.value.as_ref()) {
-            Some(cc_common::backend::tree_value::Value::File(f)) => {
+            Some(jj_server_common::backend::tree_value::Value::File(f)) => {
                 if !f.copy_id.is_empty() {
                     return Err(format!(
                         "tree entry {name:?} has a non-empty copy_id, which the Git tree digest cannot bind"
@@ -596,16 +601,16 @@ pub fn compute_git_tree_hash(entries: &[cc_common::backend::TreeEntry]) -> Resul
                 };
                 (k, &f.id[..])
             }
-            Some(cc_common::backend::tree_value::Value::TreeId(id)) => {
+            Some(jj_server_common::backend::tree_value::Value::TreeId(id)) => {
                 (gix::objs::tree::EntryKind::Tree, &id[..])
             }
-            Some(cc_common::backend::tree_value::Value::SymlinkId(id)) => {
+            Some(jj_server_common::backend::tree_value::Value::SymlinkId(id)) => {
                 (gix::objs::tree::EntryKind::Link, &id[..])
             }
-            Some(cc_common::backend::tree_value::Value::GitSubmoduleId(id)) => {
+            Some(jj_server_common::backend::tree_value::Value::GitSubmoduleId(id)) => {
                 (gix::objs::tree::EntryKind::Commit, &id[..])
             }
-            Some(cc_common::backend::tree_value::Value::ConflictId(_)) => {
+            Some(jj_server_common::backend::tree_value::Value::ConflictId(_)) => {
                 return Err(format!(
                     "tree entry {name:?} has an unsupported ConflictId value"
                 ));
@@ -636,7 +641,7 @@ pub fn compute_git_tree_hash(entries: &[cc_common::backend::TreeEntry]) -> Resul
 }
 
 /// Computes a deterministic 16-byte OperationId digest over length-prefixed, sorted fields.
-pub fn hash_operation(op: &cc_common::op_store::Operation) -> Result<Vec<u8>, String> {
+pub fn hash_operation(op: &jj_server_common::op_store::Operation) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     append_length_prefixed_bytes(&mut buf, &op.view_id);
     buf.extend_from_slice(&(op.parents.len() as u64).to_le_bytes());
@@ -679,11 +684,11 @@ pub fn hash_operation(op: &cc_common::op_store::Operation) -> Result<Vec<u8>, St
     }
     let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &buf)
         .map_err(|e| format!("SHA-1 digest computation error: {e}"))?;
-    Ok(hash.as_bytes()[..cc_common::OPERATION_ID_LENGTH].to_vec())
+    Ok(hash.as_bytes()[..jj_server_common::OPERATION_ID_LENGTH].to_vec())
 }
 
 /// Computes a deterministic 16-byte ViewId digest over length-prefixed, sorted fields.
-pub fn hash_view(view: &cc_common::op_store::View) -> Result<Vec<u8>, String> {
+pub fn hash_view(view: &jj_server_common::op_store::View) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     let mut head_ids = view.head_ids.clone();
     head_ids.sort();
@@ -700,7 +705,7 @@ pub fn hash_view(view: &cc_common::op_store::View) -> Result<Vec<u8>, String> {
         append_length_prefixed_bytes(&mut buf, v);
     }
 
-    let append_ref_target = |buf: &mut Vec<u8>, target: &cc_common::op_store::RefTarget| {
+    let append_ref_target = |buf: &mut Vec<u8>, target: &jj_server_common::op_store::RefTarget| {
         buf.extend_from_slice(&(target.removes.len() as u64).to_le_bytes());
         for term in &target.removes {
             append_length_prefixed_bytes(buf, &term.commit_id);
@@ -733,7 +738,7 @@ pub fn hash_view(view: &cc_common::op_store::View) -> Result<Vec<u8>, String> {
 
     let hash = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &buf)
         .map_err(|e| format!("SHA-1 digest computation error: {e}"))?;
-    Ok(hash.as_bytes()[..cc_common::VIEW_ID_LENGTH].to_vec())
+    Ok(hash.as_bytes()[..jj_server_common::VIEW_ID_LENGTH].to_vec())
 }
 
 #[cfg(test)]

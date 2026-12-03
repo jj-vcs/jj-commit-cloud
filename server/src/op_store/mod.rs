@@ -38,8 +38,8 @@ use std::sync::Arc;
 
 use tracing::{debug, info};
 
-use cc_common::op_store::op_store_service_server::OpStoreService;
-use cc_common::op_store::*;
+use jj_server_common::op_store::op_store_service_server::OpStoreService;
+use jj_server_common::op_store::*;
 
 use crate::auth::AuthorizedStoreFactory;
 use crate::backend::{validate_digest_len, validate_identifier};
@@ -54,12 +54,12 @@ fn validate_ref_target(
     allow_absent: bool,
 ) -> Result<(), tonic::Status> {
     for term in &target.removes {
-        validate_digest_len(&term.commit_id, cc_common::COMMIT_ID_LENGTH, field)?;
+        validate_digest_len(&term.commit_id, jj_server_common::COMMIT_ID_LENGTH, field)?;
     }
     for term in &target.adds {
-        validate_digest_len(&term.commit_id, cc_common::COMMIT_ID_LENGTH, field)?;
+        validate_digest_len(&term.commit_id, jj_server_common::COMMIT_ID_LENGTH, field)?;
     }
-    let decoded = cc_lib::cc_op_store::ref_target_from_proto(target)
+    let decoded = jj_server_lib::op_store::ref_target_from_proto(target)
         .map_err(|err| tonic::Status::invalid_argument(format!("{field}: {err}")))?;
     if !allow_absent && decoded.simplify().is_absent() {
         return Err(tonic::Status::invalid_argument(format!(
@@ -76,7 +76,7 @@ fn validate_view(view: &View) -> Result<(), tonic::Status> {
         ));
     }
     for h in &view.head_ids {
-        validate_digest_len(h, cc_common::COMMIT_ID_LENGTH, "view.head_ids")?;
+        validate_digest_len(h, jj_server_common::COMMIT_ID_LENGTH, "view.head_ids")?;
     }
     for (ws_name, cid) in &view.wc_commit_ids {
         if ws_name.is_empty() {
@@ -84,7 +84,11 @@ fn validate_view(view: &View) -> Result<(), tonic::Status> {
                 "view.wc_commit_ids key must not be empty",
             ));
         }
-        validate_digest_len(cid, cc_common::COMMIT_ID_LENGTH, "view.wc_commit_ids")?;
+        validate_digest_len(
+            cid,
+            jj_server_common::COMMIT_ID_LENGTH,
+            "view.wc_commit_ids",
+        )?;
     }
     for (name, target) in &view.local_bookmarks {
         if name.is_empty() {
@@ -120,7 +124,11 @@ fn validate_view(view: &View) -> Result<(), tonic::Status> {
 }
 
 fn validate_operation(op: &Operation) -> Result<(), tonic::Status> {
-    validate_digest_len(&op.view_id, cc_common::VIEW_ID_LENGTH, "operation.view_id")?;
+    validate_digest_len(
+        &op.view_id,
+        jj_server_common::VIEW_ID_LENGTH,
+        "operation.view_id",
+    )?;
     if op.parents.is_empty() {
         return Err(tonic::Status::invalid_argument(
             "non-root operation.parents must not be empty",
@@ -129,13 +137,17 @@ fn validate_operation(op: &Operation) -> Result<(), tonic::Status> {
     let mut seen_parents = std::collections::HashSet::with_capacity(op.parents.len());
     let mut has_root_parent = false;
     for p in &op.parents {
-        validate_digest_len(p, cc_common::OPERATION_ID_LENGTH, "operation.parents")?;
+        validate_digest_len(
+            p,
+            jj_server_common::OPERATION_ID_LENGTH,
+            "operation.parents",
+        )?;
         if !seen_parents.insert(p.as_slice()) {
             return Err(tonic::Status::invalid_argument(
                 "operation.parents must not contain duplicate parent IDs",
             ));
         }
-        if p.as_slice() == cc_common::ROOT_OPERATION_ID_BYTES {
+        if p.as_slice() == jj_server_common::ROOT_OPERATION_ID_BYTES {
             has_root_parent = true;
         }
     }
@@ -153,7 +165,7 @@ fn validate_operation(op: &Operation) -> Result<(), tonic::Status> {
     for entry in &op.commit_predecessors {
         validate_digest_len(
             &entry.commit_id,
-            cc_common::COMMIT_ID_LENGTH,
+            jj_server_common::COMMIT_ID_LENGTH,
             "commit_predecessors.commit_id",
         )?;
         if !seen_pred_keys.insert(entry.commit_id.as_slice()) {
@@ -164,7 +176,7 @@ fn validate_operation(op: &Operation) -> Result<(), tonic::Status> {
         for pred in &entry.predecessor_ids {
             validate_digest_len(
                 pred,
-                cc_common::COMMIT_ID_LENGTH,
+                jj_server_common::COMMIT_ID_LENGTH,
                 "commit_predecessors.predecessor_ids",
             )?;
         }
@@ -173,13 +185,13 @@ fn validate_operation(op: &Operation) -> Result<(), tonic::Status> {
 }
 
 #[derive(Clone)]
-pub struct CommitCloudOpStoreService {
+pub struct JjServerOpStoreService {
     authorizer: AuthorizedStoreFactory,
     metrics: ServerMetrics,
     reconcile_kill_switch: ReconcileKillSwitch,
 }
 
-impl CommitCloudOpStoreService {
+impl JjServerOpStoreService {
     pub fn new(store: Arc<CompositeStore>) -> Self {
         Self::with_metrics(store, ServerMetrics::new())
     }
@@ -226,7 +238,7 @@ impl CommitCloudOpStoreService {
 }
 
 #[tonic::async_trait]
-impl OpStoreService for CommitCloudOpStoreService {
+impl OpStoreService for JjServerOpStoreService {
     async fn read_operation(
         &self,
         request: tonic::Request<ReadOperationRequest>,
@@ -236,7 +248,7 @@ impl OpStoreService for CommitCloudOpStoreService {
         validate_identifier(&req.repo_id, "repo_id")?;
         validate_digest_len(
             &req.operation_id,
-            cc_common::OPERATION_ID_LENGTH,
+            jj_server_common::OPERATION_ID_LENGTH,
             "operation_id",
         )?;
         info!(
@@ -251,9 +263,9 @@ impl OpStoreService for CommitCloudOpStoreService {
             }));
         }
 
-        if req.operation_id == cc_common::ROOT_OPERATION_ID_BYTES {
+        if req.operation_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
             let root_op = Operation {
-                view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
                 parents: vec![],
                 metadata: Some(OperationMetadata {
                     start_time_millis: 0,
@@ -274,7 +286,7 @@ impl OpStoreService for CommitCloudOpStoreService {
         }
 
         Err(tonic::Status::not_found(format!(
-            "operation should have been present in cloud database: {} in repo: {}",
+            "operation should have been present in commit storage: {} in repo: {}",
             hex::encode(&req.operation_id),
             req.repo_id
         )))
@@ -339,7 +351,7 @@ impl OpStoreService for CommitCloudOpStoreService {
         let store = self.authorizer.authorize_read(&request);
         let req = request.into_inner();
         validate_identifier(&req.repo_id, "repo_id")?;
-        validate_digest_len(&req.view_id, cc_common::VIEW_ID_LENGTH, "view_id")?;
+        validate_digest_len(&req.view_id, jj_server_common::VIEW_ID_LENGTH, "view_id")?;
         info!(
             "Reading view: {} for repo: {}",
             hex::encode(&req.view_id),
@@ -353,9 +365,9 @@ impl OpStoreService for CommitCloudOpStoreService {
             }));
         }
 
-        if req.view_id == cc_common::ROOT_VIEW_ID_BYTES {
+        if req.view_id == jj_server_common::ROOT_VIEW_ID_BYTES {
             let root_view = View {
-                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: HashMap::new(),
                 remote_bookmarks: HashMap::new(),
@@ -367,7 +379,7 @@ impl OpStoreService for CommitCloudOpStoreService {
         }
 
         Err(tonic::Status::not_found(format!(
-            "view should have been present in cloud database: {} in repo: {}",
+            "view should have been present in commit storage: {} in repo: {}",
             hex::encode(&req.view_id),
             req.repo_id
         )))
@@ -418,16 +430,20 @@ impl OpStoreService for CommitCloudOpStoreService {
         self.reject_if_quarantined(&req.repo_id, "UpdateOpHeads")?;
         validate_digest_len(
             &req.new_op_head_id,
-            cc_common::OPERATION_ID_LENGTH,
+            jj_server_common::OPERATION_ID_LENGTH,
             "new_op_head_id",
         )?;
-        if req.new_op_head_id.as_slice() == cc_common::ROOT_OPERATION_ID_BYTES {
+        if req.new_op_head_id.as_slice() == jj_server_common::ROOT_OPERATION_ID_BYTES {
             return Err(tonic::Status::invalid_argument(
                 "new_op_head_id must not be ROOT_OPERATION_ID",
             ));
         }
         for old_id in &req.old_op_head_ids {
-            validate_digest_len(old_id, cc_common::OPERATION_ID_LENGTH, "old_op_head_ids")?;
+            validate_digest_len(
+                old_id,
+                jj_server_common::OPERATION_ID_LENGTH,
+                "old_op_head_ids",
+            )?;
         }
         info!("Update op heads for repo: {}", req.repo_id);
         let current_heads = store
@@ -467,7 +483,11 @@ impl OpStoreService for CommitCloudOpStoreService {
         store.ensure_repo_write_authorized(&req.repo_id)?;
         self.reject_if_quarantined(&req.repo_id, "PublishOperation")?;
         for old_id in &req.old_op_head_ids {
-            validate_digest_len(old_id, cc_common::OPERATION_ID_LENGTH, "old_op_head_ids")?;
+            validate_digest_len(
+                old_id,
+                jj_server_common::OPERATION_ID_LENGTH,
+                "old_op_head_ids",
+            )?;
         }
         let view = req.view.ok_or_else(|| {
             tonic::Status::invalid_argument("PublishOperationRequest must include view")

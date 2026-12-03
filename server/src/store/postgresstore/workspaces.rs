@@ -19,7 +19,7 @@
 //! NOTHING` create-only races to distinguish idempotent retries from conflicting creations
 //! without requiring `SERIALIZABLE` isolation. Keyset pagination orders by `COLLATE "C"`.
 
-use cc_common::workspace::WorkspaceState;
+use jj_server_common::workspace::WorkspaceState;
 use tokio_postgres::error::SqlState;
 
 use super::PostgresMetadataStore;
@@ -48,7 +48,7 @@ impl PostgresMetadataStore {
         let expected_op = expected_operation_id.map(|b| b.to_vec());
         let required_op_id = (require_operation_exists
             && !normalized.operation_id.is_empty()
-            && normalized.operation_id.as_slice() != cc_common::ROOT_OPERATION_ID_BYTES)
+            && normalized.operation_id.as_slice() != jj_server_common::ROOT_OPERATION_ID_BYTES)
             .then(|| normalized.operation_id.clone());
         let updated_at = current_unix_millis();
 

@@ -16,7 +16,7 @@
 //!
 //! # Authority and Crash-Safety Ordering
 //! Persists the isolated container network, volume names, and container names into
-//! `.jj-cc/<env>.json` before starting each container so `cargo xtask down` cleans up partial
+//! `.jj-server/<env>.json` before starting each container so `cargo xtask down` cleans up partial
 //! topologies. PostgreSQL, MinIO, Cloud Spanner emulator, and Cloud Storage emulator readiness
 //! probes fail fast if a backing container exits during startup.
 
@@ -50,7 +50,7 @@ pub(super) async fn up_local_containers(
     let primary_url = format!("http://127.0.0.1:{primary_port}");
     let peer_url = peer_port.map(|p| format!("http://127.0.0.1:{p}"));
 
-    let prefix = format!("jj-cc-{env_name}");
+    let prefix = format!("jj-server-{env_name}");
     let net_name = format!("{prefix}-net");
     let mut state = EnvState::new(
         env_name,
@@ -82,12 +82,12 @@ pub(super) async fn up_local_containers(
                 &net_name,
                 &[(primary_port, 8080)],
                 &[
-                    ("JJ_CC_ALLOW_UNAUTHENTICATED", "true"),
+                    ("JJ_SERVER_ALLOW_UNAUTHENTICATED", "true"),
                     ("STORE_TYPE", "memory"),
                     ("BLOB_STORE", "memory"),
                 ],
                 &[],
-                "localhost/jj-cc-server:local",
+                "localhost/jj-server:local",
                 &[],
             )?;
         }
@@ -108,14 +108,14 @@ pub(super) async fn up_local_containers(
                 &net_name,
                 &[(primary_port, 8080)],
                 &[
-                    ("JJ_CC_ALLOW_UNAUTHENTICATED", "true"),
+                    ("JJ_SERVER_ALLOW_UNAUTHENTICATED", "true"),
                     ("STORE_TYPE", "sqlite"),
                     ("BLOB_STORE", "local"),
-                    ("SQLITE_PATH", "/data/commit_cloud.db"),
+                    ("SQLITE_PATH", "/data/jj_server.db"),
                     ("BLOB_PATH", "/data/blobs"),
                 ],
                 &[(&vol, "/data")],
-                "localhost/jj-cc-server:local",
+                "localhost/jj-server:local",
                 &[],
             )?;
         }
@@ -154,7 +154,7 @@ pub(super) async fn up_local_containers(
                 &[
                     ("POSTGRES_USER", "jj"),
                     ("POSTGRES_PASSWORD", "jj"),
-                    ("POSTGRES_DB", "commit_cloud"),
+                    ("POSTGRES_DB", "jj_server"),
                 ],
                 &[(&pg_vol, "/var/lib/postgresql/data")],
                 POSTGRES_IMAGE,
@@ -184,7 +184,7 @@ pub(super) async fn up_local_containers(
             wait_for_postgres_container(rt, &pg_name, Duration::from_secs(30)).await?;
             wait_for_minio_container(rt, &minio_name, Duration::from_secs(30)).await?;
 
-            let pg_url = format!("postgres://jj:jj@{pg_name}:5432/commit_cloud?sslmode=disable");
+            let pg_url = format!("postgres://jj:jj@{pg_name}:5432/jj_server?sslmode=disable");
             let s3_ep = format!("http://{minio_name}:9000");
             let mut ports = vec![(primary_port, 8080)];
             if let Some(mp) = metrics_port {
@@ -196,7 +196,7 @@ pub(super) async fn up_local_containers(
                 &net_name,
                 &ports,
                 &[
-                    ("JJ_CC_ALLOW_UNAUTHENTICATED", "true"),
+                    ("JJ_SERVER_ALLOW_UNAUTHENTICATED", "true"),
                     ("METRICS_LISTEN", "0.0.0.0:50052"),
                     ("STORE_TYPE", "postgres"),
                     ("POSTGRES_URL", &pg_url),
@@ -211,7 +211,7 @@ pub(super) async fn up_local_containers(
                     ("S3_AUTO_CREATE_BUCKET", "true"),
                 ],
                 &[],
-                "localhost/jj-cc-server:local",
+                "localhost/jj-server:local",
                 &[],
             )?;
         }
@@ -298,13 +298,13 @@ pub(super) async fn up_local_containers(
                     &net_name,
                     &[(primary_port, 8080)],
                     &[
-                        ("JJ_CC_ALLOW_UNAUTHENTICATED", "true"),
+                        ("JJ_SERVER_ALLOW_UNAUTHENTICATED", "true"),
                         ("STORE_TYPE", "spanner"),
                         ("SPANNER_EMULATOR_HOST", &sp_grpc),
                         ("SPANNER_EMULATOR_REST_HOST", &sp_rest),
                         (
                             "SPANNER_DATABASE",
-                            "projects/local-project/instances/local-instance/databases/commit-cloud",
+                            "projects/local-project/instances/local-instance/databases/jj-server",
                         ),
                         ("SPANNER_AUTO_MIGRATE", "true"),
                         ("BLOB_STORE", "gcs"),
@@ -312,7 +312,7 @@ pub(super) async fn up_local_containers(
                         ("GCS_BUCKET", "gs://blobs-uc1"),
                     ],
                     &[],
-                    "localhost/jj-cc-server:local",
+                    "localhost/jj-server:local",
                     &[],
                 )?;
             } else {
@@ -331,13 +331,13 @@ pub(super) async fn up_local_containers(
                     &net_name,
                     &[(primary_port, 8080)],
                     &[
-                        ("JJ_CC_ALLOW_UNAUTHENTICATED", "true"),
+                        ("JJ_SERVER_ALLOW_UNAUTHENTICATED", "true"),
                         ("STORE_TYPE", "spanner"),
                         ("SPANNER_EMULATOR_HOST", &sp_grpc),
                         ("SPANNER_EMULATOR_REST_HOST", &sp_rest),
                         (
                             "SPANNER_DATABASE",
-                            "projects/local-project/instances/local-instance/databases/commit-cloud",
+                            "projects/local-project/instances/local-instance/databases/jj-server",
                         ),
                         ("SPANNER_AUTO_MIGRATE", "true"),
                         ("BLOB_STORE", "gcs"),
@@ -346,7 +346,7 @@ pub(super) async fn up_local_containers(
                         ("GCS_PEER_BUCKETS", "gs://blobs-ew1"),
                     ],
                     &[],
-                    "localhost/jj-cc-server:local",
+                    "localhost/jj-server:local",
                     &[],
                 )?;
                 run_detached_container(
@@ -355,13 +355,13 @@ pub(super) async fn up_local_containers(
                     &net_name,
                     &[(peer_port, 8080)],
                     &[
-                        ("JJ_CC_ALLOW_UNAUTHENTICATED", "true"),
+                        ("JJ_SERVER_ALLOW_UNAUTHENTICATED", "true"),
                         ("STORE_TYPE", "spanner"),
                         ("SPANNER_EMULATOR_HOST", &sp_grpc),
                         ("SPANNER_EMULATOR_REST_HOST", &sp_rest),
                         (
                             "SPANNER_DATABASE",
-                            "projects/local-project/instances/local-instance/databases/commit-cloud",
+                            "projects/local-project/instances/local-instance/databases/jj-server",
                         ),
                         ("SPANNER_AUTO_MIGRATE", "true"),
                         ("BLOB_STORE", "gcs"),
@@ -370,7 +370,7 @@ pub(super) async fn up_local_containers(
                         ("GCS_PEER_BUCKETS", "gs://blobs-uc1"),
                     ],
                     &[],
-                    "localhost/jj-cc-server:local",
+                    "localhost/jj-server:local",
                     &[],
                 )?;
             }
@@ -474,7 +474,7 @@ async fn wait_for_postgres_container(
                 "-U",
                 "jj",
                 "-d",
-                "commit_cloud",
+                "jj_server",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

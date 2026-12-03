@@ -19,14 +19,14 @@ async fn test_concurrent_op_heads_preserve_siblings_even_after_race() {
     let store = CompositeStore::in_memory();
     store.register_repo("repo-1", None).await.unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let view_id = vec![0xaa; 16];
     store
         .put_view(
             "repo-1",
             &view_id,
             &View {
-                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 wc_commit_ids: Default::default(),
                 local_bookmarks: Default::default(),
                 remote_bookmarks: Default::default(),
@@ -90,10 +90,10 @@ async fn test_update_op_heads_retry_does_not_resurrect_superseded_and_preserves_
 
     for meta in stores {
         meta.register_repo("repo-retry", None).await.unwrap();
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
         let view_id = vec![0xaa; 16];
         let view = View {
-            head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::new(),
             remote_bookmarks: HashMap::new(),
@@ -194,16 +194,16 @@ fn test_check_workspace_cas_precondition_normalizes_legacy_empty_operation_id_on
         repo_id: "repo-ws".to_string(),
         user: "alice".to_string(),
         workspace_name: "default".to_string(),
-        commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
         operation_id: Vec::new(),
-        tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
         sparse_patterns: vec![String::new()],
-        tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         conflict_labels: Vec::new(),
         sparse_patterns_set: true,
     };
     let mut normalized_retry = legacy_existing.clone();
-    normalized_retry.operation_id = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    normalized_retry.operation_id = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
 
     // Retried create (`expected_operation_id = Some(&[])`) against a legacy empty-op row
     // must succeed idempotently (`Ok(true)`) instead of raising CasConflict.
@@ -251,7 +251,7 @@ fn test_check_workspace_cas_precondition_normalizes_legacy_empty_operation_id_on
         !check_workspace_cas_precondition(
             Some(&legacy_existing),
             &different_user,
-            Some(&cc_common::ROOT_OPERATION_ID_BYTES),
+            Some(&jj_server_common::ROOT_OPERATION_ID_BYTES),
         )
         .unwrap()
     );
@@ -273,8 +273,8 @@ async fn test_composite_store_rejects_root_operation_id_as_new_op_head() {
         ),
     ];
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let op_a = vec![0x11; cc_common::OPERATION_ID_LENGTH];
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let op_a = vec![0x11; jj_server_common::OPERATION_ID_LENGTH];
     for store in stores {
         store.register_repo("repo-root-guard", None).await.unwrap();
         store
@@ -282,7 +282,7 @@ async fn test_composite_store_rejects_root_operation_id_as_new_op_head() {
                 "repo-root-guard",
                 &op_a,
                 &Operation {
-                    view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                    view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
                     parents: vec![root_op.clone()],
                     metadata: None,
                     commit_predecessors: Vec::new(),
@@ -320,13 +320,13 @@ async fn test_composite_store_rejects_root_operation_id_as_new_op_head() {
             Err(StoreError::InvalidArgument(_))
         ));
         let root_view = View {
-            head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::new(),
             remote_bookmarks: HashMap::new(),
         };
         let root_op_msg = Operation {
-            view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+            view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
             parents: vec![op_a.clone()],
             metadata: None,
             commit_predecessors: Vec::new(),
@@ -336,7 +336,7 @@ async fn test_composite_store_rejects_root_operation_id_as_new_op_head() {
             store
                 .publish_operation(
                     "repo-root-guard",
-                    &cc_common::ROOT_VIEW_ID_BYTES,
+                    &jj_server_common::ROOT_VIEW_ID_BYTES,
                     &root_view,
                     &root_op,
                     &root_op_msg,
@@ -362,10 +362,10 @@ pub(crate) async fn run_op_and_workspace_metadata_contract_tests(meta: &dyn Meta
         .await
         .unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let view_id = vec![0xaa; cc_common::VIEW_ID_LENGTH];
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let view_id = vec![0xaa; jj_server_common::VIEW_ID_LENGTH];
     let view = View {
-        head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::new(),
         remote_bookmarks: HashMap::new(),
@@ -390,9 +390,9 @@ pub(crate) async fn run_op_and_workspace_metadata_contract_tests(meta: &dyn Meta
     };
 
     // Unregistered repo returns RepoNotFound on all op-head mutations.
-    let op_a = vec![0x11; cc_common::OPERATION_ID_LENGTH];
+    let op_a = vec![0x11; jj_server_common::OPERATION_ID_LENGTH];
     let op_b = vec![0x11, 0x22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-    let op_m = vec![0x33; cc_common::OPERATION_ID_LENGTH];
+    let op_m = vec![0x33; jj_server_common::OPERATION_ID_LENGTH];
     let op_a_msg = make_op(vec![root_op.clone()], "op_a");
     let op_b_msg = make_op(vec![root_op.clone()], "op_b");
     let op_m_msg = make_op(vec![op_a.clone(), op_b.clone()], "op_m");
@@ -451,7 +451,7 @@ pub(crate) async fn run_op_and_workspace_metadata_contract_tests(meta: &dyn Meta
     );
 
     // Operation prefix resolution: ambiguous (`11`) vs single (`1122`).
-    let (min_11, max_11) = hex_prefix_byte_bounds("11", cc_common::OPERATION_ID_LENGTH)
+    let (min_11, max_11) = hex_prefix_byte_bounds("11", jj_server_common::OPERATION_ID_LENGTH)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -461,9 +461,10 @@ pub(crate) async fn run_op_and_workspace_metadata_contract_tests(meta: &dyn Meta
             .len(),
         2
     );
-    let (min_1122, max_1122) = hex_prefix_byte_bounds("1122", cc_common::OPERATION_ID_LENGTH)
-        .unwrap()
-        .unwrap();
+    let (min_1122, max_1122) =
+        hex_prefix_byte_bounds("1122", jj_server_common::OPERATION_ID_LENGTH)
+            .unwrap()
+            .unwrap();
     assert_eq!(
         meta.resolve_operation_id_prefix(&repo_id, &min_1122, &max_1122)
             .await
@@ -508,10 +509,10 @@ pub(crate) async fn run_op_and_workspace_metadata_contract_tests(meta: &dyn Meta
             repo_id: repo_id.clone(),
             user: user.to_string(),
             workspace_name: name.to_string(),
-            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
             operation_id: op_id.to_vec(),
-            tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-            tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             conflict_labels: Vec::new(),
             sparse_patterns: vec![String::new()],
             sparse_patterns_set: true,
@@ -984,10 +985,10 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
         ),
     ];
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let op_id = vec![0xab; cc_common::OPERATION_ID_LENGTH];
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let op_id = vec![0xab; jj_server_common::OPERATION_ID_LENGTH];
     let op = Operation {
-        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
         parents: vec![root_op.clone()],
         metadata: None,
         commit_predecessors: Vec::new(),
@@ -1111,13 +1112,13 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
 
         // Same-project DeleteRepository + re-register right before `publish_operation`
         // commits must reject dangling parent ops AND dangling external views atomically.
-        let view1_id = vec![0x31; cc_common::VIEW_ID_LENGTH];
-        let view2_id = vec![0x32; cc_common::VIEW_ID_LENGTH];
+        let view1_id = vec![0x31; jj_server_common::VIEW_ID_LENGTH];
+        let view2_id = vec![0x32; jj_server_common::VIEW_ID_LENGTH];
         let view_payload = View {
-            head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             ..Default::default()
         };
-        let op2_id = vec![0xac; cc_common::OPERATION_ID_LENGTH];
+        let op2_id = vec![0xac; jj_server_common::OPERATION_ID_LENGTH];
         let op2_with_parent = Operation {
             view_id: view2_id.clone(),
             parents: vec![op_id.clone()],
@@ -1302,7 +1303,7 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
             .await
             .unwrap();
         let op_root_view_with_parent = Operation {
-            view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+            view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
             parents: vec![op_id.clone()],
             metadata: None,
             commit_predecessors: Vec::new(),
@@ -1344,10 +1345,10 @@ async fn test_op_heads_tx_rejects_dangling_head_when_operation_missing_or_repo_r
             repo_id: "repo-dangling".to_string(),
             user: "alice".to_string(),
             workspace_name: "ws-race".to_string(),
-            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
             operation_id: op_id.clone(),
-            tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-            tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             conflict_labels: Vec::new(),
             sparse_patterns: vec![String::new()],
             sparse_patterns_set: true,

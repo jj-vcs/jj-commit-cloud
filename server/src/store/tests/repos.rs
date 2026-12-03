@@ -63,7 +63,7 @@ pub(crate) async fn run_repo_metadata_contract_tests(meta: &dyn MetadataStore) {
     assert_eq!(atomic_proj, proj_a);
     assert_eq!(
         atomic_heads,
-        vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()]
+        vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()]
     );
 
     // Rebinding repo_a to a different project must fail; shadowing project/repo IDs must fail.
@@ -85,10 +85,10 @@ pub(crate) async fn run_repo_metadata_contract_tests(meta: &dyn MetadataStore) {
     ));
 
     // Idempotent re-registration preserves existing op_heads.
-    let op_id = vec![0x91; cc_common::OPERATION_ID_LENGTH];
+    let op_id = vec![0x91; jj_server_common::OPERATION_ID_LENGTH];
     let op = Operation {
-        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
-        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         metadata: None,
         commit_predecessors: Vec::new(),
         commit_predecessors_set: true,
@@ -96,7 +96,7 @@ pub(crate) async fn run_repo_metadata_contract_tests(meta: &dyn MetadataStore) {
     meta.put_operation(&repo_a, &op_id, &op).await.unwrap();
     meta.update_op_heads(
         &repo_a,
-        &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         &op_id,
     )
     .await
@@ -156,17 +156,17 @@ async fn test_delete_repository_memory_and_sqlite_cascades_children_and_preserve
             .unwrap();
 
         // Shared project objects: blob, symlink, tree, commit.
-        let file_id = vec![0x11; cc_common::FILE_ID_LENGTH];
+        let file_id = vec![0x11; jj_server_common::FILE_ID_LENGTH];
         store
             .put_file("repo-a", &file_id, Bytes::from_static(b"shared payload"))
             .await
             .unwrap();
-        let sym_id = vec![0x22; cc_common::SYMLINK_ID_LENGTH];
+        let sym_id = vec![0x22; jj_server_common::SYMLINK_ID_LENGTH];
         store
             .put_symlink("repo-a", &sym_id, "../target")
             .await
             .unwrap();
-        let tree_id = vec![0x33; cc_common::TREE_ID_LENGTH];
+        let tree_id = vec![0x33; jj_server_common::TREE_ID_LENGTH];
         store
             .put_tree(
                 "repo-a",
@@ -193,11 +193,11 @@ async fn test_delete_repository_memory_and_sqlite_cascades_children_and_preserve
             )
             .await
             .unwrap();
-        let commit_id = vec![0x44; cc_common::COMMIT_ID_LENGTH];
+        let commit_id = vec![0x44; jj_server_common::COMMIT_ID_LENGTH];
         let commit = Commit {
             commit_id: commit_id.clone(),
-            change_id: vec![0x55; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            change_id: vec![0x55; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             root_tree_id: vec![tree_id.clone()],
             description: "shared commit\n".to_string(),
             ..Default::default()
@@ -208,15 +208,15 @@ async fn test_delete_repository_memory_and_sqlite_cascades_children_and_preserve
             .unwrap();
 
         // Repo-scoped children for repo-a and repo-b.
-        let view_id = vec![0x66; cc_common::VIEW_ID_LENGTH];
+        let view_id = vec![0x66; jj_server_common::VIEW_ID_LENGTH];
         let view = View {
             head_ids: vec![commit_id.clone()],
             ..Default::default()
         };
-        let op_id = vec![0x77; cc_common::OPERATION_ID_LENGTH];
+        let op_id = vec![0x77; jj_server_common::OPERATION_ID_LENGTH];
         let op = Operation {
             view_id: view_id.clone(),
-            parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
             ..Default::default()
         };
         for repo in ["repo-a", "repo-b"] {
@@ -227,7 +227,7 @@ async fn test_delete_repository_memory_and_sqlite_cascades_children_and_preserve
                     &view,
                     &op_id,
                     &op,
-                    &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                    &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 )
                 .await
                 .unwrap();
@@ -374,7 +374,7 @@ async fn test_delete_repository_memory_and_sqlite_cascades_children_and_preserve
             .unwrap();
         assert_eq!(
             store.get_op_heads("repo-a").await.unwrap(),
-            vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()]
+            vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()]
         );
         assert!(store.get_view("repo-a", &view_id).await.unwrap().is_none());
         assert!(
@@ -451,10 +451,10 @@ async fn test_delete_repository_memory_and_sqlite_cascades_children_and_preserve
             repo_id: "repo-a".to_string(),
             user: "alice@example.com".to_string(),
             workspace_name: "default".to_string(),
-            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-            operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
-            tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-            tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             conflict_labels: Vec::new(),
             sparse_patterns: vec![String::new()],
             sparse_patterns_set: true,
@@ -504,10 +504,10 @@ async fn test_multi_replica_re_registration_has_zero_stale_window_across_project
             .unwrap();
 
         // Write proj-a objects through repo-1 and warm replica_b with reads on repo-1.
-        let file_a = vec![0x11; cc_common::FILE_ID_LENGTH];
-        let sym_a = vec![0x22; cc_common::SYMLINK_ID_LENGTH];
-        let tree_a = vec![0x33; cc_common::TREE_ID_LENGTH];
-        let commit_a = vec![0x44; cc_common::COMMIT_ID_LENGTH];
+        let file_a = vec![0x11; jj_server_common::FILE_ID_LENGTH];
+        let sym_a = vec![0x22; jj_server_common::SYMLINK_ID_LENGTH];
+        let tree_a = vec![0x33; jj_server_common::TREE_ID_LENGTH];
+        let commit_a = vec![0x44; jj_server_common::COMMIT_ID_LENGTH];
         replica_a
             .put_file("repo-1", &file_a, Bytes::from_static(b"proj-a secret"))
             .await
@@ -540,8 +540,8 @@ async fn test_multi_replica_re_registration_has_zero_stale_window_across_project
                 &commit_a,
                 &Commit {
                     commit_id: commit_a.clone(),
-                    change_id: vec![0x55; cc_common::CHANGE_ID_LENGTH],
-                    parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                    change_id: vec![0x55; jj_server_common::CHANGE_ID_LENGTH],
+                    parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                     root_tree_id: vec![tree_a.clone()],
                     description: "proj-a commit\n".to_string(),
                     ..Default::default()
@@ -631,7 +631,7 @@ async fn test_multi_replica_re_registration_has_zero_stale_window_across_project
         );
 
         // Writes via repo-1 on Replica B route strictly to proj-b, never proj-a.
-        let file_b = vec![0x99; cc_common::FILE_ID_LENGTH];
+        let file_b = vec![0x99; jj_server_common::FILE_ID_LENGTH];
         replica_b
             .put_file("repo-1", &file_b, Bytes::from_static(b"proj-b data"))
             .await
@@ -654,7 +654,7 @@ async fn test_multi_replica_re_registration_has_zero_stale_window_across_project
         );
 
         // Replica B cannot persist a view referencing proj-a's commit into repo-1 (proj-b).
-        let view_id = vec![0x66; cc_common::VIEW_ID_LENGTH];
+        let view_id = vec![0x66; jj_server_common::VIEW_ID_LENGTH];
         let cross_view = View {
             head_ids: vec![commit_a],
             ..Default::default()
@@ -708,13 +708,13 @@ async fn test_project_checked_writes_reject_stale_project_atomically_on_memory_a
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-        let view_id = vec![0xaa; cc_common::VIEW_ID_LENGTH];
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let view_id = vec![0xaa; jj_server_common::VIEW_ID_LENGTH];
         let view = View {
-            head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             ..Default::default()
         };
-        let op_id = vec![0xbb; cc_common::OPERATION_ID_LENGTH];
+        let op_id = vec![0xbb; jj_server_common::OPERATION_ID_LENGTH];
         let op = Operation {
             view_id: view_id.clone(),
             parents: vec![root_op.clone()],
@@ -725,10 +725,10 @@ async fn test_project_checked_writes_reject_stale_project_atomically_on_memory_a
             repo_id: "repo-1".to_string(),
             user: "alice@example.com".to_string(),
             workspace_name: "default".to_string(),
-            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
             operation_id: root_op.clone(),
-            tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-            tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             conflict_labels: Vec::new(),
             sparse_patterns: vec![String::new()],
             sparse_patterns_set: true,
@@ -850,7 +850,7 @@ async fn test_project_checked_writes_reject_stale_project_atomically_on_memory_a
             .unwrap();
         assert_eq!(heads, vec![op_id.clone()]);
 
-        let op2_id = vec![0xcc; cc_common::OPERATION_ID_LENGTH];
+        let op2_id = vec![0xcc; jj_server_common::OPERATION_ID_LENGTH];
         let op2 = Operation {
             view_id: view_id.clone(),
             parents: vec![op_id.clone()],
@@ -871,7 +871,7 @@ async fn test_project_checked_writes_reject_stale_project_atomically_on_memory_a
             .unwrap();
         assert_eq!(heads2, vec![op2_id.clone()]);
 
-        let op3_id = vec![0xdd; cc_common::OPERATION_ID_LENGTH];
+        let op3_id = vec![0xdd; jj_server_common::OPERATION_ID_LENGTH];
         let op3 = Operation {
             view_id: view_id.clone(),
             parents: vec![op2_id.clone()],

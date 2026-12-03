@@ -15,12 +15,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use cc_common::backend::Commit as ProtoCommit;
-use cc_common::op_store::{
-    Operation as ProtoOperation, RefTarget, RefTargetTerm, View as ProtoView,
-};
 use jj_lib::op_store::{OpStore, OperationId};
 use jj_lib::operation::Operation as JjOperation;
+use jj_server_common::backend::Commit as ProtoCommit;
+use jj_server_common::op_store::{
+    Operation as ProtoOperation, RefTarget, RefTargetTerm, View as ProtoView,
+};
 
 use super::super::errors::{
     ReconcileError, is_transient_reconcile_error, is_transient_store_error,
@@ -209,14 +209,14 @@ impl MetadataStore for CountingMetadataStore {
         &self,
         project_id: &str,
         tree_id: &[u8],
-    ) -> crate::store::StoreResult<Option<Vec<cc_common::backend::TreeEntry>>> {
+    ) -> crate::store::StoreResult<Option<Vec<jj_server_common::backend::TreeEntry>>> {
         self.inner.get_tree(project_id, tree_id).await
     }
     async fn put_tree(
         &self,
         project_id: &str,
         tree_id: &[u8],
-        entries: &[cc_common::backend::TreeEntry],
+        entries: &[jj_server_common::backend::TreeEntry],
     ) -> crate::store::StoreResult<()> {
         self.inner.put_tree(project_id, tree_id, entries).await
     }
@@ -469,12 +469,12 @@ impl MetadataStore for CountingMetadataStore {
         &self,
         repo_id: &str,
         workspace_name: &str,
-    ) -> crate::store::StoreResult<Option<cc_common::workspace::WorkspaceState>> {
+    ) -> crate::store::StoreResult<Option<jj_server_common::workspace::WorkspaceState>> {
         self.inner.get_workspace(repo_id, workspace_name).await
     }
     async fn put_workspace_cas(
         &self,
-        workspace: &cc_common::workspace::WorkspaceState,
+        workspace: &jj_server_common::workspace::WorkspaceState,
         expected_operation_id: Option<&[u8]>,
     ) -> crate::store::StoreResult<()> {
         self.inner
@@ -484,7 +484,7 @@ impl MetadataStore for CountingMetadataStore {
     async fn put_workspace_cas_for_project(
         &self,
         expected_project_id: &str,
-        workspace: &cc_common::workspace::WorkspaceState,
+        workspace: &jj_server_common::workspace::WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
     ) -> crate::store::StoreResult<()> {
@@ -500,7 +500,7 @@ impl MetadataStore for CountingMetadataStore {
     async fn list_workspaces(
         &self,
         repo_id: &str,
-    ) -> crate::store::StoreResult<Vec<cc_common::workspace::WorkspaceState>> {
+    ) -> crate::store::StoreResult<Vec<jj_server_common::workspace::WorkspaceState>> {
         self.inner.list_workspaces(repo_id).await
     }
     async fn delete_workspace(
@@ -523,15 +523,15 @@ async fn test_reconcile_prioritizes_newly_added_heads_over_many_unchanged_heads(
         .await
         .unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let c_a0 = vec![0xa0; 20];
     let c_a1 = vec![0xa1; 20];
     let c_b0 = vec![0xb0; 20];
     let c_b1 = vec![0xb1; 20];
     for (cid, parent) in [
-        (&c_a0, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        (&c_a0, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
         (&c_a1, c_a0.clone()),
-        (&c_b0, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        (&c_b0, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
         (&c_b1, c_b0.clone()),
     ] {
         setup_store
@@ -556,7 +556,11 @@ async fn test_reconcile_prioritizes_newly_added_heads_over_many_unchanged_heads(
             .put_commit(
                 project_id,
                 &cid,
-                &make_test_proto_commit(&cid, 0x55, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+                &make_test_proto_commit(
+                    &cid,
+                    0x55,
+                    jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                ),
                 1,
             )
             .await
@@ -683,14 +687,14 @@ async fn test_reconcile_prunes_interior_ancestor_ref_when_descendant_head_is_unc
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
         let c0 = vec![0x90; 20];
         let c1 = vec![0x91; 20];
         let c_side = vec![0x92; 20];
         for (cid, parent) in [
-            (&c0, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+            (&c0, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
             (&c1, c0.clone()),
-            (&c_side, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+            (&c_side, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
         ] {
             store
                 .put_commit(
@@ -709,11 +713,11 @@ async fn test_reconcile_prunes_interior_ancestor_ref_when_descendant_head_is_unc
             vec![root_op.clone()],
             "base c1",
             vec![
-                cc_common::op_store::CommitPredecessors {
+                jj_server_common::op_store::CommitPredecessors {
                     commit_id: c0.clone(),
                     predecessor_ids: vec![],
                 },
-                cc_common::op_store::CommitPredecessors {
+                jj_server_common::op_store::CommitPredecessors {
                     commit_id: c1.clone(),
                     predecessor_ids: vec![],
                 },
@@ -811,7 +815,7 @@ async fn test_reconcile_fails_closed_above_divergent_op_head_cap() {
     let repo_id = "repo-op-head-cap";
     store.register_repo(repo_id, None).await.unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let mut head_ids = Vec::with_capacity(MAX_DIVERGENT_OP_HEADS + 1);
     for i in 0..=MAX_DIVERGENT_OP_HEADS {
         let mut cid = vec![0u8; 20];
@@ -821,7 +825,11 @@ async fn test_reconcile_fails_closed_above_divergent_op_head_cap() {
             .put_commit(
                 repo_id,
                 &cid,
-                &make_test_proto_commit(&cid, 0xc0, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+                &make_test_proto_commit(
+                    &cid,
+                    0xc0,
+                    jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                ),
             )
             .await
             .unwrap();
@@ -885,8 +893,8 @@ async fn test_reconcile_commit_walk_budget_exceeded_defers_and_missing_commit_er
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-        let mut prev = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let mut prev = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
         for i in 0..(MAX_COMMIT_WALK_VISITED + 8) {
             let mut cid = vec![0u8; 20];
             cid[0] = 0x77;
@@ -908,7 +916,11 @@ async fn test_reconcile_commit_walk_budget_exceeded_defers_and_missing_commit_er
             .put_commit(
                 project_id,
                 &c_side,
-                &make_test_proto_commit(&c_side, 0x78, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+                &make_test_proto_commit(
+                    &c_side,
+                    0x78,
+                    jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                ),
             )
             .await
             .unwrap();
@@ -926,7 +938,7 @@ async fn test_reconcile_commit_walk_budget_exceeded_defers_and_missing_commit_er
         let op_a = put_view_and_op(
             &store,
             repo_id,
-            vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             vec![base_op.clone()],
             "abandon deep chain",
             vec![],
@@ -982,7 +994,7 @@ async fn test_reconcile_commit_walk_budget_exceeded_defers_and_missing_commit_er
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
         let c_missing = vec![0xd0; 20];
         let c_a = vec![0xd1; 20];
         let c_b = vec![0xd2; 20];
@@ -999,7 +1011,11 @@ async fn test_reconcile_commit_walk_budget_exceeded_defers_and_missing_commit_er
             .put_commit(
                 project_id,
                 &c_b,
-                &make_test_proto_commit(&c_b, 0xd2, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+                &make_test_proto_commit(
+                    &c_b,
+                    0xd2,
+                    jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                ),
                 1,
             )
             .await
@@ -1066,8 +1082,8 @@ async fn test_reconcile_enforces_per_walk_and_aggregate_index_visit_budgets() {
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-        let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
 
         let c_a = vec![0xe1; 20];
         inner
@@ -1116,7 +1132,7 @@ async fn test_reconcile_enforces_per_walk_and_aggregate_index_visit_budgets() {
             "branch B adds deep chain",
             branch_b_commits
                 .into_iter()
-                .map(|cid| cc_common::op_store::CommitPredecessors {
+                .map(|cid| jj_server_common::op_store::CommitPredecessors {
                     commit_id: cid,
                     predecessor_ids: Vec::new(),
                 })
@@ -1207,8 +1223,8 @@ async fn test_reconcile_enforces_per_walk_and_aggregate_index_visit_budgets() {
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-        let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
         let c_a0 = vec![0xf1; 20];
         let c_b0 = vec![0xf2; 20];
         for (cid, tag) in [(&c_a0, 0xf1u8), (&c_b0, 0xf2u8)] {
@@ -1266,11 +1282,11 @@ async fn test_reconcile_enforces_per_walk_and_aggregate_index_visit_budgets() {
                 vec![prev_a_op],
                 &format!("branch A step {step}"),
                 vec![
-                    cc_common::op_store::CommitPredecessors {
+                    jj_server_common::op_store::CommitPredecessors {
                         commit_id: mid,
                         predecessor_ids: Vec::new(),
                     },
-                    cc_common::op_store::CommitPredecessors {
+                    jj_server_common::op_store::CommitPredecessors {
                         commit_id: tip.clone(),
                         predecessor_ids: Vec::new(),
                     },
@@ -1430,8 +1446,8 @@ async fn test_reconcile_skewed_timestamp_op_diamonds_stay_linear_and_guard_load_
                 .await
                 .unwrap();
 
-            let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-            let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+            let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+            let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
             let c_base = vec![0x10; 20];
             let c_a = vec![0x11; 20];
             let c_b = vec![0x12; 20];
@@ -1455,7 +1471,7 @@ async fn test_reconcile_skewed_timestamp_op_diamonds_stay_linear_and_guard_load_
                  parents: Vec<Vec<u8>>,
                  desc: String,
                  ts_millis: i64,
-                 preds: Vec<cc_common::op_store::CommitPredecessors>| {
+                 preds: Vec<jj_server_common::op_store::CommitPredecessors>| {
                     let store = store.clone();
                     async move {
                         let view = ProtoView {
@@ -1656,8 +1672,8 @@ async fn test_reconcile_op_walk_budget_exceeded_defers_to_client_resolution() {
         .await
         .unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
     let c_a = vec![0x31; 20];
     let c_b = vec![0x32; 20];
     for cid in [&c_a, &c_b] {
@@ -1762,8 +1778,8 @@ async fn test_reconcile_merge_op_divergence_over_deep_tail_stays_constant_reads(
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-        let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
         let c_z = vec![0x40; 20];
         let c_a = vec![0x41; 20];
         let c_x = vec![0x42; 20];
@@ -1789,7 +1805,7 @@ async fn test_reconcile_merge_op_divergence_over_deep_tail_stays_constant_reads(
              parents: Vec<Vec<u8>>,
              desc: String,
              ts_millis: i64,
-             preds: Vec<cc_common::op_store::CommitPredecessors>| {
+             preds: Vec<jj_server_common::op_store::CommitPredecessors>| {
                 let store = store.clone();
                 let repo_id = repo_id.clone();
                 async move {
@@ -2000,8 +2016,8 @@ async fn test_reconcile_crisscross_merge_over_deep_tail_stays_constant_reads() {
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-        let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
         let c_z = vec![0x50; 20];
         let c_a = vec![0x51; 20];
         let c_b = vec![0x52; 20];
@@ -2029,7 +2045,7 @@ async fn test_reconcile_crisscross_merge_over_deep_tail_stays_constant_reads() {
              parents: Vec<Vec<u8>>,
              desc: String,
              ts_millis: i64,
-             preds: Vec<cc_common::op_store::CommitPredecessors>| {
+             preds: Vec<jj_server_common::op_store::CommitPredecessors>| {
                 let store = store.clone();
                 let repo_id = repo_id.clone();
                 async move {
@@ -2232,8 +2248,8 @@ async fn test_reconcile_two_merge_frontier_lockstep_over_deep_tail_stays_constan
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-        let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
         let c_z = vec![0x60; 20];
         let c_x = vec![0x61; 20];
         let c_y = vec![0x62; 20];
@@ -2261,7 +2277,7 @@ async fn test_reconcile_two_merge_frontier_lockstep_over_deep_tail_stays_constan
              parents: Vec<Vec<u8>>,
              desc: String,
              ts_millis: i64,
-             preds: Vec<cc_common::op_store::CommitPredecessors>| {
+             preds: Vec<jj_server_common::op_store::CommitPredecessors>| {
                 let store = store.clone();
                 let repo_id = repo_id.clone();
                 async move {
@@ -2493,8 +2509,8 @@ async fn test_reconcile_wide_fanout_both_frontier_does_not_drop_inert_check() {
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-        let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
         let c_y = vec![0x70; 20];
         let c_b = vec![0x71; 20];
         let c_w1 = vec![0x72; 20];
@@ -2524,7 +2540,7 @@ async fn test_reconcile_wide_fanout_both_frontier_does_not_drop_inert_check() {
              parents: Vec<Vec<u8>>,
              desc: String,
              ts_millis: i64,
-             preds: Vec<cc_common::op_store::CommitPredecessors>| {
+             preds: Vec<jj_server_common::op_store::CommitPredecessors>| {
                 let store = store.clone();
                 let repo_id = repo_id.clone();
                 async move {
@@ -2770,8 +2786,8 @@ async fn test_reconcile_wide_fanout_both_frontier_does_not_drop_inert_check() {
         .register_repo_in_project(repo_id, Some(project_id), None)
         .await
         .unwrap();
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
     let c_y = vec![0x80; 20];
     store
         .put_commit(
@@ -2908,8 +2924,8 @@ async fn test_collect_exclusive_ops_binary_merge_tree_over_128_marks_stops_under
         .await
         .unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
     let c_y = vec![0x81; 20];
     store
         .put_commit(
@@ -3232,8 +3248,8 @@ fn test_concurrent_sqlite_reconciles_do_not_deadlock_small_blocking_pool() {
                 .await
                 .unwrap();
 
-            let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-            let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+            let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+            let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
             let c1 = vec![0x10 + (idx as u8) * 2; 20];
             let c2 = vec![0x11 + (idx as u8) * 2; 20];
             store
@@ -3329,8 +3345,8 @@ async fn test_cancelled_reconcile_holds_repo_lock_and_slot_until_worker_exits() 
         .await
         .unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
     let c1 = vec![0x91; 20];
     let c2 = vec![0x92; 20];
     setup_store
@@ -3488,8 +3504,8 @@ async fn test_reconcile_concurrent_delete_and_reregister_other_project_fails_saf
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
-    use cc_common::backend::TreeEntry;
-    use cc_common::workspace::WorkspaceState;
+    use jj_server_common::backend::TreeEntry;
+    use jj_server_common::workspace::WorkspaceState;
 
     use crate::store::{BlobRecord, CommitId as StoreCommitId, OpId, StoreResult};
 
@@ -3935,7 +3951,7 @@ async fn test_reconcile_concurrent_delete_and_reregister_other_project_fails_saf
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
         let c1 = vec![0x11; 20];
         let c2 = vec![0x22; 20];
         for cid in [&c1, &c2] {
@@ -3943,7 +3959,11 @@ async fn test_reconcile_concurrent_delete_and_reregister_other_project_fails_saf
                 .put_commit(
                     "proj-a",
                     cid,
-                    &make_test_proto_commit(cid, cid[0], cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+                    &make_test_proto_commit(
+                        cid,
+                        cid[0],
+                        jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                    ),
                 )
                 .await
                 .unwrap();
@@ -4018,8 +4038,8 @@ async fn test_reconcile_concurrent_delete_and_reregister_other_project_fails_saf
             meta.inner
                 .resolve_operation_id_prefix(
                     &repo_id,
-                    &[0x00; cc_common::OPERATION_ID_LENGTH],
-                    &[0xff; cc_common::OPERATION_ID_LENGTH],
+                    &[0x00; jj_server_common::OPERATION_ID_LENGTH],
+                    &[0xff; jj_server_common::OPERATION_ID_LENGTH],
                 )
                 .await
                 .unwrap()

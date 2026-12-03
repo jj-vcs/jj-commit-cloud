@@ -26,15 +26,15 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use cc_lib::cc_backend::{
-    apply_commit_signing, commit_from_proto, commit_to_proto, tree_entry_from_proto,
-    tree_entry_to_proto,
-};
 use futures::StreamExt as _;
 use futures::stream::{self, BoxStream};
 use jj_lib::backend::*;
 use jj_lib::object_id::ObjectId;
 use jj_lib::repo_path::{RepoPath, RepoPathBuf};
+use jj_server_lib::backend::{
+    apply_commit_signing, commit_from_proto, commit_to_proto, tree_entry_from_proto,
+    tree_entry_to_proto,
+};
 
 use crate::hash_utils::{
     compute_git_tree_hash, try_compute_git_blob_hash, verify_or_compute_git_commit_hash,
@@ -43,7 +43,7 @@ use crate::store::{CompositeStore, StoreError};
 
 fn validate_stored_commit(
     id: &CommitId,
-    proto_commit: &mut cc_common::backend::Commit,
+    proto_commit: &mut jj_server_common::backend::Commit,
 ) -> Result<(), StoreError> {
     if !proto_commit.commit_id.is_empty() && proto_commit.commit_id.as_slice() != id.as_bytes() {
         return Err(StoreError::Corruption(format!(
@@ -52,11 +52,11 @@ fn validate_stored_commit(
             hex::encode(&proto_commit.commit_id)
         )));
     }
-    if proto_commit.change_id.len() != cc_common::CHANGE_ID_LENGTH {
+    if proto_commit.change_id.len() != jj_server_common::CHANGE_ID_LENGTH {
         return Err(StoreError::Corruption(format!(
             "stored commit {} change_id must be {} bytes (got {} bytes)",
             id.hex(),
-            cc_common::CHANGE_ID_LENGTH,
+            jj_server_common::CHANGE_ID_LENGTH,
             proto_commit.change_id.len()
         )));
     }
@@ -67,11 +67,11 @@ fn validate_stored_commit(
         )));
     }
     for pid in &proto_commit.parent_commit_ids {
-        if pid.len() != cc_common::COMMIT_ID_LENGTH {
+        if pid.len() != jj_server_common::COMMIT_ID_LENGTH {
             return Err(StoreError::Corruption(format!(
                 "stored commit {} parent_commit_ids entry must be {} bytes (got {} bytes)",
                 id.hex(),
-                cc_common::COMMIT_ID_LENGTH,
+                jj_server_common::COMMIT_ID_LENGTH,
                 pid.len()
             )));
         }
@@ -80,7 +80,7 @@ fn validate_stored_commit(
         && proto_commit
             .parent_commit_ids
             .iter()
-            .any(|p| p.as_slice() == cc_common::ROOT_COMMIT_ID_BYTES)
+            .any(|p| p.as_slice() == jj_server_common::ROOT_COMMIT_ID_BYTES)
     {
         return Err(StoreError::Corruption(format!(
             "stored merge commit {} must not reference root commit as a parent",
@@ -88,11 +88,11 @@ fn validate_stored_commit(
         )));
     }
     for pred in &proto_commit.predecessors {
-        if pred.len() != cc_common::COMMIT_ID_LENGTH {
+        if pred.len() != jj_server_common::COMMIT_ID_LENGTH {
             return Err(StoreError::Corruption(format!(
                 "stored commit {} predecessors entry must be {} bytes (got {} bytes)",
                 id.hex(),
-                cc_common::COMMIT_ID_LENGTH,
+                jj_server_common::COMMIT_ID_LENGTH,
                 pred.len()
             )));
         }
@@ -105,11 +105,11 @@ fn validate_stored_commit(
         )));
     }
     for tid in &proto_commit.root_tree_id {
-        if tid.len() != cc_common::TREE_ID_LENGTH {
+        if tid.len() != jj_server_common::TREE_ID_LENGTH {
             return Err(StoreError::Corruption(format!(
                 "stored commit {} root_tree_id entry must be {} bytes (got {} bytes)",
                 id.hex(),
-                cc_common::TREE_ID_LENGTH,
+                jj_server_common::TREE_ID_LENGTH,
                 tid.len()
             )));
         }
@@ -162,9 +162,9 @@ impl ServerBackend {
             store,
             repo_id,
             project_id: OnceLock::new(),
-            root_commit_id: CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES),
-            root_change_id: ChangeId::from_bytes(&cc_common::ROOT_CHANGE_ID_BYTES),
-            empty_tree_id: TreeId::from_hex(cc_common::EMPTY_TREE_ID_HEX),
+            root_commit_id: CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES),
+            root_change_id: ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES),
+            empty_tree_id: TreeId::from_hex(jj_server_common::EMPTY_TREE_ID_HEX),
         }
     }
 
@@ -175,9 +175,9 @@ impl ServerBackend {
             store,
             repo_id,
             project_id: cell,
-            root_commit_id: CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES),
-            root_change_id: ChangeId::from_bytes(&cc_common::ROOT_CHANGE_ID_BYTES),
-            empty_tree_id: TreeId::from_hex(cc_common::EMPTY_TREE_ID_HEX),
+            root_commit_id: CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES),
+            root_change_id: ChangeId::from_bytes(&jj_server_common::ROOT_CHANGE_ID_BYTES),
+            empty_tree_id: TreeId::from_hex(jj_server_common::EMPTY_TREE_ID_HEX),
         }
     }
 
@@ -201,11 +201,11 @@ impl Backend for ServerBackend {
     }
 
     fn commit_id_length(&self) -> usize {
-        cc_common::COMMIT_ID_LENGTH
+        jj_server_common::COMMIT_ID_LENGTH
     }
 
     fn change_id_length(&self) -> usize {
-        cc_common::CHANGE_ID_LENGTH
+        jj_server_common::CHANGE_ID_LENGTH
     }
 
     fn root_commit_id(&self) -> &CommitId {
@@ -392,7 +392,7 @@ impl Backend for ServerBackend {
             && commit
                 .parents
                 .iter()
-                .any(|p| p.as_bytes() == cc_common::ROOT_COMMIT_ID_BYTES)
+                .any(|p| p.as_bytes() == jj_server_common::ROOT_COMMIT_ID_BYTES)
         {
             return Err(BackendError::Unsupported(
                 "The root commit cannot be a parent of a merge commit".to_string(),

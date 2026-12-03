@@ -2,17 +2,17 @@
 
 ## Summary
 
-jj-commit-cloud divides storage into three scopes so unrelated codebases and agent fleets do not collide or require key migrations later. A Project holds immutable objects and sets the confidentiality boundary, a Repository owns one operation log, views, bookmarks, and sharing state, and a Workspace tracks a working-copy checkout.
+JJ Server divides commit storage into three scopes so unrelated codebases and agent fleets do not collide or require key migrations later. A Project holds immutable objects and sets the confidentiality boundary, a Repository owns one operation log, views, bookmarks, and sharing state, and a Workspace tracks a working-copy checkout.
 
 * Repositories use wide opaque IDs instead of owner-prefixed or sequential keys. Display aliases stay independent, workspace names stay repository-scoped, and workspace ownership stays mutable.
 * Every RPC taking both a repository ID and a workspace identifier verifies their binding. Planned lifecycle work adds single-owner transactions and snapshot-pinned pagination.
-* Concurrent agents run in separate Repositories inside one Project with eager indexing off (`commit-cloud.sync-project-commits = false` or `JJ_CC_SYNC_PROJECT_COMMITS=0`) to avoid *O*(*N*<sup>2</sup>) fan-out. Change IDs remain repository-scoped.
+* Concurrent agents run in separate Repositories inside one Project with eager indexing off (`jj-server.sync-project-commits = false` or `JJ_SERVER_SYNC_PROJECT_COMMITS=0`) to avoid *O*(*N*<sup>2</sup>) fan-out. Change IDs remain repository-scoped.
 * Core history never uses plain row-deletion TTLs. Planned, unvalidated lifecycle targets add pre-allocation quotas with negative caches (`FAILED_PRECONDITION`), soft-delete holds, and reachability-based GC.
 * Milestone 1 shares work across Repositories by commit ID. Repository Groups are an early additive design, and Global Bookmarks and upstream Independent Workspaces are unshipped proposals. Access control and provenance live in [Access Control](access-control.md).
 
 ## Context and Constraints
 
-A Commit Cloud cluster serves three workloads on shared storage: unrelated codebases that must stay isolated, developers switching across checkouts (laptop, remote workstation, cloud IDE), and concurrent coding agents authoring commits on one codebase without saturating one operation log.
+A JJ Server cluster serves three workloads on shared storage: unrelated codebases that must stay isolated, developers switching across checkouts (laptop, remote workstation, cloud IDE), and concurrent coding agents authoring commits on one codebase without saturating one operation log.
 
 Dropping a tier or folding identity into keys breaks later. Collapsing Repository into Workspace breaks headless views, debugging clones, and multi-machine checkouts. Omitting Project blocks multi-tenant confidentiality and forces key rewrites. Sequential per-user counters serialize automation bursts, and inferring ownership from the caller blocks cross-user collaboration.
 
@@ -28,7 +28,7 @@ A Project owns one codebase's commit graph, directory trees, symlinks, and proje
 
 A Repository belongs to one Project and owns one operation log, active operation heads, views (visible heads, bookmarks, and working-copy pointers), and the sharing boundary. Sibling Repositories share commits, trees, and blobs without copying while keeping independent bookmarks and undo history. Zero-workspace Repositories support exact-operation debugging clones, CI or browser orchestrators, and histories that outlive deleted checkouts.
 
-A Workspace belongs to one Repository and tracks a local, cloud, or virtual checkout: commit ID, last observed operation ID, multi-sided conflict trees and labels, sparse patterns, and mutable owner identity. Separating Workspaces from Repositories supports multi-machine checkouts and reserves a container for future per-workspace operation logs.
+A Workspace belongs to one Repository and tracks a local, remote, or virtual checkout: commit ID, last observed operation ID, multi-sided conflict trees and labels, sparse patterns, and mutable owner identity. Separating Workspaces from Repositories supports multi-machine checkouts and reserves a container for future per-workspace operation logs.
 
 <!--
 Diagram styling and update instructions:
@@ -50,7 +50,7 @@ flowchart TD
     RepoAg("Repos: opaque-id-a1..aN<br/>1 Private OpLog per Agent"):::repo
 
     WsK("Workspace: default<br/>owner: bob"):::ws
-    WsH("Workspaces: laptop, cloud<br/>owner: alice"):::ws
+    WsH("Workspaces: laptop, remote<br/>owner: alice"):::ws
     WsAg("Workspace: default<br/>owner: agent-i"):::ws
 
     ProjK --> RepoK --> WsK
@@ -75,7 +75,7 @@ Packing owner names or sequential counters into primary keys creates hot splits,
 
 Split ownership between client and server causes ghost workspace labels, stale alias conflicts, and diverging op-log forgets. Each lifecycle mutation (create, rename, scoped alias release, or delete-plus-forget) has one transaction owner per caller, updating only known typed index entries atomically and avoiding blind fan-out deletes. When the server owns a CLI-started mutation, the client refreshes its operation heads before the next command so read-your-writes holds.
 
-Initialization operations preserve predecessor links for `jj evolog`. Repo-wide and commit-scoped metadata, such as target branch mappings, stay outside workspace state. Listing RPCs read the registry without working-copy snapshots (`jj workspace list --ignore-working-copy`), and paginated listings pin one snapshot timestamp across pages, allowing bounded-stale reads to avoid hot tablets. Cloud-aware hooks connect `jj workspace add` and `jj workspace rename` to the registry. Separate hooks for `jj workspace forget` and `jj workspace remove` keep forgetting a workspace, removing a checkout, cloning a Repository, and deleting a Repository distinct.
+Initialization operations preserve predecessor links for `jj evolog`. Repo-wide and commit-scoped metadata, such as target branch mappings, stay outside workspace state. Listing RPCs read the registry without working-copy snapshots (`jj workspace list --ignore-working-copy`), and paginated listings pin one snapshot timestamp across pages, allowing bounded-stale reads to avoid hot tablets. Server-aware hooks connect `jj workspace add` and `jj workspace rename` to the remote registry. Separate hooks for `jj workspace forget` and `jj workspace remove` keep forgetting a workspace, removing a checkout, cloning a Repository, and deleting a Repository distinct.
 
 ### Planned Lifecycle and Garbage Collection
 
@@ -93,11 +93,11 @@ Concurrent coding agents run in separate lightweight Repositories inside one Pro
 
 Multi-workspace human checkouts share bookmarks, visible heads, and operation history safely when each workspace stays on a disjoint branch or only reads shared ancestors. Upstream jj guards `jj undo` and `jj redo` across workspaces behind `--allow-cross-workspace`, while `jj op restore` still affects sibling workspaces. Rewriting shared ancestors causes commit divergence across siblings. Marking sibling working copies immutable as a workaround can make `jj new` create unexpected empty commits, and full immutable sibling working-copy support remains an open upstream proposal.
 
-Large shared Projects disable eager cross-repository indexing in the client commit-index backend via `commit-cloud.sync-project-commits = false` or `JJ_CC_SYNC_PROJECT_COMMITS=0`. Opt-out mode indexes only visible heads and requested commit IDs on demand, avoiding *O*(*N*<sup>2</sup>) amplification across *N* peers while keeping watermark sync for smaller teams. Change IDs stay repository-scoped. Do not build a Project-wide change-ID index. Refer to landed or shared changes by commit ID or stable review ID, and treat cross-repository change-ID semantics as an open question.
+Large shared Projects disable eager cross-repository indexing in the client commit-index backend via `jj-server.sync-project-commits = false` or `JJ_SERVER_SYNC_PROJECT_COMMITS=0`. Opt-out mode indexes only visible heads and requested commit IDs on demand, avoiding *O*(*N*<sup>2</sup>) amplification across *N* peers while keeping watermark sync for smaller teams. Change IDs stay repository-scoped. Do not build a Project-wide change-ID index. Refer to landed or shared changes by commit ID or stable review ID, and treat cross-repository change-ID semantics as an open question.
 
 Cross-repository visibility layers on top of this hierarchy without changing it. Milestone 1 uses commit-ID handoff. Repository Groups are an early additive design for read-only views with no read or follow ACL of their own. Global Bookmarks and upstream Independent Workspaces remain unshipped exploratory proposals.
 
-**Concrete scenario (planned):** Five hundred agents start TTL-tagged ephemeral Repositories with opaque UUIDv4 IDs under Project webapp (`commit-cloud.sync-project-commits = false`). Agent 42 writes commit c9a1 to its own operation log and sends c9a1 to Alice. Alice's laptop checkout fetches c9a1 with zero copying while her cloud checkout stays untouched. An over-limit burst hits the separate short-TTL negative quota cache and fails with `FAILED_PRECONDITION`. After expiration, Agent 42's Repository enters soft-delete. Background GC re-verifies state and version token before purging repo-scoped rows while keeping c9a1 for Alice, aborting if restored.
+**Concrete scenario (planned):** Five hundred agents start TTL-tagged ephemeral Repositories with opaque UUIDv4 IDs under Project webapp (`jj-server.sync-project-commits = false`). Agent 42 writes commit c9a1 to its own operation log and sends c9a1 to Alice. Alice's laptop checkout fetches c9a1 with zero copying while her remote checkout stays untouched. An over-limit burst hits the separate short-TTL negative quota cache and fails with `FAILED_PRECONDITION`. After expiration, Agent 42's Repository enters soft-delete. Background GC re-verifies state and version token before purging repo-scoped rows while keeping c9a1 for Alice, aborting if restored.
 
 ### Access-Control Boundary
 
@@ -121,9 +121,9 @@ In the planned architecture (unimplemented and unvalidated), Project ACLs protec
 | Model | Mechanism | Strengths | Trade-Offs |
 | :--- | :--- | :--- | :--- |
 | **Commit-ID Handoff (Milestone 1)** | Exchange commit IDs across isolated Repositories in one Project. | Zero extra schema, zero op-log contention, zero *O*(*N*<sup>2</sup>) discovery. | Needs an orchestrator or side channel; no continuous peer discovery. |
-| **Repository Groups (Early Additive Design)** | Members publish heads; followers subscribe read-only via local aliases (no group read/follow ACL). | Zero op-log contention, clean `jj undo`, independent ACLs, zero upstream changes, bounded-stale discovery. | Commit Cloud-specific primitive; busy-group noise; cross-repo change IDs stay separate. |
+| **Repository Groups (Early Additive Design)** | Members publish heads; followers subscribe read-only via local aliases (no group read/follow ACL). | Zero op-log contention, clean `jj undo`, independent ACLs, zero upstream changes, bounded-stale discovery. | JJ Server-specific primitive; busy-group noise; cross-repo change IDs stay separate. |
 | **Global Bookmarks (Unshipped Proposal)** | Project-scoped refs updated via CAS fast-forwards (`--force` for rebases) and per-ref ACLs. | Serves small collaborative teams needing one shared integration branch. | Needs per-ref concurrency and write ACLs; unsuited for large swarms. |
-| **Upstream Independent Workspaces (Unshipped Proposal)** | Workspaces inside one Repository own separate OpLogs queried via `at_workspace(ws, revset)`. | Unified local and cloud model; workspace-scoped ACLs in one Repository. | Weakens one-OpLog-per-Repository; needs evolution, bookmark sync, and upstream work. |
+| **Upstream Independent Workspaces (Unshipped Proposal)** | Workspaces inside one Repository own separate OpLogs queried via `at_workspace(ws, revset)`. | Unified local and remote model; workspace-scoped ACLs in one Repository. | Weakens one-OpLog-per-Repository; needs evolution, bookmark sync, and upstream work. |
 
 ## Current Implementation vs. Planned Evolution
 
@@ -131,8 +131,8 @@ In the planned architecture (unimplemented and unvalidated), Project ACLs protec
 
 * **Three-tier schemas:** Spanner, PostgreSQL 17, and SQLite store Projects, Repositories keyed by `(RepoId)` with a Project index, repository-scoped Views keyed by `(RepoId, ViewId)`, and Operations. Workspaces key by `(RepoId, WorkspaceName)` with a mutable non-key `User` column, interleaved in Repositories with `ON DELETE CASCADE` on Spanner and cascading foreign keys on PostgreSQL. Display names use a non-unique index on Spanner and an unindexed column on PostgreSQL and SQLite.
 * **Registration and hard delete:** `BackendService` validates project and repository identifiers, defaults `project_id`, and allocates UUIDv4 when IDs are omitted (except when opt-in `--auth-enforce-actor-repo-suffix` is enabled, where OIDC actors must supply an explicit `<alnum>_<namespace>_<actorName>` `repo_id` as a temporary guard superseded by Repository ACLs). Repository deletion runs bounded synchronous hard deletes preserving shared Project objects: bounded child batches on Spanner, single-transaction `ON DELETE CASCADE` under a PostgreSQL advisory lock, and single `IMMEDIATE` transactions on SQLite.
-* **Workspace RPCs and CLI:** `WorkspaceService` enforces write-before-publish checks, conflict labels, empty sparse-pattern flags, `expected_operation_id` CAS, and paginated listing (count and 2 MiB caps). The working-copy adapter publishes after local commit and renames via upsert-then-delete. The CLI exposes `jj cc workspace list`, `jj cc workspace status`, and `jj cc workspace delete` without forgetting workspaces in the op log.
-* **Swarm indexing opt-out:** The client commit-index backend defaults to watermark sync and supports on-demand indexing via `commit-cloud.sync-project-commits = false` or `JJ_CC_SYNC_PROJECT_COMMITS=0` with CLI commit-ID hints.
+* **Workspace RPCs and CLI:** `WorkspaceService` enforces write-before-publish checks, conflict labels, empty sparse-pattern flags, `expected_operation_id` CAS, and paginated listing (count and 2 MiB caps). The working-copy adapter publishes after local commit and renames via upsert-then-delete. The CLI exposes `jj server workspace list`, `jj server workspace status`, and `jj server workspace delete` without forgetting workspaces in the op log.
+* **Swarm indexing opt-out:** The client commit-index backend defaults to watermark sync and supports on-demand indexing via `jj-server.sync-project-commits = false` or `JJ_SERVER_SYNC_PROJECT_COMMITS=0` with CLI commit-ID hints.
 
 ### Planned Evolution
 
@@ -140,7 +140,7 @@ In the planned architecture (unimplemented and unvalidated), Project ACLs protec
 * **Atomic workspace workflows and aliases:** Add single-owner atomic rename and delete-plus-forget, plus scoped repository aliases backed by per-entry point-lookup caches.
 * **Snapshot-pinned pagination:** Add a pinned read timestamp to workspace cursors (currently `workspace_name`) and paginated repository listings.
 * **Lifecycle, quotas, and GC (planned, unproven):** Add Repository lifecycle state, version token, and expiration columns, soft-delete holds, pre-allocation quotas with separate short-TTL negative caches returning `FAILED_PRECONDITION`, TTL-tagged ephemeral tiers, and reachability-based, version-checked background GC.
-* **CLI hooks and additive visibility:** Wire upstream `jj workspace` subcommands to the cloud registry, and add Repository Groups as an early additive design or Global Bookmarks as an unshipped proposal in additive tables.
+* **CLI hooks and additive visibility:** Wire upstream `jj workspace` subcommands to the remote registry, and add Repository Groups as an early additive design or Global Bookmarks as an unshipped proposal in additive tables.
 * **Repository Groups ACL and cascade rules:** Cascade deletes from parent groups and repositories onto membership and follow rows. Require membership in both current and proposed writer ACLs on ACL updates so admins cannot orphan a group, and keep follow mutations owner-only unless a follow ACL is designed.
 
 ## Non-Negotiable Invariants
@@ -155,7 +155,7 @@ In the planned architecture (unimplemented and unvalidated), Project ACLs protec
 * Update only known typed index entries during workspace mutations, and keep repo-wide and commit-scoped metadata out of workspace state (Planned Evolution).
 * Serve listing RPCs without working-copy snapshots, and pin one snapshot timestamp across pages once snapshot-pinned pagination lands (Planned Evolution).
 * Start long-lived Repository deletion as a soft delete, and keep quota negative caches separate from authorization caches (Planned Evolution).
-* Isolate concurrent coding agents in separate Repositories inside one Project. From Milestone 1, disable eager project-wide commit sync (`commit-cloud.sync-project-commits = false` or `JJ_CC_SYNC_PROJECT_COMMITS=0`) for large swarms.
+* Isolate concurrent coding agents in separate Repositories inside one Project. From Milestone 1, disable eager project-wide commit sync (`jj-server.sync-project-commits = false` or `JJ_SERVER_SYNC_PROJECT_COMMITS=0`) for large swarms.
 * Enforce immutable-object confidentiality at the Project boundary, and store Repository ACLs outside the jj operation log once they land, per [Access Control](access-control.md).
 
 ### DO NOT

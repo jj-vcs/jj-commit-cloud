@@ -179,12 +179,12 @@ impl OpHeadsStore for ServerOpHeadsStore {
         };
         let mut out = Vec::with_capacity(heads.len());
         for raw in heads {
-            if raw.len() != cc_common::OPERATION_ID_LENGTH {
+            if raw.len() != jj_server_common::OPERATION_ID_LENGTH {
                 return Err(OpHeadsStoreError::Read(
                     StoreError::Corruption(format!(
                         "stored op_head in repo '{}' must be {} bytes (got {} bytes)",
                         self.repo_id,
-                        cc_common::OPERATION_ID_LENGTH,
+                        jj_server_common::OPERATION_ID_LENGTH,
                         raw.len()
                     ))
                     .into(),

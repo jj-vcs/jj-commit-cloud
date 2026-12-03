@@ -16,14 +16,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cc_common::backend::backend_service_server::BackendService;
-use cc_common::backend::*;
-use cc_common::op_store::*;
-use jj_commit_cloud_server::backend::CommitCloudBackendService;
-use jj_commit_cloud_server::store::{
+use jj_server::backend::JjServerBackendService;
+use jj_server::store::{
     CompositeStore, IdPrefixResolution, MemoryBlobStore, MetadataStore, SpannerConnectConfig,
     SpannerMetadataStore, StoreError,
 };
+use jj_server_common::backend::backend_service_server::BackendService;
+use jj_server_common::backend::*;
+use jj_server_common::op_store::*;
 
 fn unique_db_id(prefix: &str) -> String {
     let max_prefix = 30 - 9; // '_' + 8 random hex chars within Spanner's 30-char DB ID limit
@@ -45,7 +45,7 @@ async fn test_spanner_metadata_store_end_to_end_entities_and_isolation() {
     };
 
     let cfg = SpannerConnectConfig {
-        database: emulator.database_uri(&unique_db_id("cc_meta_test")),
+        database: emulator.database_uri(&unique_db_id("jjs_meta_test")),
         endpoint: Some(emulator.grpc_endpoint()),
         admin_endpoint: Some(emulator.rest_endpoint().to_string()),
         auto_migrate: true,
@@ -187,7 +187,7 @@ async fn test_spanner_metadata_store_end_to_end_entities_and_isolation() {
     let c1 = Commit {
         commit_id: c1_id.clone(),
         change_id: vec![0x91; 16],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         root_tree_id: vec![tree_id.clone()],
         description: "first commit\n".to_string(),
         author: None,
@@ -252,7 +252,7 @@ async fn test_spanner_metadata_store_end_to_end_entities_and_isolation() {
             .unwrap(),
         IdPrefixResolution::SingleMatch(c1_id.clone())
     );
-    let backend = CommitCloudBackendService::new(store.clone());
+    let backend = JjServerBackendService::new(store.clone());
     let change_resp = backend
         .resolve_change_prefix(tonic::Request::new(ResolveChangePrefixRequest {
             project_id: "repo-alpha".to_string(),
@@ -292,7 +292,7 @@ async fn test_spanner_metadata_store_end_to_end_entities_and_isolation() {
     let op2_id = hex::decode("a7b20000000000000000000000000002").unwrap();
     let op = Operation {
         view_id,
-        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         metadata: None,
         commit_predecessors: vec![],
         commit_predecessors_set: false,
@@ -334,7 +334,7 @@ async fn test_spanner_concurrent_op_heads_under_fault_injection_preserves_all_si
     };
 
     let cfg = SpannerConnectConfig {
-        database: emulator.database_uri(&unique_db_id("cc_fault_test")),
+        database: emulator.database_uri(&unique_db_id("jjs_fault_test")),
         endpoint: Some(emulator.grpc_endpoint()),
         admin_endpoint: Some(emulator.rest_endpoint().to_string()),
         auto_migrate: true,
@@ -345,14 +345,14 @@ async fn test_spanner_concurrent_op_heads_under_fault_injection_preserves_all_si
     let store = Arc::new(CompositeStore::new(meta, Arc::new(MemoryBlobStore::new())));
 
     store.register_repo("race-repo", None).await.unwrap();
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let view_id = vec![0x77; 16];
     store
         .put_view(
             "race-repo",
             &view_id,
             &View {
-                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 wc_commit_ids: Default::default(),
                 local_bookmarks: Default::default(),
                 remote_bookmarks: Default::default(),
@@ -437,7 +437,7 @@ async fn test_spanner_shared_project_deduplicates_objects_and_paginates_list_com
     };
 
     let cfg = SpannerConnectConfig {
-        database: emulator.database_uri(&unique_db_id("cc_project_split")),
+        database: emulator.database_uri(&unique_db_id("jjs_project_split")),
         endpoint: Some(emulator.grpc_endpoint()),
         admin_endpoint: Some(emulator.rest_endpoint().to_string()),
         auto_migrate: true,
@@ -470,8 +470,8 @@ async fn test_spanner_shared_project_deduplicates_objects_and_paginates_list_com
         let commit = Commit {
             commit_id: cid.clone(),
             change_id: vec![idx; 16],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             description: format!("commit {idx}\n"),
             author: None,
             committer: None,
@@ -516,8 +516,8 @@ async fn test_spanner_shared_project_deduplicates_objects_and_paginates_list_com
             &Commit {
                 commit_id: c6_id.clone(),
                 change_id: vec![6; 16],
-                parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-                root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
                 description: "commit 6\n".to_string(),
                 author: None,
                 committer: None,
@@ -549,8 +549,8 @@ async fn test_spanner_shared_project_deduplicates_objects_and_paginates_list_com
                 "agent-1",
                 op_id,
                 &Operation {
-                    view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
-                    parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                    view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                    parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                     ..Default::default()
                 },
             )
@@ -558,7 +558,7 @@ async fn test_spanner_shared_project_deduplicates_objects_and_paginates_list_com
             .unwrap();
     }
     #[allow(deprecated)]
-    let ws = cc_common::workspace::WorkspaceState {
+    let ws = jj_server_common::workspace::WorkspaceState {
         repo_id: "agent-1".to_string(),
         user: "bot@example.com".to_string(),
         workspace_name: "sandbox-01".to_string(),
@@ -787,7 +787,7 @@ async fn test_spanner_large_tree_over_4000_entries_stages_and_preserves_ready_st
     };
 
     let cfg = SpannerConnectConfig {
-        database: emulator.database_uri(&unique_db_id("cc_large_tree")),
+        database: emulator.database_uri(&unique_db_id("jjs_large_tree")),
         endpoint: Some(emulator.grpc_endpoint()),
         admin_endpoint: Some(emulator.rest_endpoint().to_string()),
         auto_migrate: true,
@@ -923,7 +923,7 @@ async fn test_spanner_delete_repository_cascades_interleaved_children_and_preser
     };
 
     let cfg = SpannerConnectConfig {
-        database: emulator.database_uri(&unique_db_id("cc_del_repo")),
+        database: emulator.database_uri(&unique_db_id("jjs_del_repo")),
         endpoint: Some(emulator.grpc_endpoint()),
         admin_endpoint: Some(emulator.rest_endpoint().to_string()),
         auto_migrate: true,
@@ -992,7 +992,7 @@ async fn test_spanner_delete_repository_cascades_interleaved_children_and_preser
             &Commit {
                 commit_id: commit_id.clone(),
                 change_id: vec![0x55; 16],
-                parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 root_tree_id: vec![tree_id.clone()],
                 description: "spanner commit\n".to_string(),
                 ..Default::default()
@@ -1010,7 +1010,7 @@ async fn test_spanner_delete_repository_cascades_interleaved_children_and_preser
     let op_id = vec![0x77; 16];
     let op = Operation {
         view_id: view_id.clone(),
-        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         ..Default::default()
     };
     for repo in ["repo-del", "repo-keep"] {
@@ -1021,12 +1021,12 @@ async fn test_spanner_delete_repository_cascades_interleaved_children_and_preser
                 &view,
                 &op_id,
                 &op,
-                &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
             )
             .await
             .unwrap();
         #[allow(deprecated)]
-        let ws = cc_common::workspace::WorkspaceState {
+        let ws = jj_server_common::workspace::WorkspaceState {
             repo_id: repo.to_string(),
             user: "alice@example.com".to_string(),
             workspace_name: "default".to_string(),
@@ -1113,7 +1113,7 @@ async fn test_spanner_delete_repository_cascades_interleaved_children_and_preser
         Err(StoreError::RepoNotFound { .. })
     ));
     #[allow(deprecated)]
-    let del_ws = cc_common::workspace::WorkspaceState {
+    let del_ws = jj_server_common::workspace::WorkspaceState {
         repo_id: "repo-del".to_string(),
         user: "alice@example.com".to_string(),
         workspace_name: "default".to_string(),
@@ -1168,7 +1168,7 @@ async fn test_spanner_delete_repository_cascades_interleaved_children_and_preser
         .unwrap();
     assert_eq!(
         store.get_op_heads("repo-del").await.unwrap(),
-        vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()]
+        vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()]
     );
     assert!(
         store
@@ -1192,7 +1192,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
     };
 
     let cfg = SpannerConnectConfig {
-        database: emulator.database_uri(&unique_db_id("cc_del_batch")),
+        database: emulator.database_uri(&unique_db_id("jjs_del_batch")),
         endpoint: Some(emulator.grpc_endpoint()),
         admin_endpoint: Some(emulator.rest_endpoint().to_string()),
         auto_migrate: true,
@@ -1227,7 +1227,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
         .unwrap();
 
     // Seed shared proj-a blob, tree, and commit.
-    let file_id = vec![0x21; cc_common::FILE_ID_LENGTH];
+    let file_id = vec![0x21; jj_server_common::FILE_ID_LENGTH];
     store
         .put_file(
             "repo-batch",
@@ -1236,7 +1236,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
         )
         .await
         .unwrap();
-    let tree_id = vec![0x31; cc_common::TREE_ID_LENGTH];
+    let tree_id = vec![0x31; jj_server_common::TREE_ID_LENGTH];
     store
         .put_tree(
             "repo-batch",
@@ -1255,15 +1255,15 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
         )
         .await
         .unwrap();
-    let commit_id = vec![0x41; cc_common::COMMIT_ID_LENGTH];
+    let commit_id = vec![0x41; jj_server_common::COMMIT_ID_LENGTH];
     store
         .put_commit(
             "repo-batch",
             &commit_id,
             &Commit {
                 commit_id: commit_id.clone(),
-                change_id: vec![0x51; cc_common::CHANGE_ID_LENGTH],
-                parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                change_id: vec![0x51; jj_server_common::CHANGE_ID_LENGTH],
+                parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 root_tree_id: vec![tree_id.clone()],
                 description: "shared batch commit\n".to_string(),
                 ..Default::default()
@@ -1274,13 +1274,13 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
 
     // Seed 7 Views, 7 Operations, and 7 Workspaces on repo-batch (each spans 4+ batches of 2)
     // plus 1 operation + 1 workspace on sibling repo-keep.
-    let mut prev_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let mut prev_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let mut view_ids = Vec::new();
     let mut op_ids = Vec::new();
     for idx in 1u8..=7u8 {
-        let mut vid = vec![0x60; cc_common::VIEW_ID_LENGTH];
+        let mut vid = vec![0x60; jj_server_common::VIEW_ID_LENGTH];
         vid[15] = idx;
-        let mut oid = vec![0x70; cc_common::OPERATION_ID_LENGTH];
+        let mut oid = vec![0x70; jj_server_common::OPERATION_ID_LENGTH];
         oid[15] = idx;
         let view = View {
             head_ids: vec![commit_id.clone()],
@@ -1303,7 +1303,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
             .await
             .unwrap();
         #[allow(deprecated)]
-        let ws = cc_common::workspace::WorkspaceState {
+        let ws = jj_server_common::workspace::WorkspaceState {
             repo_id: "repo-batch".to_string(),
             user: format!("user{idx}@example.com"),
             workspace_name: format!("ws-{idx}"),
@@ -1325,7 +1325,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
     // Published=true so retrying publish_operation_for_project does not resurrect it.
     let op1_dup = Operation {
         view_id: view_ids[0].clone(),
-        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         ..Default::default()
     };
     meta.put_operation_for_project("repo-batch", "proj-a", &op_ids[0], &op1_dup, true)
@@ -1342,7 +1342,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
             },
             &op_ids[0],
             &op1_dup,
-            &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
             true,
         )
         .await
@@ -1351,8 +1351,8 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
 
     // Transactional dependency checks reject missing non-root parent ops and external views
     // when `require_dependencies_exist = true`.
-    let missing_parent_id = vec![0xee; cc_common::OPERATION_ID_LENGTH];
-    let bad_parent_op_id = vec![0xef; cc_common::OPERATION_ID_LENGTH];
+    let missing_parent_id = vec![0xee; jj_server_common::OPERATION_ID_LENGTH];
+    let bad_parent_op_id = vec![0xef; jj_server_common::OPERATION_ID_LENGTH];
     let bad_parent_err = meta
         .publish_operation_for_project(
             "repo-batch",
@@ -1381,7 +1381,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
             ..
         }
     ));
-    let missing_ext_view_id = vec![0xed; cc_common::VIEW_ID_LENGTH];
+    let missing_ext_view_id = vec![0xed; jj_server_common::VIEW_ID_LENGTH];
     let bad_view_err = meta
         .publish_operation_for_project(
             "repo-batch",
@@ -1394,7 +1394,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
             &bad_parent_op_id,
             &Operation {
                 view_id: missing_ext_view_id,
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 ..Default::default()
             },
             std::slice::from_ref(&prev_op),
@@ -1412,8 +1412,8 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
     ));
 
     // Populate sibling repo-keep.
-    let keep_view_id = vec![0x81; cc_common::VIEW_ID_LENGTH];
-    let keep_op_id = vec![0x82; cc_common::OPERATION_ID_LENGTH];
+    let keep_view_id = vec![0x81; jj_server_common::VIEW_ID_LENGTH];
+    let keep_op_id = vec![0x82; jj_server_common::OPERATION_ID_LENGTH];
     store
         .publish_operation(
             "repo-keep",
@@ -1425,10 +1425,10 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
             &keep_op_id,
             &Operation {
                 view_id: keep_view_id.clone(),
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 ..Default::default()
             },
-            &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         )
         .await
         .unwrap();
@@ -1485,7 +1485,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
         .register_repo_in_project("repo-batch", Some("proj-b"), None)
         .await
         .unwrap();
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let stale_view = View {
         head_ids: vec![commit_id.clone()],
         ..Default::default()
@@ -1496,7 +1496,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
         ..Default::default()
     };
     #[allow(deprecated)]
-    let stale_ws = cc_common::workspace::WorkspaceState {
+    let stale_ws = jj_server_common::workspace::WorkspaceState {
         repo_id: "repo-batch".to_string(),
         user: "alice@example.com".to_string(),
         workspace_name: "stale".to_string(),
@@ -1576,7 +1576,7 @@ async fn test_spanner_delete_repository_multi_batch_and_project_checked_writes_p
         })
     ));
     let missing_parent_op = Operation {
-        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
         parents: vec![op_ids[0].clone()],
         ..Default::default()
     };
@@ -1671,7 +1671,7 @@ async fn test_spanner_delete_repository_atomic_fast_path_unconditional_replaceme
     };
 
     let cfg = SpannerConnectConfig {
-        database: emulator.database_uri(&unique_db_id("cc_del_atom")),
+        database: emulator.database_uri(&unique_db_id("jjs_del_atom")),
         endpoint: Some(emulator.grpc_endpoint()),
         admin_endpoint: Some(emulator.rest_endpoint().to_string()),
         auto_migrate: true,
@@ -1694,35 +1694,35 @@ async fn test_spanner_delete_repository_atomic_fast_path_unconditional_replaceme
         .register_repo_in_project("repo-fast", Some("proj-a"), None)
         .await
         .unwrap();
-    let fast_view_id = vec![0x11; cc_common::VIEW_ID_LENGTH];
-    let fast_op_id = vec![0x12; cc_common::OPERATION_ID_LENGTH];
+    let fast_view_id = vec![0x11; jj_server_common::VIEW_ID_LENGTH];
+    let fast_op_id = vec![0x12; jj_server_common::OPERATION_ID_LENGTH];
     store
         .publish_operation(
             "repo-fast",
             &fast_view_id,
             &View {
-                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 ..Default::default()
             },
             &fast_op_id,
             &Operation {
                 view_id: fast_view_id.clone(),
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 ..Default::default()
             },
-            &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         )
         .await
         .unwrap();
     #[allow(deprecated)]
-    let fast_ws = cc_common::workspace::WorkspaceState {
+    let fast_ws = jj_server_common::workspace::WorkspaceState {
         repo_id: "repo-fast".to_string(),
         user: "alice@example.com".to_string(),
         workspace_name: "default".to_string(),
-        commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
         operation_id: fast_op_id.clone(),
-        tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-        tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         conflict_labels: Vec::new(),
         sparse_patterns: vec![String::new()],
         sparse_patterns_set: true,
@@ -1772,18 +1772,18 @@ async fn test_spanner_delete_repository_atomic_fast_path_unconditional_replaceme
                 .register_repo_in_project(repo_id, Some("proj-a"), None)
                 .await
                 .unwrap();
-            let mut prev_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+            let mut prev_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
             for idx in 1u8..=3u8 {
-                let mut vid = vec![0x30; cc_common::VIEW_ID_LENGTH];
+                let mut vid = vec![0x30; jj_server_common::VIEW_ID_LENGTH];
                 vid[15] = idx;
-                let mut oid = vec![0x40; cc_common::OPERATION_ID_LENGTH];
+                let mut oid = vec![0x40; jj_server_common::OPERATION_ID_LENGTH];
                 oid[15] = idx;
                 store
                     .publish_operation(
                         repo_id,
                         &vid,
                         &View {
-                            head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                            head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                             ..Default::default()
                         },
                         &oid,
@@ -1802,8 +1802,8 @@ async fn test_spanner_delete_repository_atomic_fast_path_unconditional_replaceme
     };
 
     seed_oversized("repo-uncond").await;
-    let new_proj_b_view = vec![0x91; cc_common::VIEW_ID_LENGTH];
-    let new_proj_b_op = vec![0x92; cc_common::OPERATION_ID_LENGTH];
+    let new_proj_b_view = vec![0x91; jj_server_common::VIEW_ID_LENGTH];
+    let new_proj_b_op = vec![0x92; jj_server_common::OPERATION_ID_LENGTH];
     let meta_for_replace = Arc::clone(&meta);
     let view_for_replace = new_proj_b_view.clone();
     let op_for_replace = new_proj_b_op.clone();
@@ -1827,16 +1827,16 @@ async fn test_spanner_delete_repository_atomic_fast_path_unconditional_replaceme
                         "proj-b",
                         &view_id,
                         &View {
-                            head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                            head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                             ..Default::default()
                         },
                         &op_id,
                         &Operation {
                             view_id: view_id.clone(),
-                            parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                            parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                             ..Default::default()
                         },
-                        &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                        &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                         true,
                     )
                     .await
@@ -1908,17 +1908,17 @@ async fn test_spanner_delete_repository_atomic_fast_path_unconditional_replaceme
     // retried `DeleteRepository` finishes draining.
     seed_oversized("repo-cap").await;
     for ws_idx in 1u8..=3u8 {
-        let mut op_id = vec![0x40; cc_common::OPERATION_ID_LENGTH];
+        let mut op_id = vec![0x40; jj_server_common::OPERATION_ID_LENGTH];
         op_id[15] = ws_idx;
         #[allow(deprecated)]
-        let ws = cc_common::workspace::WorkspaceState {
+        let ws = jj_server_common::workspace::WorkspaceState {
             repo_id: "repo-cap".to_string(),
             user: "alice@example.com".to_string(),
             workspace_name: format!("ws-{ws_idx}"),
-            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
             operation_id: op_id,
-            tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-            tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             conflict_labels: Vec::new(),
             sparse_patterns: vec![String::new()],
             sparse_patterns_set: true,
@@ -1926,12 +1926,12 @@ async fn test_spanner_delete_repository_atomic_fast_path_unconditional_replaceme
         store.put_workspace(&ws).await.unwrap();
     }
     let surviving_view = {
-        let mut vid = vec![0x30; cc_common::VIEW_ID_LENGTH];
+        let mut vid = vec![0x30; jj_server_common::VIEW_ID_LENGTH];
         vid[15] = 3;
         vid
     };
     let surviving_op = {
-        let mut oid = vec![0x40; cc_common::OPERATION_ID_LENGTH];
+        let mut oid = vec![0x40; jj_server_common::OPERATION_ID_LENGTH];
         oid[15] = 3;
         oid
     };
@@ -2014,26 +2014,26 @@ async fn test_spanner_delete_repository_atomic_fast_path_unconditional_replaceme
     ));
 
     // Live writes fail closed with RepoNotFound while tombstoned.
-    let late_view = vec![0xa1; cc_common::VIEW_ID_LENGTH];
-    let late_op = vec![0xa2; cc_common::OPERATION_ID_LENGTH];
+    let late_view = vec![0xa1; jj_server_common::VIEW_ID_LENGTH];
+    let late_op = vec![0xa2; jj_server_common::OPERATION_ID_LENGTH];
     let late_view_proto = View {
-        head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         ..Default::default()
     };
     let late_op_proto = Operation {
         view_id: late_view.clone(),
-        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         ..Default::default()
     };
     #[allow(deprecated)]
-    let late_ws = cc_common::workspace::WorkspaceState {
+    let late_ws = jj_server_common::workspace::WorkspaceState {
         repo_id: "repo-cap".to_string(),
         user: "alice@example.com".to_string(),
         workspace_name: "ws-late".to_string(),
-        commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-        operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
-        tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-        tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+        tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         conflict_labels: Vec::new(),
         sparse_patterns: vec![String::new()],
         sparse_patterns_set: true,
@@ -2104,16 +2104,18 @@ async fn test_spanner_delete_repository_atomic_fast_path_unconditional_replaceme
                                 "proj-a",
                                 &vid,
                                 &View {
-                                    head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                                    head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                                     ..Default::default()
                                 },
                                 &oid,
                                 &Operation {
                                     view_id: vid.clone(),
-                                    parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                                    parents: vec![
+                                        jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+                                    ],
                                     ..Default::default()
                                 },
-                                &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                                &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                                 true,
                             )
                             .await
@@ -2144,7 +2146,7 @@ async fn test_spanner_delete_repository_atomic_fast_path_unconditional_replaceme
         .unwrap();
     assert_eq!(
         meta.get_op_heads("repo-cap").await.unwrap(),
-        Some(vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()])
+        Some(vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()])
     );
     assert!(meta.list_workspaces("repo-cap").await.unwrap().is_empty());
     assert!(
@@ -2163,24 +2165,22 @@ async fn test_spanner_delete_repository_atomic_fast_path_unconditional_replaceme
 
 #[tokio::test]
 async fn test_spanner_sharded_commits_by_inserted_at_orders_and_paginates_across_shards() {
-    use jj_commit_cloud_server::store::spannerstore::{
-        COMMIT_INSERTED_AT_SHARDS, commit_inserted_at_shard,
-    };
+    use jj_server::store::spannerstore::{COMMIT_INSERTED_AT_SHARDS, commit_inserted_at_shard};
 
     fn make_other_commit(counter_val: &mut u32, label: &str) -> (Vec<u8>, Commit) {
         let id_num = *counter_val;
         *counter_val += 1;
-        let mut cid = vec![0u8; cc_common::COMMIT_ID_LENGTH];
+        let mut cid = vec![0u8; jj_server_common::COMMIT_ID_LENGTH];
         cid[0] = 0xee;
         cid[16..20].copy_from_slice(&id_num.to_be_bytes());
-        let mut change_id = vec![0u8; cc_common::CHANGE_ID_LENGTH];
+        let mut change_id = vec![0u8; jj_server_common::CHANGE_ID_LENGTH];
         change_id[0] = 0xee;
         change_id[12..16].copy_from_slice(&id_num.to_be_bytes());
         let commit = Commit {
             commit_id: cid.clone(),
             change_id,
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             description: format!("other project commit {label}\n"),
             ..Default::default()
         };
@@ -2197,7 +2197,7 @@ async fn test_spanner_sharded_commits_by_inserted_at_orders_and_paginates_across
     };
 
     let cfg = SpannerConnectConfig {
-        database: emulator.database_uri(&unique_db_id("cc_shard_idx")),
+        database: emulator.database_uri(&unique_db_id("jjs_shard_idx")),
         endpoint: Some(emulator.grpc_endpoint()),
         admin_endpoint: Some(emulator.rest_endpoint().to_string()),
         auto_migrate: true,
@@ -2260,7 +2260,7 @@ async fn test_spanner_sharded_commits_by_inserted_at_orders_and_paginates_across
     let mut covered_shards: HashSet<i64> = HashSet::new();
     let mut counter = 1u32;
     while covered_shards.len() < COMMIT_INSERTED_AT_SHARDS as usize {
-        let mut cid = vec![0u8; cc_common::COMMIT_ID_LENGTH];
+        let mut cid = vec![0u8; jj_server_common::COMMIT_ID_LENGTH];
         cid[0] = 0x80;
         cid[16..20].copy_from_slice(&counter.to_be_bytes());
         counter += 1;
@@ -2271,7 +2271,7 @@ async fn test_spanner_sharded_commits_by_inserted_at_orders_and_paginates_across
     }
     let mut extra_shards: HashSet<i64> = HashSet::new();
     while extra_shards.len() < 4 {
-        let mut cid = vec![0u8; cc_common::COMMIT_ID_LENGTH];
+        let mut cid = vec![0u8; jj_server_common::COMMIT_ID_LENGTH];
         cid[0] = 0x80;
         cid[16..20].copy_from_slice(&counter.to_be_bytes());
         counter += 1;
@@ -2285,13 +2285,13 @@ async fn test_spanner_sharded_commits_by_inserted_at_orders_and_paginates_across
     assert_eq!(selected_ids.len(), COMMIT_INSERTED_AT_SHARDS as usize + 4);
 
     for (idx, cid) in selected_ids.iter().enumerate() {
-        let mut change_id = vec![0u8; cc_common::CHANGE_ID_LENGTH];
+        let mut change_id = vec![0u8; jj_server_common::CHANGE_ID_LENGTH];
         change_id[12..16].copy_from_slice(&(idx as u32 + 1).to_be_bytes());
         let commit = Commit {
             commit_id: cid.clone(),
             change_id,
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             description: format!("sharded commit {idx}\n"),
             ..Default::default()
         };
@@ -2390,13 +2390,13 @@ async fn test_spanner_sharded_commits_by_inserted_at_orders_and_paginates_across
     let mut delta_ids = Vec::with_capacity(3);
     let mut delta_shards = HashSet::new();
     while delta_ids.len() < 3 {
-        let mut cid = vec![0u8; cc_common::COMMIT_ID_LENGTH];
+        let mut cid = vec![0u8; jj_server_common::COMMIT_ID_LENGTH];
         cid[0] = 0x10;
         cid[16..20].copy_from_slice(&counter.to_be_bytes());
         counter += 1;
         let shard = commit_inserted_at_shard(&cid);
         if delta_shards.insert(shard) {
-            let mut change_id = vec![0u8; cc_common::CHANGE_ID_LENGTH];
+            let mut change_id = vec![0u8; jj_server_common::CHANGE_ID_LENGTH];
             change_id[12..16].copy_from_slice(&counter.to_be_bytes());
             store
                 .put_commit(
@@ -2405,8 +2405,8 @@ async fn test_spanner_sharded_commits_by_inserted_at_orders_and_paginates_across
                     &Commit {
                         commit_id: cid.clone(),
                         change_id,
-                        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-                        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
                         description: format!("delta commit {}\n", delta_ids.len()),
                         ..Default::default()
                     },

@@ -17,13 +17,13 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
-use cc_common::backend::*;
-use cc_common::op_store::*;
-use cc_common::workspace::WorkspaceState;
-use jj_commit_cloud_server::store::{
+use jj_server::store::{
     BlobRecord, CompositeStore, IdPrefixResolution, MemoryBlobStore, MetadataStore,
     PostgresConnectConfig, PostgresMetadataStore, StoreError,
 };
+use jj_server_common::backend::*;
+use jj_server_common::op_store::*;
+use jj_server_common::workspace::WorkspaceState;
 
 /// Coordinates tests that assert exact idle-cluster `pg_snapshot_xmin` advancement (exclusive
 /// write lock) against sibling tests running concurrent write transactions in the same
@@ -40,7 +40,7 @@ fn random_bytes(len: usize) -> Vec<u8> {
 }
 
 fn pg_url_or_skip(test_name: &str) -> Option<String> {
-    let require = std::env::var("JJ_CC_REQUIRE_POSTGRES")
+    let require = std::env::var("JJ_SERVER_REQUIRE_POSTGRES")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
     let url = std::env::var("POSTGRES_URL")
@@ -54,7 +54,7 @@ fn pg_url_or_skip(test_name: &str) -> Option<String> {
     match url {
         Some(u) => Some(u),
         None if require => panic!(
-            "{test_name}: JJ_CC_REQUIRE_POSTGRES is set, but neither POSTGRES_URL nor DATABASE_URL is configured"
+            "{test_name}: JJ_SERVER_REQUIRE_POSTGRES is set, but neither POSTGRES_URL nor DATABASE_URL is configured"
         ),
         None => {
             eprintln!(
@@ -66,7 +66,7 @@ fn pg_url_or_skip(test_name: &str) -> Option<String> {
 }
 
 async fn connect_or_skip(test_name: &str) -> Option<Arc<PostgresMetadataStore>> {
-    let require = std::env::var("JJ_CC_REQUIRE_POSTGRES")
+    let require = std::env::var("JJ_SERVER_REQUIRE_POSTGRES")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
     let url = pg_url_or_skip(test_name)?;
@@ -80,7 +80,7 @@ async fn connect_or_skip(test_name: &str) -> Option<Arc<PostgresMetadataStore>> 
     match PostgresMetadataStore::connect(&cfg).await {
         Ok(meta) => Some(Arc::new(meta)),
         Err(err) if require => panic!(
-            "{test_name}: JJ_CC_REQUIRE_POSTGRES is set, but PostgreSQL connect failed: {err}"
+            "{test_name}: JJ_SERVER_REQUIRE_POSTGRES is set, but PostgreSQL connect failed: {err}"
         ),
         Err(err) => {
             eprintln!("skipping {test_name}: PostgreSQL not reachable: {err}");
@@ -117,7 +117,7 @@ async fn test_postgres_concurrent_auto_migrate_is_idempotent() {
     let Some(url) = pg_url_or_skip("test_postgres_concurrent_auto_migrate_is_idempotent") else {
         return;
     };
-    let require = std::env::var("JJ_CC_REQUIRE_POSTGRES")
+    let require = std::env::var("JJ_SERVER_REQUIRE_POSTGRES")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
 
@@ -131,7 +131,7 @@ async fn test_postgres_concurrent_auto_migrate_is_idempotent() {
     .await;
     if let Err(err) = probe {
         if require {
-            panic!("PostgreSQL connect failed with JJ_CC_REQUIRE_POSTGRES set: {err}");
+            panic!("PostgreSQL connect failed with JJ_SERVER_REQUIRE_POSTGRES set: {err}");
         }
         eprintln!("skipping concurrent auto-migrate test: {err}");
         return;
@@ -282,7 +282,7 @@ async fn test_postgres_projects_repos_shadowing_and_delete_repository_cascade() 
     let commit = Commit {
         commit_id: commit_id.clone(),
         change_id: random_bytes(16),
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         root_tree_id: vec![tree_id.clone()],
         description: "shared commit\n".to_string(),
         author: None,
@@ -308,10 +308,10 @@ async fn test_postgres_projects_repos_shadowing_and_delete_repository_cascade() 
             &op_del,
             &make_op(
                 &view_del,
-                vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 "del op",
             ),
-            &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         )
         .await
         .unwrap();
@@ -326,10 +326,10 @@ async fn test_postgres_projects_repos_shadowing_and_delete_repository_cascade() 
             &op_keep,
             &make_op(
                 &view_keep,
-                vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 "keep op",
             ),
-            &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         )
         .await
         .unwrap();
@@ -407,7 +407,7 @@ async fn test_postgres_projects_repos_shadowing_and_delete_repository_cascade() 
             &op_del,
             &make_op(
                 &view_del,
-                vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 "after delete",
             ),
         )
@@ -614,8 +614,8 @@ async fn test_postgres_commits_watermarks_prefixes_blobs_and_symlinks() {
     let c1 = Commit {
         commit_id: c1_id.clone(),
         change_id: c1_change.clone(),
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "first pg commit\n".to_string(),
         author: None,
         committer: None,
@@ -889,9 +889,9 @@ async fn test_postgres_operations_publish_atomic_and_concurrent_op_heads() {
     // compare_and_swap_op_heads, and update_op_heads.
     let repo_pub = unique_id("repo_pub");
     store.register_repo(&repo_pub, None).await.unwrap();
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let view_id = random_bytes(16);
-    let view = make_view(cc_common::ROOT_COMMIT_ID_BYTES.to_vec());
+    let view = make_view(jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec());
     meta.put_view(&repo_pub, &view_id, &view).await.unwrap();
 
     let op_a_id = hex::decode("a7b10000000000000000000000000001").unwrap();
@@ -998,7 +998,7 @@ async fn test_postgres_operations_publish_atomic_and_concurrent_op_heads() {
         .put_view(
             &repo_race,
             &race_view_id,
-            &make_view(cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+            &make_view(jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
         )
         .await
         .unwrap();
@@ -1124,8 +1124,8 @@ async fn test_postgres_workspaces_cas_collation_and_delete() {
     let repo_id = unique_id("repo_ws");
     store.register_repo(&repo_id, None).await.unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
     let view_id = random_bytes(16);
     store
         .put_view(&repo_id, &view_id, &make_view(root_commit))
@@ -1320,8 +1320,8 @@ async fn test_postgres_list_workspaces_page_keyset_pagination() {
         ("sa-runner-01", "ws_under"),
         ("Bob@example.com", "A"),
     ];
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
     let view_id = random_bytes(16);
     store
         .put_view(&repo_id, &view_id, &make_view(root_commit))
@@ -1473,8 +1473,8 @@ async fn test_postgres_commit_watermark_mvcc_overlapping_transactions() {
     let make_commit = |cid: &[u8], desc: &str| Commit {
         commit_id: cid.to_vec(),
         change_id: random_bytes(16),
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: desc.to_string(),
         author: None,
         committer: None,
@@ -1771,9 +1771,9 @@ async fn test_postgres_project_checked_writes_prevent_cross_project_toctou() {
         .await
         .unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
-    let empty_tree = cc_common::EMPTY_TREE_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let empty_tree = jj_server_common::EMPTY_TREE_ID_BYTES.to_vec();
 
     let view1_id = random_bytes(16);
     let view1 = make_view(root_commit.clone());
@@ -2100,8 +2100,8 @@ async fn test_postgres_update_op_heads_retry_does_not_resurrect_superseded_and_p
         return;
     };
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let root_commit = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_commit = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
     let view_id = random_bytes(16);
     let view = make_view(root_commit);
 
@@ -2287,8 +2287,8 @@ async fn test_postgres_auto_migrate_and_writes_use_explicit_read_committed() {
     let commit = Commit {
         commit_id: cid.clone(),
         change_id: vec![0x77; 16],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "explicit read committed commit\n".to_string(),
         ..Default::default()
     };
@@ -2304,15 +2304,18 @@ async fn test_postgres_auto_migrate_and_writes_use_explicit_read_committed() {
         .await
         .unwrap();
     assert_eq!(bound_proj, proj);
-    assert_eq!(heads, vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()]);
+    assert_eq!(
+        heads,
+        vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()]
+    );
 
     // Seed a non-root parent operation so the concurrent put_operation_for_project CTEs read
     // operations (parents_ok) while inserting into operations; under serializable isolation
     // this triggers unretried 40001 SSI conflicts.
-    let parent_op_id = vec![0x80; cc_common::OPERATION_ID_LENGTH];
+    let parent_op_id = vec![0x80; jj_server_common::OPERATION_ID_LENGTH];
     let parent_op = Operation {
-        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
-        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         metadata: None,
         commit_predecessors: Vec::new(),
         commit_predecessors_set: true,
@@ -2329,10 +2332,10 @@ async fn test_postgres_auto_migrate_and_writes_use_explicit_read_committed() {
         let barrier = Arc::clone(&barrier);
         let parent_op_id = parent_op_id.clone();
         handles.push(tokio::spawn(async move {
-            let mut op_id = vec![0x88; cc_common::OPERATION_ID_LENGTH];
+            let mut op_id = vec![0x88; jj_server_common::OPERATION_ID_LENGTH];
             op_id[0] = i.wrapping_add(1);
             let op = Operation {
-                view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
                 parents: vec![parent_op_id],
                 metadata: None,
                 commit_predecessors: Vec::new(),
@@ -2382,8 +2385,8 @@ async fn test_postgres_sync_token_steady_state_future_xmax_and_sanitized_auth_er
     let c1 = Commit {
         commit_id: c1_id.clone(),
         change_id: vec![0x41; 16],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "xmax guard commit\n".to_string(),
         ..Default::default()
     };
@@ -2505,7 +2508,7 @@ fn namespace_lock_key_for_test(id: &str) -> i64 {
     use sha2::{Digest as _, Sha256};
 
     let mut hasher = Sha256::new();
-    hasher.update(b"jj-commit-cloud:namespace:");
+    hasher.update(b"jj-server:namespace:");
     hasher.update(id.as_bytes());
     let digest = hasher.finalize();
     let mut key_bytes = [0u8; 8];
@@ -2670,7 +2673,7 @@ async fn test_postgres_concurrent_single_head_cas_and_cte_atomicity() {
         .unwrap();
 
     // Missing-project put_blob_record CTE must fail with RepoNotFound and leave no orphan blob row.
-    let orphan_blob_id = random_bytes(cc_common::FILE_ID_LENGTH);
+    let orphan_blob_id = random_bytes(jj_server_common::FILE_ID_LENGTH);
     let orphan_err = meta
         .put_blob_record(
             &unique_id("pg_missing_proj"),
@@ -2695,7 +2698,7 @@ async fn test_postgres_concurrent_single_head_cas_and_cte_atomicity() {
 
     // Missing-project put_tree CTE must fail with RepoNotFound and leave no orphan rows.
     let missing_tree_proj = unique_id("pg_missing_tree_proj");
-    let orphan_tree_id = random_bytes(cc_common::TREE_ID_LENGTH);
+    let orphan_tree_id = random_bytes(jj_server_common::TREE_ID_LENGTH);
     let orphan_tree_err = meta
         .put_tree(
             &missing_tree_proj,
@@ -2704,7 +2707,7 @@ async fn test_postgres_concurrent_single_head_cas_and_cte_atomicity() {
                 name: "file.txt".to_string(),
                 value: Some(TreeValue {
                     value: Some(tree_value::Value::File(File {
-                        id: random_bytes(cc_common::FILE_ID_LENGTH),
+                        id: random_bytes(jj_server_common::FILE_ID_LENGTH),
                         executable: false,
                         copy_id: Vec::new(),
                         size_bytes: None,
@@ -2742,13 +2745,13 @@ async fn test_postgres_concurrent_single_head_cas_and_cte_atomicity() {
     );
 
     // Prepare 8 candidate operations off the initial root head.
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let mut candidate_ops = Vec::with_capacity(8);
     for i in 0u8..8 {
-        let mut op_id = random_bytes(cc_common::OPERATION_ID_LENGTH);
+        let mut op_id = random_bytes(jj_server_common::OPERATION_ID_LENGTH);
         op_id[0] = i.wrapping_add(1);
         let op = Operation {
-            view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+            view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
             parents: vec![root_op.clone()],
             metadata: None,
             commit_predecessors: Vec::new(),
@@ -2813,7 +2816,7 @@ async fn test_postgres_concurrent_single_head_cas_and_cte_atomicity() {
 
     // Single-head CAS CTE with require_op_exists = true must reject a missing new_id
     // with MissingDependency and leave op_heads untouched.
-    let missing_op_id = random_bytes(cc_common::OPERATION_ID_LENGTH);
+    let missing_op_id = random_bytes(jj_server_common::OPERATION_ID_LENGTH);
     let missing_err = meta
         .update_op_heads_cas_for_project(
             &repo_id,
@@ -2833,9 +2836,9 @@ async fn test_postgres_concurrent_single_head_cas_and_cte_atomicity() {
 
     // Replay-resurrection protection: once winner is superseded, replaying an update_op_heads
     // for winner must not add it back because operations.published is already TRUE.
-    let newer_op_id = random_bytes(cc_common::OPERATION_ID_LENGTH);
+    let newer_op_id = random_bytes(jj_server_common::OPERATION_ID_LENGTH);
     let newer_op = Operation {
-        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
         parents: vec![winner.clone()],
         metadata: None,
         commit_predecessors: Vec::new(),

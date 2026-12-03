@@ -21,7 +21,7 @@
 //!   updated `View`, `Operation`, and `OpHeads` in one atomic `PublishOperation` call on top of
 //!   the current `View`. Like `jj git import`, it reads only `HEAD`, `refs/heads/*`,
 //!   `refs/remotes/*`, and `refs/tags/*`, and never writes to the source repository.
-//! - [`GitExporter`] is strictly read-only on Commit Cloud (`GetOpHeads` and read RPCs only,
+//! - [`GitExporter`] is strictly read-only on JJ Server (`GetOpHeads` and read RPCs only,
 //!   never `ReconcileOpHeads`, unless `--project-id` is set), verifies every object SHA-1 before
 //!   writing `.git/objects/`, enforces fast-forward branch updates unless `--force` is set, and
 //!   commits `refs/heads/*` and `HEAD` in one atomic CAS `gix` ref transaction. Existing `HEAD`
@@ -54,11 +54,11 @@ const CONCURRENT_UPLOADS: usize = 16;
 const EMPTY_STRING_PLACEHOLDER: &str = "JJ_EMPTY_STRING";
 
 /// Maximum total entries accumulated when assembling a paginated `ReadTree` response,
-/// matching `CommitCloudBackend` and `jj-cc-daemon`.
+/// matching `JjServerBackend` and `jj-server-daemon`.
 const MAX_TREE_ENTRIES: usize = 500_000;
 
 /// Maximum total bytes buffered when assembling a streamed `ReadFile` response,
-/// matching `CommitCloudBackend` and the server's 512 MiB `MAX_STREAM_FILE_BYTES` limit.
+/// matching `JjServerBackend` and the server's 512 MiB `MAX_STREAM_FILE_BYTES` limit.
 const MAX_READ_FILE_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug)]

@@ -16,7 +16,7 @@
 //! `ServerOpHeadsStore`, and `ServerIndexStore`) backed by [`CompositeStore`].
 //!
 //! # Authority and Crash-Safety Ordering
-//! When `jj_lib` resolves divergent operation heads on jj-cc-server, any synthesized
+//! When `jj_lib` resolves divergent operation heads on jj-server, any synthesized
 //! merged trees, commits, views, and operations are persisted through [`CompositeStore`]
 //! (preserving write-before-publish ordering and bottom-up dependency validation) before
 //! [`ServerOpHeadsStore::update_op_heads`] advances the operation head set.
@@ -32,7 +32,7 @@
 //! per request.
 //!
 //! # Cross-Process and RPC Boundaries
-//! Executes in-process inside jj-cc-server with zero loopback gRPC serialization.
+//! Executes in-process inside jj-server with zero loopback gRPC serialization.
 
 #![allow(elided_lifetimes_in_paths)]
 

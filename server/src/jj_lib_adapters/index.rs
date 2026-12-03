@@ -162,11 +162,11 @@ fn validate_stored_parent_ids(
 ) -> Result<Vec<CommitId>, StoreError> {
     let mut out = Vec::with_capacity(parents.len());
     for p in parents {
-        if p.len() != cc_common::COMMIT_ID_LENGTH {
+        if p.len() != jj_server_common::COMMIT_ID_LENGTH {
             return Err(StoreError::Corruption(format!(
                 "corrupt commit graph: stored commit {} parent_commit_ids entry must be {} bytes (got {} bytes)",
                 commit_id.hex(),
-                cc_common::COMMIT_ID_LENGTH,
+                jj_server_common::COMMIT_ID_LENGTH,
                 p.len()
             )));
         }
@@ -352,7 +352,7 @@ impl ServerIndex {
 
     async fn commit_node(&self, commit_id: &CommitId) -> IndexResult<(u64, Vec<CommitId>)> {
         Self::check_rpc_deadline()?;
-        if commit_id.as_bytes() == cc_common::ROOT_COMMIT_ID_BYTES {
+        if commit_id.as_bytes() == jj_server_common::ROOT_COMMIT_ID_BYTES {
             return Ok((0, Vec::new()));
         }
         if let Some(entry) = self
@@ -400,7 +400,8 @@ impl ServerIndex {
     ) -> IndexResult<()> {
         let (_, parents) = self.commit_node(commit_id).await?;
         for p in parents {
-            if proper_ancestors.insert(p.clone()) && p.as_bytes() != cc_common::ROOT_COMMIT_ID_BYTES
+            if proper_ancestors.insert(p.clone())
+                && p.as_bytes() != jj_server_common::ROOT_COMMIT_ID_BYTES
             {
                 self.record_walk_visit(walk_visits)?;
                 let (p_gen, _) = self.commit_node(&p).await?;
@@ -431,7 +432,7 @@ impl Index for ServerIndex {
 
     async fn has_id(&self, commit_id: &CommitId) -> IndexResult<bool> {
         Self::check_rpc_deadline()?;
-        if commit_id.as_bytes() == cc_common::ROOT_COMMIT_ID_BYTES {
+        if commit_id.as_bytes() == jj_server_common::ROOT_COMMIT_ID_BYTES {
             return Ok(true);
         }
         if self
@@ -469,11 +470,12 @@ impl Index for ServerIndex {
         ancestor_id: &CommitId,
         descendant_id: &CommitId,
     ) -> IndexResult<bool> {
-        if ancestor_id == descendant_id || ancestor_id.as_bytes() == cc_common::ROOT_COMMIT_ID_BYTES
+        if ancestor_id == descendant_id
+            || ancestor_id.as_bytes() == jj_server_common::ROOT_COMMIT_ID_BYTES
         {
             return Ok(true);
         }
-        if descendant_id.as_bytes() == cc_common::ROOT_COMMIT_ID_BYTES {
+        if descendant_id.as_bytes() == jj_server_common::ROOT_COMMIT_ID_BYTES {
             return Ok(false);
         }
         let mut walk_visits = 0usize;
@@ -492,7 +494,9 @@ impl Index for ServerIndex {
                 if &p == ancestor_id {
                     return Ok(true);
                 }
-                if p.as_bytes() == cc_common::ROOT_COMMIT_ID_BYTES || !visited.insert(p.clone()) {
+                if p.as_bytes() == jj_server_common::ROOT_COMMIT_ID_BYTES
+                    || !visited.insert(p.clone())
+                {
                     continue;
                 }
                 self.record_walk_visit(&mut walk_visits)?;
@@ -529,19 +533,19 @@ impl Index for ServerIndex {
 
         let mut start1 = Vec::with_capacity(set1.len());
         for c in set1 {
-            if c.as_bytes() != cc_common::ROOT_COMMIT_ID_BYTES {
+            if c.as_bytes() != jj_server_common::ROOT_COMMIT_ID_BYTES {
                 record_ca_visit(&self.budget, &walk_visits)?;
             }
             start1.push(GenCommitNode(self.commit_node(c).await?.0, c.clone()));
         }
         let mut start2 = Vec::with_capacity(set2.len());
         for c in set2 {
-            if c.as_bytes() != cc_common::ROOT_COMMIT_ID_BYTES {
+            if c.as_bytes() != jj_server_common::ROOT_COMMIT_ID_BYTES {
                 record_ca_visit(&self.budget, &walk_visits)?;
             }
             start2.push(GenCommitNode(self.commit_node(c).await?.0, c.clone()));
         }
-        let root_id = CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES);
+        let root_id = CommitId::from_bytes(&jj_server_common::ROOT_COMMIT_ID_BYTES);
         let this = self.clone();
         let walk_visits_for_closure = Arc::clone(&walk_visits);
         let common_nodes = jj_lib::dag_walk_async::closest_common_nodes(
@@ -603,7 +607,7 @@ impl Index for ServerIndex {
         if unique.len() <= 1 {
             return Ok(unique);
         }
-        unique.retain(|c| c.as_bytes() != cc_common::ROOT_COMMIT_ID_BYTES);
+        unique.retain(|c| c.as_bytes() != jj_server_common::ROOT_COMMIT_ID_BYTES);
         if unique.len() <= 1 {
             return Ok(unique);
         }

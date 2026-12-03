@@ -24,12 +24,12 @@ fn test_encode_reverse_hex_matches_jj_alphabet() {
 
 #[test]
 fn test_compute_git_commit_hash_distinguishes_conflict_trees_and_signatures() {
-    let base_tree = cc_common::EMPTY_TREE_ID_BYTES.to_vec();
+    let base_tree = jj_server_common::EMPTY_TREE_ID_BYTES.to_vec();
     let side_a = vec![0x11; 20];
     let side_b = vec![0x22; 20];
     let side_c = vec![0x33; 20];
 
-    let mut commit_ab = cc_common::backend::Commit {
+    let mut commit_ab = jj_server_common::backend::Commit {
         commit_id: vec![],
         change_id: b"\x01\x23\x45\x67\x89\xab\xcd\xef\x01\x23\x45\x67\x89\xab\xcd\xef".to_vec(),
         parent_commit_ids: vec![],
@@ -50,7 +50,7 @@ fn test_compute_git_commit_hash_distinguishes_conflict_trees_and_signatures() {
     let hash_ac = compute_git_commit_hash(&commit_ac).unwrap();
     assert_ne!(hash_ab, hash_ac);
 
-    commit_ab.secure_sig = Some(cc_common::backend::SecureSig {
+    commit_ab.secure_sig = Some(jj_server_common::backend::SecureSig {
         data: b"payload".to_vec(),
         sig: b"-----BEGIN PGP SIGNATURE-----\ntest\n-----END PGP SIGNATURE-----\n".to_vec(),
     });
@@ -60,11 +60,11 @@ fn test_compute_git_commit_hash_distinguishes_conflict_trees_and_signatures() {
 
 #[test]
 fn test_verify_or_compute_git_commit_hash_rejects_forged_digest() {
-    let mut commit = cc_common::backend::Commit {
+    let mut commit = jj_server_common::backend::Commit {
         commit_id: vec![0xde; 20],
         change_id: vec![0x01; 16],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "honest description\n".to_string(),
         author: None,
         committer: None,
@@ -85,8 +85,10 @@ fn test_verify_or_compute_git_commit_hash_rejects_forged_digest() {
     );
 }
 
-use cc_common::backend::tree_value::Value;
-use cc_common::backend::{Commit, File, SecureSig, Signature, Timestamp, TreeEntry, TreeValue};
+use jj_server_common::backend::tree_value::Value;
+use jj_server_common::backend::{
+    Commit, File, SecureSig, Signature, Timestamp, TreeEntry, TreeValue,
+};
 
 const TREE: [u8; 20] = [0x11; 20];
 const PARENT: [u8; 20] = [0x22; 20];
@@ -106,7 +108,7 @@ fn test_commit() -> Commit {
     Commit {
         commit_id: vec![],
         change_id: vec![0x01; 16],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         root_tree_id: vec![TREE.to_vec()],
         description: "test commit\n".to_string(),
         author: Some(signature(
@@ -153,7 +155,7 @@ fn file(name: &str) -> TreeEntry {
 fn test_compute_git_tree_hash_rejects_entries_the_digest_cannot_cover() {
     assert_eq!(
         compute_git_tree_hash(&[]).unwrap(),
-        cc_common::EMPTY_TREE_ID_BYTES
+        jj_server_common::EMPTY_TREE_ID_BYTES
     );
     let tree_id = compute_git_tree_hash(&[file("a.txt")]).unwrap();
     let submodule = entry("sub", Some(Value::GitSubmoduleId(vec![0x44; 20])));
@@ -416,7 +418,7 @@ fn synthetic_change_id_for_raw(raw: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
-/// Builds the structured commit that `jj cc import-git` sends for `raw`.
+/// Builds the structured commit that `jj server import-git` sends for `raw`.
 fn imported_commit(raw: Vec<u8>, change_id: Vec<u8>) -> Commit {
     let secure_sig = gix::objs::CommitRef::from_bytes(&raw, gix::hash::Kind::Sha1)
         .unwrap()
@@ -719,13 +721,13 @@ fn test_try_blob_view_and_operation_hashes_return_deterministic_digests() {
         "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
     );
 
-    let view_a = cc_common::op_store::View {
+    let view_a = jj_server_common::op_store::View {
         head_ids: vec![vec![0x22; 20], vec![0x11; 20], vec![0x11; 20]],
         wc_commit_ids: Default::default(),
         local_bookmarks: Default::default(),
         remote_bookmarks: Default::default(),
     };
-    let view_b = cc_common::op_store::View {
+    let view_b = jj_server_common::op_store::View {
         head_ids: vec![vec![0x11; 20], vec![0x22; 20]],
         wc_commit_ids: Default::default(),
         local_bookmarks: Default::default(),
@@ -733,17 +735,17 @@ fn test_try_blob_view_and_operation_hashes_return_deterministic_digests() {
     };
     let vid_a = hash_view(&view_a).unwrap();
     let vid_b = hash_view(&view_b).unwrap();
-    assert_eq!(vid_a.len(), cc_common::VIEW_ID_LENGTH);
+    assert_eq!(vid_a.len(), jj_server_common::VIEW_ID_LENGTH);
     assert_eq!(vid_a, vid_b);
 
-    let op = cc_common::op_store::Operation {
+    let op = jj_server_common::op_store::Operation {
         view_id: vid_a,
-        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         metadata: None,
         commit_predecessors: Vec::new(),
         commit_predecessors_set: true,
     };
     let op_id = hash_operation(&op).unwrap();
-    assert_eq!(op_id.len(), cc_common::OPERATION_ID_LENGTH);
+    assert_eq!(op_id.len(), jj_server_common::OPERATION_ID_LENGTH);
     assert_eq!(op_id, hash_operation(&op).unwrap());
 }

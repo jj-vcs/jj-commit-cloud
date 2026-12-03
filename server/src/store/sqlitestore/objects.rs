@@ -25,7 +25,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
-use cc_common::backend::TreeEntry;
+use jj_server_common::backend::TreeEntry;
 use prost::Message;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 

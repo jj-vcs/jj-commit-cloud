@@ -90,20 +90,20 @@ fn bench_jj_command_isolates_jj_config_and_strips_ambient_daemon_and_unset_auth_
         Some(&Some(OsStr::new("/tmp/xdg")))
     );
     for var in [
-        "JJ_CC_SYNC_PROJECT_COMMITS",
-        "JJ_CC_DAEMON_SOCKET",
-        "JJ_CC_DAEMON_LISTEN",
-        "JJ_CC_DAEMON_CONFIG",
-        "JJ_CC_DAEMON_ALLOW_UPSTREAM",
-        "JJ_CC_DAEMON_MEMORY_MB",
-        "JJ_CC_DAEMON_MAX_DISK_CACHE_MB",
-        "JJ_CC_DAEMON_IDLE_SECS",
-        "JJ_CC_DISABLE_DISK_CACHE",
-        "JJ_CC_DAEMON_DIR",
-        "JJ_CC_CACHE_DIR",
-        "JJ_CC_DAEMON_BIN",
-        "JJ_CC_UPSTREAM",
-        "JJ_CC_AUTH_TOKEN",
+        "JJ_SERVER_SYNC_PROJECT_COMMITS",
+        "JJ_SERVER_DAEMON_SOCKET",
+        "JJ_SERVER_DAEMON_LISTEN",
+        "JJ_SERVER_DAEMON_CONFIG",
+        "JJ_SERVER_DAEMON_ALLOW_UPSTREAM",
+        "JJ_SERVER_DAEMON_MEMORY_MB",
+        "JJ_SERVER_DAEMON_MAX_DISK_CACHE_MB",
+        "JJ_SERVER_DAEMON_IDLE_SECS",
+        "JJ_SERVER_DISABLE_DISK_CACHE",
+        "JJ_SERVER_DAEMON_DIR",
+        "JJ_SERVER_CACHE_DIR",
+        "JJ_SERVER_DAEMON_BIN",
+        "JJ_SERVER_UPSTREAM",
+        "JJ_SERVER_CLIENT_AUTH_TOKEN",
     ] {
         assert_eq!(
             envs.get(OsStr::new(var)),
@@ -126,7 +126,7 @@ fn bench_jj_command_isolates_jj_config_and_strips_ambient_daemon_and_unset_auth_
     let token_val = authed
         .as_std()
         .get_envs()
-        .find(|(k, _)| *k == OsStr::new("JJ_CC_AUTH_TOKEN"))
+        .find(|(k, _)| *k == OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN"))
         .and_then(|(_, v)| v);
     assert_eq!(token_val, Some(OsStr::new("secret-tok")));
 
@@ -134,7 +134,7 @@ fn bench_jj_command_isolates_jj_config_and_strips_ambient_daemon_and_unset_auth_
         jj_bin: PathBuf::from("jj"),
         cwd: PathBuf::from("/tmp"),
         xdg_dir: PathBuf::from("/tmp/xdg"),
-        daemon_bin: PathBuf::from("/tmp/jj-cc-daemon"),
+        daemon_bin: PathBuf::from("/tmp/jj-server-daemon"),
         state_dir: PathBuf::from("/tmp/state"),
         cache_dir: PathBuf::from("/tmp/cache"),
         sync_project_commits: true,
@@ -151,25 +151,25 @@ fn bench_jj_command_isolates_jj_config_and_strips_ambient_daemon_and_unset_auth_
         Some(&Some(OsStr::new("/tmp/xdg")))
     );
     assert_eq!(
-        stop_envs.get(OsStr::new("JJ_CC_USE_DAEMON")),
+        stop_envs.get(OsStr::new("JJ_SERVER_USE_DAEMON")),
         Some(&Some(OsStr::new("1")))
     );
     assert_eq!(
-        stop_envs.get(OsStr::new("JJ_CC_DAEMON_BIN")),
-        Some(&Some(OsStr::new("/tmp/jj-cc-daemon")))
+        stop_envs.get(OsStr::new("JJ_SERVER_DAEMON_BIN")),
+        Some(&Some(OsStr::new("/tmp/jj-server-daemon")))
     );
     assert_eq!(
-        stop_envs.get(OsStr::new("JJ_CC_DAEMON_DIR")),
+        stop_envs.get(OsStr::new("JJ_SERVER_DAEMON_DIR")),
         Some(&Some(OsStr::new("/tmp/state")))
     );
     assert_eq!(
-        stop_envs.get(OsStr::new("JJ_CC_CACHE_DIR")),
+        stop_envs.get(OsStr::new("JJ_SERVER_CACHE_DIR")),
         Some(&Some(OsStr::new("/tmp/cache")))
     );
     for var in BENCH_SANITIZED_CLIENT_ENV_VARS {
         if matches!(
             *var,
-            "JJ_CC_DAEMON_BIN" | "JJ_CC_DAEMON_DIR" | "JJ_CC_CACHE_DIR"
+            "JJ_SERVER_DAEMON_BIN" | "JJ_SERVER_DAEMON_DIR" | "JJ_SERVER_CACHE_DIR"
         ) {
             continue;
         }
@@ -203,7 +203,7 @@ fn isolated_repos_disables_project_commit_sync_via_env_and_repo_config() {
     );
     let envs: HashMap<&OsStr, Option<&OsStr>> = cmd.as_std().get_envs().collect();
     assert_eq!(
-        envs.get(OsStr::new("JJ_CC_SYNC_PROJECT_COMMITS")),
+        envs.get(OsStr::new("JJ_SERVER_SYNC_PROJECT_COMMITS")),
         Some(&Some(OsStr::new("0")))
     );
     assert_eq!(
@@ -211,7 +211,7 @@ fn isolated_repos_disables_project_commit_sync_via_env_and_repo_config() {
         Some(&Some(OsStr::new("")))
     );
     for var in BENCH_SANITIZED_CLIENT_ENV_VARS {
-        if *var == "JJ_CC_SYNC_PROJECT_COMMITS" {
+        if *var == "JJ_SERVER_SYNC_PROJECT_COMMITS" {
             continue;
         }
         assert_eq!(
@@ -227,7 +227,7 @@ fn isolated_repos_disables_project_commit_sync_via_env_and_repo_config() {
         Path::new("/tmp/xdg"),
         Some("tok"),
         Some((
-            Path::new("/tmp/jj-cc-daemon"),
+            Path::new("/tmp/jj-server-daemon"),
             Path::new("/tmp/state"),
             Path::new("/tmp/cache"),
         )),
@@ -240,37 +240,37 @@ fn isolated_repos_disables_project_commit_sync_via_env_and_repo_config() {
             OsStr::new("config"),
             OsStr::new("set"),
             OsStr::new("--repo"),
-            OsStr::new("commit-cloud.sync-project-commits"),
+            OsStr::new("jj-server.sync-project-commits"),
             OsStr::new("false"),
         ]
     );
     let cfg_envs: HashMap<&OsStr, Option<&OsStr>> = cfg_cmd.as_std().get_envs().collect();
     assert_eq!(
-        cfg_envs.get(OsStr::new("JJ_CC_SYNC_PROJECT_COMMITS")),
+        cfg_envs.get(OsStr::new("JJ_SERVER_SYNC_PROJECT_COMMITS")),
         Some(&Some(OsStr::new("0")))
     );
     assert_eq!(
-        cfg_envs.get(OsStr::new("JJ_CC_USE_DAEMON")),
+        cfg_envs.get(OsStr::new("JJ_SERVER_USE_DAEMON")),
         Some(&Some(OsStr::new("1")))
     );
     assert_eq!(
-        cfg_envs.get(OsStr::new("JJ_CC_DAEMON_BIN")),
-        Some(&Some(OsStr::new("/tmp/jj-cc-daemon")))
+        cfg_envs.get(OsStr::new("JJ_SERVER_DAEMON_BIN")),
+        Some(&Some(OsStr::new("/tmp/jj-server-daemon")))
     );
     assert_eq!(
-        cfg_envs.get(OsStr::new("JJ_CC_DAEMON_DIR")),
+        cfg_envs.get(OsStr::new("JJ_SERVER_DAEMON_DIR")),
         Some(&Some(OsStr::new("/tmp/state")))
     );
     assert_eq!(
-        cfg_envs.get(OsStr::new("JJ_CC_CACHE_DIR")),
+        cfg_envs.get(OsStr::new("JJ_SERVER_CACHE_DIR")),
         Some(&Some(OsStr::new("/tmp/cache")))
     );
     assert_eq!(
-        cfg_envs.get(OsStr::new("JJ_CC_DISABLE_DISK_CACHE")),
+        cfg_envs.get(OsStr::new("JJ_SERVER_DISABLE_DISK_CACHE")),
         Some(&None)
     );
     assert_eq!(
-        cfg_envs.get(OsStr::new("JJ_CC_AUTH_TOKEN")),
+        cfg_envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN")),
         Some(&Some(OsStr::new("tok")))
     );
 
@@ -278,7 +278,7 @@ fn isolated_repos_disables_project_commit_sync_via_env_and_repo_config() {
         jj_bin: PathBuf::from("jj"),
         cwd: PathBuf::from("/tmp"),
         xdg_dir: PathBuf::from("/tmp/xdg"),
-        daemon_bin: PathBuf::from("/tmp/jj-cc-daemon"),
+        daemon_bin: PathBuf::from("/tmp/jj-server-daemon"),
         state_dir: PathBuf::from("/tmp/state"),
         cache_dir: PathBuf::from("/tmp/cache"),
         sync_project_commits: sync_project_commits_for_bench(&isolated_opts),
@@ -288,23 +288,23 @@ fn isolated_repos_disables_project_commit_sync_via_env_and_repo_config() {
     let isolated_stop_envs: HashMap<&OsStr, Option<&OsStr>> =
         isolated_stop_cmd.get_envs().collect();
     assert_eq!(
-        isolated_stop_envs.get(OsStr::new("JJ_CC_SYNC_PROJECT_COMMITS")),
+        isolated_stop_envs.get(OsStr::new("JJ_SERVER_SYNC_PROJECT_COMMITS")),
         Some(&Some(OsStr::new("0")))
     );
     assert_eq!(
-        isolated_stop_envs.get(OsStr::new("JJ_CC_DISABLE_DISK_CACHE")),
+        isolated_stop_envs.get(OsStr::new("JJ_SERVER_DISABLE_DISK_CACHE")),
         Some(&None)
     );
     assert_eq!(
-        isolated_stop_envs.get(OsStr::new("JJ_CC_DAEMON_BIN")),
-        Some(&Some(OsStr::new("/tmp/jj-cc-daemon")))
+        isolated_stop_envs.get(OsStr::new("JJ_SERVER_DAEMON_BIN")),
+        Some(&Some(OsStr::new("/tmp/jj-server-daemon")))
     );
     assert_eq!(
-        isolated_stop_envs.get(OsStr::new("JJ_CC_DAEMON_DIR")),
+        isolated_stop_envs.get(OsStr::new("JJ_SERVER_DAEMON_DIR")),
         Some(&Some(OsStr::new("/tmp/state")))
     );
     assert_eq!(
-        isolated_stop_envs.get(OsStr::new("JJ_CC_CACHE_DIR")),
+        isolated_stop_envs.get(OsStr::new("JJ_SERVER_CACHE_DIR")),
         Some(&Some(OsStr::new("/tmp/cache")))
     );
 }
@@ -415,7 +415,9 @@ fn format_bench_build_profile_reports_debug_release_and_custom_jj() {
 #[test]
 fn ephemeral_bench_skips_bearer_token_resolution() {
     let ephemeral_tok = resolve_bench_bearer_token_with(true, AuthMode::None, None, |_, _| {
-        unreachable!("ephemeral benchmark must not resolve or forward host JJ_CC_AUTH_TOKEN")
+        unreachable!(
+            "ephemeral benchmark must not resolve or forward host JJ_SERVER_CLIENT_AUTH_TOKEN"
+        )
     })
     .unwrap();
     assert_eq!(ephemeral_tok, None);

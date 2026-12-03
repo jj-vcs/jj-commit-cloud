@@ -26,12 +26,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use cc_lib::cc_op_store::{
-    operation_from_proto, operation_to_proto, view_from_proto, view_to_proto,
-};
 use jj_lib::object_id::{HexPrefix, ObjectId, PrefixResolution};
 use jj_lib::op_store::{
     OpStore, OpStoreError, OpStoreResult, Operation, OperationId, View, ViewId,
+};
+use jj_server_lib::op_store::{
+    operation_from_proto, operation_to_proto, view_from_proto, view_to_proto,
 };
 
 use super::BoundedCache;
@@ -106,41 +106,41 @@ impl OpWalkBudget {
 
 fn validate_stored_operation(
     id: &OperationId,
-    op: &cc_common::op_store::Operation,
+    op: &jj_server_common::op_store::Operation,
 ) -> Result<(), StoreError> {
-    if op.view_id.len() != cc_common::VIEW_ID_LENGTH {
+    if op.view_id.len() != jj_server_common::VIEW_ID_LENGTH {
         return Err(StoreError::Corruption(format!(
             "stored operation {} view_id must be {} bytes (got {} bytes)",
             id.hex(),
-            cc_common::VIEW_ID_LENGTH,
+            jj_server_common::VIEW_ID_LENGTH,
             op.view_id.len()
         )));
     }
     for parent in &op.parents {
-        if parent.len() != cc_common::OPERATION_ID_LENGTH {
+        if parent.len() != jj_server_common::OPERATION_ID_LENGTH {
             return Err(StoreError::Corruption(format!(
                 "stored operation {} parent must be {} bytes (got {} bytes)",
                 id.hex(),
-                cc_common::OPERATION_ID_LENGTH,
+                jj_server_common::OPERATION_ID_LENGTH,
                 parent.len()
             )));
         }
     }
     for entry in &op.commit_predecessors {
-        if entry.commit_id.len() != cc_common::COMMIT_ID_LENGTH {
+        if entry.commit_id.len() != jj_server_common::COMMIT_ID_LENGTH {
             return Err(StoreError::Corruption(format!(
                 "stored operation {} commit_predecessors.commit_id must be {} bytes (got {} bytes)",
                 id.hex(),
-                cc_common::COMMIT_ID_LENGTH,
+                jj_server_common::COMMIT_ID_LENGTH,
                 entry.commit_id.len()
             )));
         }
         for pred in &entry.predecessor_ids {
-            if pred.len() != cc_common::COMMIT_ID_LENGTH {
+            if pred.len() != jj_server_common::COMMIT_ID_LENGTH {
                 return Err(StoreError::Corruption(format!(
                     "stored operation {} commit_predecessors.predecessor_ids entry must be {} bytes (got {} bytes)",
                     id.hex(),
-                    cc_common::COMMIT_ID_LENGTH,
+                    jj_server_common::COMMIT_ID_LENGTH,
                     pred.len()
                 )));
             }
@@ -152,14 +152,14 @@ fn validate_stored_operation(
 fn validate_stored_ref_target(
     view_id: &ViewId,
     field: &str,
-    target: &cc_common::op_store::RefTarget,
+    target: &jj_server_common::op_store::RefTarget,
 ) -> Result<(), StoreError> {
     for term in target.adds.iter().chain(target.removes.iter()) {
-        if term.commit_id.len() != cc_common::COMMIT_ID_LENGTH {
+        if term.commit_id.len() != jj_server_common::COMMIT_ID_LENGTH {
             return Err(StoreError::Corruption(format!(
                 "stored view {} {field} commit_id must be {} bytes (got {} bytes)",
                 view_id.hex(),
-                cc_common::COMMIT_ID_LENGTH,
+                jj_server_common::COMMIT_ID_LENGTH,
                 term.commit_id.len()
             )));
         }
@@ -167,23 +167,26 @@ fn validate_stored_ref_target(
     Ok(())
 }
 
-fn validate_stored_view(id: &ViewId, view: &cc_common::op_store::View) -> Result<(), StoreError> {
+fn validate_stored_view(
+    id: &ViewId,
+    view: &jj_server_common::op_store::View,
+) -> Result<(), StoreError> {
     for head in &view.head_ids {
-        if head.len() != cc_common::COMMIT_ID_LENGTH {
+        if head.len() != jj_server_common::COMMIT_ID_LENGTH {
             return Err(StoreError::Corruption(format!(
                 "stored view {} head_ids entry must be {} bytes (got {} bytes)",
                 id.hex(),
-                cc_common::COMMIT_ID_LENGTH,
+                jj_server_common::COMMIT_ID_LENGTH,
                 head.len()
             )));
         }
     }
     for cid in view.wc_commit_ids.values() {
-        if cid.len() != cc_common::COMMIT_ID_LENGTH {
+        if cid.len() != jj_server_common::COMMIT_ID_LENGTH {
             return Err(StoreError::Corruption(format!(
                 "stored view {} wc_commit_ids entry must be {} bytes (got {} bytes)",
                 id.hex(),
-                cc_common::COMMIT_ID_LENGTH,
+                jj_server_common::COMMIT_ID_LENGTH,
                 cid.len()
             )));
         }
@@ -230,7 +233,7 @@ impl ServerOpStore {
             store,
             repo_id,
             pinned_project_id: None,
-            root_operation_id: OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES),
+            root_operation_id: OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES),
             budget,
             repo_verified: OnceLock::new(),
             operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
@@ -256,7 +259,7 @@ impl ServerOpStore {
             store,
             repo_id,
             pinned_project_id: Some(project_id),
-            root_operation_id: OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES),
+            root_operation_id: OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES),
             budget,
             repo_verified: OnceLock::new(),
             operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
@@ -276,7 +279,7 @@ impl ServerOpStore {
             store,
             repo_id,
             pinned_project_id: Some(project_id),
-            root_operation_id: OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES),
+            root_operation_id: OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES),
             budget,
             repo_verified: verified,
             operation_cache: Mutex::new(BoundedCache::with_capacity(OPERATION_CACHE_CAPACITY)),
@@ -363,11 +366,11 @@ impl OpStore for ServerOpStore {
             return Ok(converted);
         }
 
-        if id.as_bytes() == cc_common::ROOT_OPERATION_ID_BYTES {
-            let root_op = cc_common::op_store::Operation {
-                view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        if id.as_bytes() == jj_server_common::ROOT_OPERATION_ID_BYTES {
+            let root_op = jj_server_common::op_store::Operation {
+                view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
                 parents: vec![],
-                metadata: Some(cc_common::op_store::OperationMetadata {
+                metadata: Some(jj_server_common::op_store::OperationMetadata {
                     start_time_millis: 0,
                     end_time_millis: 0,
                     description: "root()".to_string(),
@@ -447,9 +450,9 @@ impl OpStore for ServerOpStore {
             return Ok((*converted).clone());
         }
 
-        if id.as_bytes() == cc_common::ROOT_VIEW_ID_BYTES {
-            let root_view = cc_common::op_store::View {
-                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        if id.as_bytes() == jj_server_common::ROOT_VIEW_ID_BYTES {
+            let root_view = jj_server_common::op_store::View {
+                head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: HashMap::new(),
                 remote_bookmarks: HashMap::new(),
@@ -519,12 +522,12 @@ impl OpStore for ServerOpStore {
         Ok(match res {
             IdPrefixResolution::NoMatch => PrefixResolution::NoMatch,
             IdPrefixResolution::SingleMatch(id) => {
-                if id.len() != cc_common::OPERATION_ID_LENGTH {
+                if id.len() != jj_server_common::OPERATION_ID_LENGTH {
                     return Err(OpStoreError::Other(
                         StoreError::Corruption(format!(
                             "stored operation prefix match has invalid length {} (expected {})",
                             id.len(),
-                            cc_common::OPERATION_ID_LENGTH
+                            jj_server_common::OPERATION_ID_LENGTH
                         ))
                         .into(),
                     ));

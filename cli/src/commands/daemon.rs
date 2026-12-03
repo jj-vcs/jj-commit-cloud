@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `jj cc daemon` subcommands for managing the local per-user `jj-cc-daemon` proxy.
+//! `jj server daemon` subcommands for managing the local per-user `jj-server-daemon` proxy.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Serializes `start`, `stop`, and `clear-cache` against auto-spawn using `daemon.spawn.lock`,
@@ -25,7 +25,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cc_lib::daemon_client::{
+use clap::{Args, Subcommand};
+use jj_cli::command_error::{CommandError, user_error};
+use jj_server_lib::daemon_client::{
     DaemonRuntimeInfo, ExistingDaemonConnection, PidMatch, acquire_daemon_spawn_lock,
     check_pid_matches_daemon, connect_existing_daemon,
     connect_existing_daemon_any_version_verified, default_daemon_cache_dir,
@@ -34,9 +36,7 @@ use cc_lib::daemon_client::{
     set_user_daemon_enabled, spawn_and_wait_daemon, terminate_daemon_pid_with_verification,
     try_lock_existing_daemon_instance_lock, user_daemon_config_path, verify_private_state_dir,
 };
-use cc_lib::util::run_on_tokio;
-use clap::{Args, Subcommand};
-use jj_cli::command_error::{CommandError, user_error};
+use jj_server_lib::util::run_on_tokio;
 
 #[derive(Args, Clone, Debug)]
 pub struct DaemonArgs {
@@ -58,9 +58,9 @@ pub struct DaemonArgs {
 
 #[derive(Subcommand, Clone, Debug)]
 pub enum DaemonSubcommand {
-    /// Start the local `jj-cc-daemon` background proxy
+    /// Start the local `jj-server-daemon` background proxy
     Start {
-        /// Optional default upstream `jj-cc-server` URL
+        /// Optional default upstream `jj-server` URL
         #[arg(long)]
         upstream: Option<String>,
         /// Optional Unix domain socket override
@@ -76,22 +76,22 @@ pub enum DaemonSubcommand {
         #[arg(long)]
         max_disk_cache_mb: Option<u64>,
     },
-    /// Stop the running `jj-cc-daemon` process
+    /// Stop the running `jj-server-daemon` process
     Stop,
-    /// Show live `jj-cc-daemon` endpoint, PID, and L1/L2 cache hit statistics
+    /// Show live `jj-server-daemon` endpoint, PID, and L1/L2 cache hit statistics
     Status,
-    /// Enable `jj-cc-daemon` routing for local Commit Cloud commands
+    /// Enable `jj-server-daemon` routing for local JJ Server commands
     Enable,
-    /// Disable `jj-cc-daemon` routing and connect directly to `jj-cc-server`
+    /// Disable `jj-server-daemon` routing and connect directly to `jj-server`
     Disable,
     /// Purge cached objects in the local L2 disk CAS directory
     ClearCache,
 }
 
-pub async fn cmd_cc_daemon(args: &DaemonArgs) -> Result<(), CommandError> {
+pub async fn cmd_server_daemon(args: &DaemonArgs) -> Result<(), CommandError> {
     if (args.enable || args.disable || args.status_flag) && args.action.is_some() {
         return Err(user_error(
-            "Cannot combine legacy flags (`--enable`, `--disable`, `--status`) with a `jj cc daemon` subcommand; pass either a subcommand or a single flag.",
+            "Cannot combine legacy flags (`--enable`, `--disable`, `--status`) with a `jj server daemon` subcommand; pass either a subcommand or a single flag.",
         ));
     }
     if args.enable {
@@ -133,7 +133,7 @@ fn handle_enable(enabled: bool) -> Result<(), CommandError> {
     let cfg_path = set_user_daemon_enabled(enabled)
         .map_err(|e| user_error(format!("Failed to update daemon preference: {e}")))?;
     println!(
-        "Local jj-cc-daemon routing {} ({})",
+        "Local jj-server-daemon routing {} ({})",
         if enabled { "enabled" } else { "disabled" },
         cfg_path.display()
     );
@@ -160,7 +160,7 @@ fn check_already_running_start_flags(
             .or(info.tcp_addr.as_deref())
             .unwrap_or("<unknown>");
         return Err(user_error(format!(
-            "jj-cc-daemon is already running (pid {}, endpoint {endpoint}); cannot apply startup flags (--upstream/--socket/--listen/--idle-timeout-secs/--max-disk-cache-mb) to an existing daemon. Run `jj cc daemon stop` first and then re-run `jj cc daemon start`.",
+            "jj-server-daemon is already running (pid {}, endpoint {endpoint}); cannot apply startup flags (--upstream/--socket/--listen/--idle-timeout-secs/--max-disk-cache-mb) to an existing daemon. Run `jj server daemon stop` first and then re-run `jj server daemon start`.",
             info.pid
         )));
     }
@@ -223,7 +223,7 @@ async fn handle_start(
         Ok((info, false))
     })
     .await
-    .map_err(|e| user_error(format!("Failed to start jj-cc-daemon: {e}")))?;
+    .map_err(|e| user_error(format!("Failed to start jj-server-daemon: {e}")))?;
 
     let endpoint = info
         .socket_path
@@ -240,11 +240,11 @@ async fn handle_start(
             max_disk_cache_mb,
         )?;
         println!(
-            "jj-cc-daemon is already running (pid {}, endpoint {endpoint})",
+            "jj-server-daemon is already running (pid {}, endpoint {endpoint})",
             info.pid
         );
     } else {
-        println!("Started jj-cc-daemon (pid {}) on {endpoint}", info.pid);
+        println!("Started jj-server-daemon (pid {}) on {endpoint}", info.pid);
     }
     Ok(())
 }
@@ -260,14 +260,14 @@ async fn handle_stop() -> Result<(), CommandError> {
     let state_dir = default_daemon_state_dir();
     if state_dir.as_os_str().is_empty() {
         return Err(user_error(
-            "Cannot determine daemon state directory (set XDG_RUNTIME_DIR, HOME, or JJ_CC_DAEMON_DIR)",
+            "Cannot determine daemon state directory (set XDG_RUNTIME_DIR, HOME, or JJ_SERVER_DAEMON_DIR)",
         ));
     }
     #[cfg(unix)]
     match verify_private_state_dir(&state_dir) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            println!("jj-cc-daemon is not running.");
+            println!("jj-server-daemon is not running.");
             return Ok(());
         }
         Err(err) => {
@@ -286,7 +286,7 @@ async fn handle_stop() -> Result<(), CommandError> {
             ))
         })?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            println!("jj-cc-daemon is not running.");
+            println!("jj-server-daemon is not running.");
             return Ok(());
         }
         Err(err) => {
@@ -306,7 +306,7 @@ async fn handle_stop() -> Result<(), CommandError> {
             return Ok(StopOutcome::NotRunning);
         };
 
-        // Allow connecting across wire-version mismatches so `jj cc daemon stop` can always
+        // Allow connecting across wire-version mismatches so `jj server daemon stop` can always
         // stop an older or newer daemon before restarting.
         let live = connect_existing_daemon_any_version_verified(&st_stop)
             .await
@@ -347,11 +347,11 @@ async fn handle_stop() -> Result<(), CommandError> {
     .map_err(|e| user_error(format!("{e}")))?;
 
     match outcome {
-        StopOutcome::NotRunning => println!("jj-cc-daemon is not running."),
+        StopOutcome::NotRunning => println!("jj-server-daemon is not running."),
         StopOutcome::CleanedStale(pid) => {
-            println!("jj-cc-daemon is not running (removed stale state for pid {pid}).");
+            println!("jj-server-daemon is not running (removed stale state for pid {pid}).");
         }
-        StopOutcome::Stopped(pid) => println!("Stopped jj-cc-daemon (pid {pid})."),
+        StopOutcome::Stopped(pid) => println!("Stopped jj-server-daemon (pid {pid})."),
     }
     Ok(())
 }
@@ -408,7 +408,7 @@ where
         }
         return match probe_live().await {
             Ok(true) => Err(format!(
-                "Refusing to stop pid {} because OS process inspection indicates it is not jj-cc-daemon; live runtime files were left untouched",
+                "Refusing to stop pid {} because OS process inspection indicates it is not jj-server-daemon; live runtime files were left untouched",
                 info.pid
             )),
             Ok(false) => {
@@ -466,7 +466,7 @@ where
     }
 
     Err(format!(
-        "Timed out waiting for jj-cc-daemon (pid {}) to exit; check `jj cc daemon status`",
+        "Timed out waiting for jj-server-daemon (pid {}) to exit; check `jj server daemon status`",
         info.pid
     ))
 }
@@ -475,13 +475,13 @@ fn unresponsive_daemon_timeout_error(pid: u32) -> String {
     #[cfg(unix)]
     {
         format!(
-            "jj-cc-daemon (pid {pid}) is still running but not responding to health checks and did not exit after SIGTERM; socket and daemon.json were left intact. Inspect the process and resume or force-stop it (for example `kill -CONT {pid}` or `kill -9 {pid}`), then rerun `jj cc daemon stop`."
+            "jj-server-daemon (pid {pid}) is still running but not responding to health checks and did not exit after SIGTERM; socket and daemon.json were left intact. Inspect the process and resume or force-stop it (for example `kill -CONT {pid}` or `kill -9 {pid}`), then rerun `jj server daemon stop`."
         )
     }
     #[cfg(not(unix))]
     {
         format!(
-            "jj-cc-daemon (pid {pid}) is still running but not responding to health checks and did not exit after termination; socket and daemon.json were left intact. Inspect or terminate pid {pid} manually, then rerun `jj cc daemon stop`."
+            "jj-server-daemon (pid {pid}) is still running but not responding to health checks and did not exit after termination; socket and daemon.json were left intact. Inspect or terminate pid {pid} manually, then rerun `jj server daemon stop`."
         )
     }
 }
@@ -508,7 +508,7 @@ where
         }
         PidMatch::Unknown => {
             return Err(format!(
-                "jj-cc-daemon (pid {}) did not respond to health checks and OS process inspection could not verify whether pid {} is still a live jj-cc-daemon; socket and daemon.json were left intact. Inspect pid {} manually, stop it if it is jj-cc-daemon, and rerun `jj cc daemon stop`.",
+                "jj-server-daemon (pid {}) did not respond to health checks and OS process inspection could not verify whether pid {} is still a live jj-server-daemon; socket and daemon.json were left intact. Inspect pid {} manually, stop it if it is jj-server-daemon, and rerun `jj server daemon stop`.",
                 recorded.pid, recorded.pid, recorded.pid
             ));
         }
@@ -516,7 +516,7 @@ where
     }
 
     // The health probe failed or timed out, but OS process inspection confirms `recorded.pid` is
-    // still a live `jj-cc-daemon` (for example busy or `SIGSTOP`ped). Attempt graceful termination
+    // still a live `jj-server-daemon` (for example busy or `SIGSTOP`ped). Attempt graceful termination
     // with OS PID re-verification and keep discovery files intact unless the process exits.
     let signaled = signal_fn(recorded.pid, false)?;
     if !signaled {
@@ -565,7 +565,7 @@ where
 
 fn cleanup_stale_runtime_files(
     state_dir: &Path,
-    expected: &cc_lib::daemon_client::DaemonRuntimeInfo,
+    expected: &jj_server_lib::daemon_client::DaemonRuntimeInfo,
 ) {
     let still_matches = read_daemon_runtime_info(state_dir).is_some_and(|cur| {
         cur.pid == expected.pid && cur.started_unix_secs == expected.started_unix_secs
@@ -604,9 +604,9 @@ async fn handle_status() -> Result<(), CommandError> {
     println!(
         "Client routing: {}",
         if enabled {
-            "enabled (via jj-cc-daemon)"
+            "enabled (via jj-server-daemon)"
         } else {
-            "direct (enable with `jj cc daemon enable` or JJ_CC_USE_DAEMON=1)"
+            "direct (enable with `jj server daemon enable` or JJ_SERVER_USE_DAEMON=1)"
         }
     );
     println!("Preference file: {}", user_daemon_config_path().display());
@@ -667,13 +667,13 @@ fn unresponsive_daemon_clear_cache_error(pid: u32) -> String {
     #[cfg(unix)]
     {
         format!(
-            "jj-cc-daemon (pid {pid}) is still running but not responding to health checks; refusing to clear the L2 cache while it is alive. Resume or stop it first (for example `kill -CONT {pid}` or `kill -9 {pid}`, then `jj cc daemon stop`) before running `jj cc daemon clear-cache`."
+            "jj-server-daemon (pid {pid}) is still running but not responding to health checks; refusing to clear the L2 cache while it is alive. Resume or stop it first (for example `kill -CONT {pid}` or `kill -9 {pid}`, then `jj server daemon stop`) before running `jj server daemon clear-cache`."
         )
     }
     #[cfg(not(unix))]
     {
         format!(
-            "jj-cc-daemon (pid {pid}) is still running but not responding to health checks; refusing to clear the L2 cache while it is alive. Stop pid {pid} manually and run `jj cc daemon stop` before running `jj cc daemon clear-cache`."
+            "jj-server-daemon (pid {pid}) is still running but not responding to health checks; refusing to clear the L2 cache while it is alive. Stop pid {pid} manually and run `jj server daemon stop` before running `jj server daemon clear-cache`."
         )
     }
 }
@@ -696,7 +696,7 @@ where
         .map_err(|e| format!("Daemon probe failed: {e}"))?
     {
         return Err(format!(
-            "jj-cc-daemon (pid {pid}) is running; stop it first with `jj cc daemon stop` before clearing the L2 cache"
+            "jj-server-daemon (pid {pid}) is running; stop it first with `jj server daemon stop` before clearing the L2 cache"
         ));
     }
 
@@ -707,7 +707,7 @@ where
             }
             PidMatch::Unknown => {
                 return Err(format!(
-                    "jj-cc-daemon (pid {}) did not respond to health checks and OS process inspection could not verify whether pid {} is still a live jj-cc-daemon; refusing to clear the L2 cache. Inspect pid {} manually, stop it if it is jj-cc-daemon, run `jj cc daemon stop`, and retry `jj cc daemon clear-cache`.",
+                    "jj-server-daemon (pid {}) did not respond to health checks and OS process inspection could not verify whether pid {} is still a live jj-server-daemon; refusing to clear the L2 cache. Inspect pid {} manually, stop it if it is jj-server-daemon, run `jj server daemon stop`, and retry `jj server daemon clear-cache`.",
                     recorded.pid, recorded.pid, recorded.pid
                 ));
             }
@@ -740,7 +740,7 @@ async fn handle_clear_cache() -> Result<(), CommandError> {
     let cache_dir = default_daemon_cache_dir();
     if cache_dir.as_os_str().is_empty() {
         return Err(user_error(
-            "Cannot determine daemon cache directory (set HOME, XDG_CACHE_HOME, or JJ_CC_CACHE_DIR)",
+            "Cannot determine daemon cache directory (set HOME, XDG_CACHE_HOME, or JJ_SERVER_CACHE_DIR)",
         ));
     }
 
@@ -771,10 +771,10 @@ async fn handle_clear_cache() -> Result<(), CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cc_lib::daemon_client::DAEMON_WIRE_VERSION;
+    use jj_server_lib::daemon_client::DAEMON_WIRE_VERSION;
 
     #[tokio::test]
-    async fn cmd_cc_daemon_rejects_legacy_flags_combined_with_subcommand() {
+    async fn cmd_server_daemon_rejects_legacy_flags_combined_with_subcommand() {
         for args in [
             DaemonArgs {
                 enable: true,
@@ -795,7 +795,7 @@ mod tests {
                 action: Some(DaemonSubcommand::ClearCache),
             },
         ] {
-            let err = cmd_cc_daemon(&args)
+            let err = cmd_server_daemon(&args)
                 .await
                 .expect_err("combining legacy flags with a subcommand must return user_error");
             let formatted = format!("{err:?}");
@@ -984,7 +984,7 @@ mod tests {
         let err = check_already_running_start_flags(&info, None, None, None, Some(60), None)
             .expect_err("explicit --idle-timeout-secs on running daemon must fail");
         assert!(
-            format!("{err:?}").contains("jj cc daemon stop"),
+            format!("{err:?}").contains("jj server daemon stop"),
             "error should guide user to stop daemon first: {err:?}"
         );
         let disk_err = check_already_running_start_flags(&info, None, None, None, None, Some(4096))
@@ -1042,7 +1042,7 @@ mod tests {
             default_upstream: None,
             started_unix_secs: 555,
             secret: None,
-            wire_version: cc_common::DAEMON_WIRE_VERSION,
+            wire_version: jj_server_common::DAEMON_WIRE_VERSION,
         };
         let format_runtime_json = |r: &DaemonRuntimeInfo| {
             format!(

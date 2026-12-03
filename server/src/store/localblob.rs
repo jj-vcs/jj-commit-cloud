@@ -216,7 +216,7 @@ fn copy_temp_and_rename(
     let mut tmp_file = create_new_private_file(tmp_path)
         .map_err(|e| StoreError::Backend(format!("failed to create temp blob file: {e}")))?;
 
-    let mut buf = vec![0u8; cc_common::FILE_STREAM_CHUNK_SIZE];
+    let mut buf = vec![0u8; jj_server_common::FILE_STREAM_CHUNK_SIZE];
     let mut copied = 0u64;
     loop {
         if deadline.is_some_and(|d| d <= std::time::Instant::now()) {
@@ -586,7 +586,8 @@ impl BlobStore for LocalFsBlobStore {
             move |tx| async move {
                 let mut remaining = expected_len;
                 while remaining > 0 {
-                    let to_read = remaining.min(cc_common::FILE_STREAM_CHUNK_SIZE as u64) as usize;
+                    let to_read =
+                        remaining.min(jj_server_common::FILE_STREAM_CHUNK_SIZE as u64) as usize;
                     let mut buf = vec![0u8; to_read];
                     match file.read(&mut buf).await {
                         Ok(0) => {
@@ -812,7 +813,7 @@ mod tests {
         let mut chunk_count = 0usize;
         while let Some(chunk) = rx.recv().await {
             let chunk = chunk.unwrap();
-            assert!(chunk.len() <= cc_common::FILE_STREAM_CHUNK_SIZE);
+            assert!(chunk.len() <= jj_server_common::FILE_STREAM_CHUNK_SIZE);
             received.extend_from_slice(&chunk);
             chunk_count += 1;
         }

@@ -15,7 +15,7 @@
 //! Background process spawning and marker-verified process-tree termination for `cargo xtask`.
 //!
 //! # Authority and Crash-Safety Ordering
-//! Starts background processes in their own Unix process group and appends output to `.jj-cc`
+//! Starts background processes in their own Unix process group and appends output to `.jj-server`
 //! logs. Teardown inspects live command lines before signaling `SIGTERM` and escalates to
 //! `SIGKILL` only when the recorded marker still matches, preventing signals to reused PIDs.
 
@@ -64,7 +64,7 @@ where
     spawn_bg_child_inner(bin, args, envs, false, log_path)
 }
 
-/// Starts a managed `jj-cc-server` process in the background after clearing ambient server env
+/// Starts a managed `jj-server` process in the background after clearing ambient server env
 /// variables so host shell overrides cannot leak into local topologies.
 pub(super) fn spawn_bg_server_child<I, S>(
     bin: &Path,
@@ -149,8 +149,8 @@ fn terminate_windows_tree(pid: u32) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Command-line marker of native jj-cc-server processes.
-pub(super) const SERVER_PROCESS_MARKER: &str = "jj-cc-server";
+/// Command-line marker of native jj-server processes.
+pub(super) const SERVER_PROCESS_MARKER: &str = "jj-server";
 
 /// Markers accepted for bare PIDs recorded by earlier xtask versions.
 const LEGACY_PROCESS_MARKERS: &[&str] = &[
@@ -189,12 +189,42 @@ pub(super) fn stop_process(pid: u32, markers: &[&str]) -> Result<(), String> {
     stop_process_with_timeouts(pid, markers, Duration::from_secs(5), Duration::from_secs(2))
 }
 
+/// Live OS process identity inspected before signaling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProcessInfo {
+    /// Exact executable path (`argv[0]` on Linux, `ps -o comm=` on macOS/BSD,
+    /// `ExecutablePath` on Windows), preserved without splitting on spaces.
+    pub(super) argv0: Option<String>,
+    /// Full command line for diagnostics and multi-token markers.
+    pub(super) cmdline: String,
+}
+
+/// Returns `true` if `info` matches `marker`.
+///
+/// For `SERVER_PROCESS_MARKER` (`"jj-server"`), matches only the exact `argv0` executable
+/// basename (ignoring directory components and an optional `.exe` suffix) so processes launched
+/// from a checkout directory named `jj-server/` or containing `jj-server` with spaces (such as
+/// `xtask` or `jj-server-daemon`) are never falsely treated as managed `jj-server` processes,
+/// and managed `jj-server` binaries inside paths containing spaces are still recognized.
+pub(super) fn process_matches_marker(info: &ProcessInfo, marker: &str) -> bool {
+    if marker == SERVER_PROCESS_MARKER {
+        let Some(argv0) = info.argv0.as_deref() else {
+            return false;
+        };
+        let basename = argv0.rsplit(['/', '\\']).next().unwrap_or("");
+        return basename == SERVER_PROCESS_MARKER || basename.eq_ignore_ascii_case("jj-server.exe");
+    }
+    info.cmdline.contains(marker)
+}
+
 fn wait_until_process_exits(pid: u32, markers: &[&str], timeout: Duration) -> Result<bool, String> {
     let deadline = Instant::now() + timeout;
     loop {
-        match process_command_line(pid)? {
+        match inspect_process(pid)? {
             None => return Ok(true),
-            Some(cur) if !markers.iter().any(|m| cur.contains(m)) => return Ok(true),
+            Some(cur) if !markers.iter().any(|m| process_matches_marker(&cur, m)) => {
+                return Ok(true);
+            }
             Some(_) => {}
         }
         if Instant::now() >= deadline {
@@ -210,12 +240,13 @@ pub(super) fn stop_process_with_timeouts(
     term_timeout: Duration,
     kill_timeout: Duration,
 ) -> Result<(), String> {
-    let Some(cmdline) = process_command_line(pid)? else {
+    let Some(info) = inspect_process(pid)? else {
         return Ok(());
     };
-    if !markers.iter().any(|m| cmdline.contains(m)) {
+    if !markers.iter().any(|m| process_matches_marker(&info, m)) {
         println!(
-            "    Leaving PID {pid} alone: it now runs `{cmdline}`, not a process xtask started"
+            "    Leaving PID {pid} alone: it now runs `{}`, not a process xtask started",
+            info.cmdline
         );
         return Ok(());
     }
@@ -230,7 +261,10 @@ pub(super) fn stop_process_with_timeouts(
         if wait_until_process_exits(pid, markers, kill_timeout)? {
             return Ok(());
         }
-        Err(format!("failed to stop `{cmdline}` even after SIGKILL"))
+        Err(format!(
+            "failed to stop `{}` even after SIGKILL",
+            info.cmdline
+        ))
     }
     #[cfg(windows)]
     {
@@ -238,12 +272,12 @@ pub(super) fn stop_process_with_timeouts(
         if wait_until_process_exits(pid, markers, term_timeout.max(kill_timeout))? {
             return Ok(());
         }
-        Err(format!("failed to stop `{cmdline}`"))
+        Err(format!("failed to stop `{}`", info.cmdline))
     }
 }
 
-/// Parses `ps -p <pid> -o stat=,command=` output on macOS/BSD, returning `None` for unreaped
-/// zombie processes (`Z*`) or empty command lines.
+/// Parses `ps -p <pid> -o stat=,command=` (or `stat=,comm=`) output on macOS/BSD, returning
+/// `None` for unreaped zombie processes (`Z*`) or empty command lines.
 #[cfg(any(all(unix, not(target_os = "linux")), test))]
 pub(super) fn parse_ps_stat_and_command(output: &str) -> Option<String> {
     let line = output.lines().map(str::trim).find(|l| !l.is_empty())?;
@@ -253,6 +287,56 @@ pub(super) fn parse_ps_stat_and_command(output: &str) -> Option<String> {
     }
     let cmd = rest.trim();
     (!cmd.is_empty()).then(|| cmd.to_string())
+}
+
+/// Parses raw NUL-delimited bytes from Linux `/proc/<pid>/cmdline`, preserving exact `argv[0]`
+/// even when the executable path contains spaces.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_linux_proc_cmdline(raw: &[u8]) -> Option<ProcessInfo> {
+    let mut parts = raw.split(|&b| b == 0);
+    let first = parts.next().unwrap_or(&[]);
+    let argv0 = (!first.is_empty()).then(|| String::from_utf8_lossy(first).into_owned());
+    let cmdline = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cmdline = cmdline.trim().to_string();
+    (!cmdline.is_empty()).then_some(ProcessInfo { argv0, cmdline })
+}
+
+/// Parses a two-line PowerShell response (`ExecutablePath\nCommandLine`) on Windows, falling
+/// back to a quoted/leading `argv[0]` token only when `ExecutablePath` is empty.
+#[cfg(any(windows, test))]
+pub(super) fn parse_windows_process_info(output: &str) -> Option<ProcessInfo> {
+    let mut lines = output.lines();
+    let exe_line = lines.next().unwrap_or("").trim();
+    let cmd_line = lines.collect::<Vec<_>>().join(" ");
+    let cmdline = cmd_line.trim().to_string();
+    if cmdline.is_empty() && exe_line.is_empty() {
+        return None;
+    }
+    let argv0 = if !exe_line.is_empty() {
+        Some(exe_line.to_string())
+    } else {
+        let trimmed = cmdline.trim_start();
+        let tok = if let Some(rest) = trimmed.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        };
+        (!tok.is_empty()).then(|| tok.to_string())
+    };
+    let display = if cmdline.is_empty() {
+        exe_line.to_string()
+    } else {
+        cmdline
+    };
+    Some(ProcessInfo {
+        argv0,
+        cmdline: display,
+    })
 }
 
 /// Linux `errno-base.h` `ESRCH`: returned by `read(2)` on `/proc/<pid>/cmdline` when a process
@@ -265,33 +349,50 @@ pub(super) fn is_linux_proc_gone_error(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(LINUX_ESRCH)
 }
 
-/// Returns the command line of `pid`, or `None` when no such process is running.
-pub(super) fn process_command_line(pid: u32) -> Result<Option<String>, String> {
+/// Returns the inspected executable path and command line of `pid`, or `None` when not running.
+pub(super) fn inspect_process(pid: u32) -> Result<Option<ProcessInfo>, String> {
     #[cfg(target_os = "linux")]
-    let cmdline = match fs::read(format!("/proc/{pid}/cmdline")) {
-        Ok(raw) => String::from_utf8_lossy(&raw).replace('\0', " "),
-        Err(e) if is_linux_proc_gone_error(&e) => return Ok(None),
-        Err(e) => return Err(format!("cannot read /proc/{pid}/cmdline: {e}")),
-    };
+    {
+        match fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(raw) => Ok(parse_linux_proc_cmdline(&raw)),
+            Err(e) if is_linux_proc_gone_error(&e) => Ok(None),
+            Err(e) => Err(format!("cannot read /proc/{pid}/cmdline: {e}")),
+        }
+    }
     #[cfg(all(unix, not(target_os = "linux")))]
-    let cmdline = {
-        let out = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "stat=,command="])
+    {
+        let out_cmd = Command::new("ps")
+            .args(["-ww", "-p", &pid.to_string(), "-o", "stat=,command="])
             .output()
             .map_err(|e| format!("cannot run `ps`: {e}"))?;
-        // `ps -p` exits non-zero when no process has that PID.
-        if !out.status.success() {
+        if !out_cmd.status.success() {
             return Ok(None);
         }
-        let Some(cmd) = parse_ps_stat_and_command(&String::from_utf8_lossy(&out.stdout)) else {
+        let Some(cmdline) = parse_ps_stat_and_command(&String::from_utf8_lossy(&out_cmd.stdout))
+        else {
             return Ok(None);
         };
-        cmd
-    };
+        let out_comm = Command::new("ps")
+            .args(["-ww", "-p", &pid.to_string(), "-o", "stat=,comm="])
+            .output()
+            .map_err(|e| format!("cannot run `ps`: {e}"))?;
+        if !out_comm.status.success() {
+            return Ok(None);
+        }
+        let Some(argv0) = parse_ps_stat_and_command(&String::from_utf8_lossy(&out_comm.stdout))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ProcessInfo {
+            argv0: Some(argv0),
+            cmdline,
+        }))
+    }
     #[cfg(windows)]
-    let cmdline = {
-        let query =
-            format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine");
+    {
+        let query = format!(
+            "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; if ($p) {{ Write-Output ([string]$p.ExecutablePath); Write-Output ([string]$p.CommandLine) }}"
+        );
         let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &query])
             .output()
@@ -302,9 +403,8 @@ pub(super) fn process_command_line(pid: u32) -> Result<Option<String>, String> {
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
-    let cmdline = cmdline.trim().to_string();
-    // Zombies and kernel threads have empty command lines; neither is a process to stop.
-    Ok((!cmdline.is_empty()).then_some(cmdline))
+        Ok(parse_windows_process_info(&String::from_utf8_lossy(
+            &out.stdout,
+        )))
+    }
 }

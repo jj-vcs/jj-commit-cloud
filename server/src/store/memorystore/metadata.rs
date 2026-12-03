@@ -28,9 +28,9 @@ use std::ops::Bound;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
-use cc_common::backend::*;
-use cc_common::op_store::*;
-use cc_common::workspace::WorkspaceState;
+use jj_server_common::backend::*;
+use jj_server_common::op_store::*;
+use jj_server_common::workspace::WorkspaceState;
 
 use super::{CommitId, MemoryMetadataStore, OpId, RepoMeta, StoredCommit};
 use crate::store::{BlobRecord, MetadataStore, StoreError, StoreResult};
@@ -138,7 +138,7 @@ impl MetadataStore for MemoryMetadataStore {
             .or_else(|| existing.and_then(|m| m.name.clone()));
         let op_heads = existing
             .map(|m| m.op_heads.clone())
-            .unwrap_or_else(|| vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()]);
+            .unwrap_or_else(|| vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()]);
         repos.insert(
             repo_id.to_string(),
             RepoMeta {

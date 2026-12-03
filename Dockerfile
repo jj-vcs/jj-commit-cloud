@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Multi-target container build for jj-cc-server, jj-cc-daemon, custom jj CLI, and xtask smoke runner.
+# Multi-target container build for jj-server, jj-server-daemon, custom jj CLI, and xtask smoke runner.
 # - Default target (`server`): minimal runtime image for Cloud Run, GKE, GCE, and Compose.
-# - `--target cli`: runtime image with custom `jj`, `jj-cc-daemon`, and `xtask` for containerized workflows.
+# - `--target cli`: runtime image with custom `jj`, `jj-server-daemon`, and `xtask` for containerized workflows.
 # - `--target bins`: scratch export stage for extracting compiled Linux binaries (`--output ./bin`).
 FROM docker.io/library/rust:bookworm AS builder
 
@@ -41,19 +41,16 @@ RUN mkdir -p common/src lib/src server/src daemon/src cli/src testutils/src xtas
     && printf 'fn main() {}\n' > cli/src/main.rs \
     && printf 'fn main() {}\n' > xtask/src/main.rs \
     && cargo build --locked --release \
-        -p jj-commit-cloud-server --bin jj-cc-server \
-        -p jj-commit-cloud-daemon --bin jj-cc-daemon \
+        -p jj-server --bin jj-server \
+        -p jj-server-daemon --bin jj-server-daemon \
         -p cli --bin jj \
         -p xtask --bin xtask \
     && rm -rf common/build.rs common/src lib/src server/src daemon/src cli/src testutils/src xtask/src \
-        target/release/build/cc-common* \
-        target/release/.fingerprint/cc-common* \
-        target/release/.fingerprint/cc-lib* \
-        target/release/.fingerprint/jj-commit-cloud* \
+        target/release/build/jj-server* \
+        target/release/.fingerprint/jj-server* \
         target/release/.fingerprint/cli* \
         target/release/.fingerprint/xtask* \
-        target/release/deps/libcc_* \
-        target/release/deps/libjj_commit_cloud_* \
+        target/release/deps/libjj_server* \
         target/release/deps/jj* \
         target/release/deps/xtask* \
         target/release/jj* \
@@ -68,13 +65,13 @@ COPY testutils ./testutils
 COPY xtask ./xtask
 
 # common/build.rs falls back to vendored protoc, so external protobuf-compiler is optional.
-RUN rm -rf target/release/build/cc-common* target/release/build/cc-lib* target/release/build/jj-commit-cloud* target/release/build/cli* target/release/build/xtask* target/release/.fingerprint/cc-common* target/release/.fingerprint/cc-lib* target/release/.fingerprint/jj-commit-cloud* target/release/.fingerprint/cli* target/release/.fingerprint/xtask* \
+RUN rm -rf target/release/build/jj-server* target/release/build/cli* target/release/build/xtask* target/release/.fingerprint/jj-server* target/release/.fingerprint/cli* target/release/.fingerprint/xtask* \
     && find common lib server daemon cli testutils xtask -type f -exec touch {} + \
     && mkdir -p /data \
     && chmod 0700 /data \
     && cargo build --locked --release \
-    -p jj-commit-cloud-server --bin jj-cc-server \
-    -p jj-commit-cloud-daemon --bin jj-cc-daemon \
+    -p jj-server --bin jj-server \
+    -p jj-server-daemon --bin jj-server-daemon \
     -p cli --bin jj \
     -p xtask --bin xtask
 
@@ -86,50 +83,50 @@ RUN apt-get update \
     && chown 65534:65534 /home/jj \
     && chmod 0700 /home/jj
 COPY --from=builder /app/target/release/jj /usr/local/bin/jj
-COPY --from=builder /app/target/release/jj-cc-daemon /usr/local/bin/jj-cc-daemon
+COPY --from=builder /app/target/release/jj-server-daemon /usr/local/bin/jj-server-daemon
 COPY --from=builder /app/target/release/xtask /usr/local/bin/xtask
 ENV HOME=/home/jj
 USER 65534:65534
 ENTRYPOINT ["jj"]
 
-# `--target try`: one self-contained image for a first look. It adds jj-cc-server to the client
+# `--target try`: one self-contained image for a first look. It adds jj-server to the client
 # image and starts it on loopback inside the container before opening a shell.
 FROM cli AS try
-COPY --from=builder /app/target/release/jj-cc-server /usr/local/bin/jj-cc-server
-COPY --chmod=0755 deploy/try/entrypoint.sh /usr/local/bin/jj-cc-try
-ENTRYPOINT ["/usr/local/bin/jj-cc-try"]
+COPY --from=builder /app/target/release/jj-server /usr/local/bin/jj-server
+COPY --chmod=0755 deploy/try/entrypoint.sh /usr/local/bin/jj-server-try
+ENTRYPOINT ["/usr/local/bin/jj-server-try"]
 CMD ["bash"]
 
 FROM scratch AS bins
-COPY --from=builder /app/target/release/jj-cc-server /jj-cc-server
-COPY --from=builder /app/target/release/jj-cc-daemon /jj-cc-daemon
+COPY --from=builder /app/target/release/jj-server /jj-server
+COPY --from=builder /app/target/release/jj-server-daemon /jj-server-daemon
 COPY --from=builder /app/target/release/jj /jj
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS server
 COPY --from=builder --chown=65532:65532 --chmod=0700 /data /data
-COPY --from=builder /app/target/release/jj-cc-server /usr/local/bin/jj-cc-server
+COPY --from=builder /app/target/release/jj-server /usr/local/bin/jj-server
 
 USER 65532:65532
 VOLUME ["/data"]
 ENV HOST=0.0.0.0
 ENV PORT=8080
-# Leave BLOB_PATH unset so STORE_TYPE=sqlite defaults to /data/commit_cloud.db.blobs,
+# Leave BLOB_PATH unset so STORE_TYPE=sqlite defaults to /data/jj_server.db.blobs,
 # STORE_TYPE=memory defaults to in-memory blobs, and STORE_TYPE=spanner or
 # STORE_TYPE=postgres fail closed at startup unless a durable blob store
 # (GCS_BUCKET, S3_BUCKET, or BLOB_PATH) or explicit BLOB_STORE=memory is configured.
 # On Cloud Run (K_SERVICE set), SQLite and local filesystem blobs fail closed so this
 # default SQLite image never silently runs ephemeral local storage on /data.
-ENV STORE_TYPE=sqlite SQLITE_PATH=/data/commit_cloud.db
+ENV STORE_TYPE=sqlite SQLITE_PATH=/data/jj_server.db
 EXPOSE 8080
 
 # Non-loopback HOST=0.0.0.0 fails closed unless authentication is configured via
-# static Bearer tokens (JJ_CC_SERVER_AUTH_TOKEN or JJ_CC_SERVER_AUTH_TOKEN_FILE),
-# OIDC JWT validation (JJ_CC_AUTH_OIDC_ISSUER + JJ_CC_AUTH_OIDC_AUDIENCE), or
-# Kubernetes TokenReview (JJ_CC_AUTH_K8S_TOKENREVIEW_URL + JJ_CC_AUTH_K8S_TOKENREVIEW_AUD), or
-# unless JJ_CC_ALLOW_UNAUTHENTICATED=true is set behind an authenticating proxy (for example
+# static Bearer tokens (JJ_SERVER_AUTH_TOKEN or JJ_SERVER_AUTH_TOKEN_FILE),
+# OIDC JWT validation (JJ_SERVER_AUTH_OIDC_ISSUER + JJ_SERVER_AUTH_OIDC_AUDIENCE), or
+# Kubernetes TokenReview (JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL + JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD), or
+# unless JJ_SERVER_ALLOW_UNAUTHENTICATED=true is set behind an authenticating proxy (for example
 # Cloud Run IAM or an isolated container network).
-# Server flags from `jj-cc-server --help` read directly from environment variables,
+# Server flags from `jj-server --help` read directly from environment variables,
 # including HOST, PORT, METRICS_LISTEN, STORE_TYPE, BLOB_STORE, SQLITE_PATH,
 # POSTGRES_URL / DATABASE_URL, SPANNER_DATABASE, BLOB_PATH, S3_BUCKET / S3_ENDPOINT,
 # GCS_BUCKET / GCS_PEER_BUCKETS, and the auth variables above.
-ENTRYPOINT ["/usr/local/bin/jj-cc-server"]
+ENTRYPOINT ["/usr/local/bin/jj-server"]

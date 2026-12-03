@@ -23,11 +23,11 @@ use super::schema::*;
 use super::*;
 
 use crate::store::StoreError;
-use cc_common::backend::{File, TreeEntry, TreeValue, tree_value};
 use google_cloud_gax::error::rpc::{Code as RpcCode, Status as RpcStatus};
 use google_cloud_spanner::key;
 use google_cloud_spanner::key::KeySet;
 use google_cloud_spanner::mutation::Mutation;
+use jj_server_common::backend::{File, TreeEntry, TreeValue, tree_value};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -617,7 +617,7 @@ async fn connect_rejects_emulator_without_endpoint_before_network() {
 #[test]
 fn spanner_watermark_encode_decode_roundtrip_and_rejects_malformed() {
     let ts = "2026-11-27T07:00:00.123456789Z";
-    let cid = vec![0xde; cc_common::COMMIT_ID_LENGTH];
+    let cid = vec![0xde; jj_server_common::COMMIT_ID_LENGTH];
     let encoded = encode_spanner_watermark(ts, &cid);
     assert_eq!(
         decode_spanner_watermark(&encoded).unwrap(),
@@ -689,7 +689,7 @@ fn commit_inserted_at_shard_is_deterministic_in_range_and_balanced() {
     assert!((0..COMMIT_INSERTED_AT_SHARDS).contains(&empty_shard));
     assert_eq!(empty_shard, commit_inserted_at_shard(&[]));
 
-    let sample = [0xab; cc_common::COMMIT_ID_LENGTH];
+    let sample = [0xab; jj_server_common::COMMIT_ID_LENGTH];
     let sample_shard = commit_inserted_at_shard(&sample);
     assert!((0..COMMIT_INSERTED_AT_SHARDS).contains(&sample_shard));
     assert_eq!(sample_shard, commit_inserted_at_shard(&sample));
@@ -698,7 +698,7 @@ fn commit_inserted_at_shard_is_deterministic_in_range_and_balanced() {
     // must hit every shard evenly.
     let mut counts = [0usize; COMMIT_INSERTED_AT_SHARDS as usize];
     for idx in 0u32..1_600 {
-        let mut id = [0u8; cc_common::COMMIT_ID_LENGTH];
+        let mut id = [0u8; jj_server_common::COMMIT_ID_LENGTH];
         id[16..20].copy_from_slice(&idx.to_be_bytes());
         let shard = commit_inserted_at_shard(&id);
         assert!((0..COMMIT_INSERTED_AT_SHARDS).contains(&shard));
@@ -713,7 +713,7 @@ fn commit_inserted_at_shard_is_deterministic_in_range_and_balanced() {
 
     // Upper-nibble-only variations also spread across multiple shards.
     let upper_shards: HashSet<i64> = (0u8..16)
-        .map(|n| commit_inserted_at_shard(&[n << 4; cc_common::COMMIT_ID_LENGTH]))
+        .map(|n| commit_inserted_at_shard(&[n << 4; jj_server_common::COMMIT_ID_LENGTH]))
         .collect();
     assert!(
         upper_shards.len() >= 6,
@@ -1143,12 +1143,12 @@ fn validate_workspaces_information_schema_snapshot_checks_all_invariants() {
 #[test]
 fn plan_tree_entry_batches_enforces_name_length_entry_count_and_byte_ceiling() {
     let project_id = "proj-wide-tree";
-    let tree_id = [0xaa; cc_common::TREE_ID_LENGTH];
+    let tree_id = [0xaa; jj_server_common::TREE_ID_LENGTH];
     let make_entry = |name: String| TreeEntry {
         name,
         value: Some(TreeValue {
             value: Some(tree_value::Value::File(File {
-                id: vec![0xbb; cc_common::FILE_ID_LENGTH],
+                id: vec![0xbb; jj_server_common::FILE_ID_LENGTH],
                 executable: false,
                 copy_id: Vec::new(),
                 size_bytes: Some(123),
@@ -1282,7 +1282,7 @@ async fn spanner_large_tree_staging_recovery_and_first_writer_wins_emulator() {
                 name: format!("entry-{i:05}"),
                 value: Some(TreeValue {
                     value: Some(tree_value::Value::File(File {
-                        id: vec![fill; cc_common::FILE_ID_LENGTH],
+                        id: vec![fill; jj_server_common::FILE_ID_LENGTH],
                         executable: false,
                         copy_id: Vec::new(),
                         size_bytes: Some(size),
@@ -1294,7 +1294,7 @@ async fn spanner_large_tree_staging_recovery_and_first_writer_wins_emulator() {
 
     // 1. Wide tree (>4,000 entries) stages across multiple batches, flips Ready=TRUE, and
     // rejects subsequent overwrite attempts (both wide and small) with first-writer-wins.
-    let wide_tree_id = vec![0xaa; cc_common::TREE_ID_LENGTH];
+    let wide_tree_id = vec![0xaa; jj_server_common::TREE_ID_LENGTH];
     let original_entries = make_entries(MAX_TREE_ENTRIES_PER_BATCH + 100, 0x11, 10);
     store
         .put_tree(project_id, &wide_tree_id, &original_entries)
@@ -1319,7 +1319,7 @@ async fn spanner_large_tree_staging_recovery_and_first_writer_wins_emulator() {
         name: "injected-after-ready".to_string(),
         value: Some(TreeValue {
             value: Some(tree_value::Value::File(File {
-                id: vec![0xff; cc_common::FILE_ID_LENGTH],
+                id: vec![0xff; jj_server_common::FILE_ID_LENGTH],
                 executable: true,
                 copy_id: Vec::new(),
                 size_bytes: Some(1234),
@@ -1339,7 +1339,7 @@ async fn spanner_large_tree_staging_recovery_and_first_writer_wins_emulator() {
 
     // 2. Interrupted staged tree (`Ready = FALSE` with partial `TreeEntries` committed) stays
     // invisible to readers until a retry completes all batches and flips `Ready = TRUE`.
-    let staged_tree_id = vec![0xbb; cc_common::TREE_ID_LENGTH];
+    let staged_tree_id = vec![0xbb; jj_server_common::TREE_ID_LENGTH];
     let full_staged = make_entries(MAX_TREE_ENTRIES_PER_BATCH + 50, 0x22, 42);
     let mut partial_mutations = Vec::with_capacity(101);
     partial_mutations.push(build_tree_insert_mutation(

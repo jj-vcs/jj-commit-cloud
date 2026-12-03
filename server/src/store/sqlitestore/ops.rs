@@ -24,7 +24,7 @@
 //! read-modify-write races, guard against resurrecting already-published superseded heads,
 //! and enforce exact expected-set checks for compare-and-swap reconciliation.
 
-use cc_common::op_store::{Operation, View};
+use jj_server_common::op_store::{Operation, View};
 use prost::Message;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
@@ -67,7 +67,7 @@ impl SqliteMetadataStore {
         let op_id = op_id.to_vec();
         let proto_bytes = op.encode_to_vec();
         let required_view_id = (require_dependencies_exist
-            && op.view_id.as_slice() != cc_common::ROOT_VIEW_ID_BYTES)
+            && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES)
             .then(|| op.view_id.clone());
         let required_parents = if require_dependencies_exist {
             collect_non_root_op_parents(op)
@@ -321,7 +321,7 @@ impl SqliteMetadataStore {
         let old_ids = old_ids.to_vec();
         let external_view_id = (require_dependencies_exist
             && op.view_id.as_slice() != view_id.as_slice()
-            && op.view_id.as_slice() != cc_common::ROOT_VIEW_ID_BYTES)
+            && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES)
             .then(|| op.view_id.clone());
         let required_parents = if require_dependencies_exist {
             collect_non_root_op_parents(op)

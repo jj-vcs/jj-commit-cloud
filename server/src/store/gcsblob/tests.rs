@@ -2940,7 +2940,7 @@ async fn replicated_single_replica_retries_primary_503_once_without_touching_pee
 #[tokio::test]
 async fn gcs_blob_store_contract_suite_emulator() {
     let require_gcs = matches!(
-        std::env::var("JJ_CC_REQUIRE_GCS").ok().as_deref(),
+        std::env::var("JJ_SERVER_REQUIRE_GCS").ok().as_deref(),
         Some("1" | "true" | "TRUE" | "yes" | "YES")
     );
     let emulator_host = std::env::var("STORAGE_EMULATOR_HOST")
@@ -2950,14 +2950,14 @@ async fn gcs_blob_store_contract_suite_emulator() {
     let Some(endpoint) = emulator_host else {
         if require_gcs {
             panic!(
-                "gcs_blob_store_contract_suite_emulator: JJ_CC_REQUIRE_GCS=1 but \
+                "gcs_blob_store_contract_suite_emulator: JJ_SERVER_REQUIRE_GCS=1 but \
                  STORAGE_EMULATOR_HOST is not set"
             );
         }
         return;
     };
     let bucket_suffix = uuid::Uuid::new_v4().simple().to_string();
-    let bucket = format!("jj-cc-contract-{}", &bucket_suffix[..12]);
+    let bucket = format!("jj-server-contract-{}", &bucket_suffix[..12]);
     let cfg = GcsConnectConfig {
         bucket,
         endpoint: Some(endpoint),

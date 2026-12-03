@@ -34,7 +34,7 @@ use std::path::{Component, Path, PathBuf};
 pub(super) fn git_command() -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("git");
     for var in [
-        "JJ_CC_AUTH_TOKEN",
+        "JJ_SERVER_CLIENT_AUTH_TOKEN",
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_COMMON_DIR",
@@ -102,7 +102,7 @@ pub(super) async fn verify_reftable_sha1(
     let format = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if format != "sha1" {
         return Err(format!(
-            "Unsupported Git object hash format {format:?} at {}: Commit Cloud supports SHA-1 Git repositories only",
+            "Unsupported Git object hash format {format:?} at {}: JJ Server supports SHA-1 Git repositories only",
             canonical_dot_git.display()
         )
         .into());
@@ -196,7 +196,7 @@ impl ReftableObjectsDir {
             return Ok(None);
         }
         let path =
-            std::env::temp_dir().join(format!("jj-cc-import-git-{}.git", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("jj-server-import-git-{}.git", uuid::Uuid::new_v4()));
         Self::create_at(dot_git, path).map(Some)
     }
 
@@ -429,7 +429,7 @@ fn open_existing_git_repo(
 ) -> Result<TargetGitRepo, Box<dyn std::error::Error + Send + Sync>> {
     if is_reftable_git_dir(&resolve_dot_git_dir(&git_dir)) {
         return Err(format!(
-            "Unsupported Git reftable ref storage at {}: Commit Cloud export supports the files ref backend only. Export to a new directory or a repository initialized with `--ref-format=files`.",
+            "Unsupported Git reftable ref storage at {}: JJ Server export supports the files ref backend only. Export to a new directory or a repository initialized with `--ref-format=files`.",
             git_dir.display()
         )
         .into());
@@ -451,7 +451,7 @@ fn open_existing_git_repo(
     };
     if object_hash != gix::hash::Kind::Sha1 {
         return Err(format!(
-            "Unsupported Git object hash algorithm {object_hash:?} at {}: Commit Cloud export supports SHA-1 Git repositories only",
+            "Unsupported Git object hash algorithm {object_hash:?} at {}: JJ Server export supports SHA-1 Git repositories only",
             git_dir.display()
         )
         .into());
@@ -534,7 +534,7 @@ pub(super) fn open_or_init_git_repo(
     };
     if object_hash != gix::hash::Kind::Sha1 {
         return Err(format!(
-            "Unsupported Git object hash algorithm {object_hash:?} at {}: Commit Cloud export supports SHA-1 Git repositories only",
+            "Unsupported Git object hash algorithm {object_hash:?} at {}: JJ Server export supports SHA-1 Git repositories only",
             git_dir.display()
         )
         .into());

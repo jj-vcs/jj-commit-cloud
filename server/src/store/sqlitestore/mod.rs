@@ -41,9 +41,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use cc_common::backend::*;
-use cc_common::op_store::*;
-use cc_common::workspace::WorkspaceState;
+use jj_server_common::backend::*;
+use jj_server_common::op_store::*;
+use jj_server_common::workspace::WorkspaceState;
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
 use tokio::sync::Semaphore;
 

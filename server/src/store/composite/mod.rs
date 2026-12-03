@@ -434,8 +434,8 @@ impl CompositeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cc_common::op_store::{Operation, View};
-    use cc_common::workspace::WorkspaceState;
+    use jj_server_common::op_store::{Operation, View};
+    use jj_server_common::workspace::WorkspaceState;
 
     fn cached_store(meta: Arc<dyn MetadataStore>) -> CompositeStore {
         CompositeStore::with_config(
@@ -454,10 +454,10 @@ mod tests {
             repo_id: repo_id.to_string(),
             user: "alice@example.com".to_string(),
             workspace_name: name.to_string(),
-            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-            operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
-            tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-            tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             conflict_labels: Vec::new(),
             sparse_patterns: vec![String::new()],
             sparse_patterns_set: true,
@@ -471,18 +471,18 @@ mod tests {
         store.register_project("proj-a", None).await.unwrap();
         store.register_project("proj-b", None).await.unwrap();
 
-        let view_id = vec![0x11; cc_common::VIEW_ID_LENGTH];
-        let op_id = vec![0x22; cc_common::OPERATION_ID_LENGTH];
+        let view_id = vec![0x11; jj_server_common::VIEW_ID_LENGTH];
+        let op_id = vec![0x22; jj_server_common::OPERATION_ID_LENGTH];
         let view = View {
-            head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             ..Default::default()
         };
         let op = Operation {
-            view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
-            parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+            parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
             ..Default::default()
         };
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
 
         // Direct `evict_repo_project` removes a cached entry.
         store

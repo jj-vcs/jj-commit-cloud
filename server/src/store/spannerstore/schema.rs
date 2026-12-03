@@ -509,7 +509,7 @@ pub(super) fn validate_existing_spanner_ddl(existing_statements: &[String]) -> S
             return Err(StoreError::InvalidArgument(
                 "incompatible Spanner 'Workspaces' object type 'VIEW': expected BASE TABLE \
                  with PRIMARY KEY(RepoId, WorkspaceName); drop or replace the 'Workspaces' \
-                 object before starting jj-cc-server"
+                 object before starting jj-server"
                     .to_string(),
             ));
         }
@@ -522,7 +522,7 @@ pub(super) fn validate_existing_spanner_ddl(existing_statements: &[String]) -> S
         if tables.contains_key(legacy_table) {
             return Err(StoreError::InvalidArgument(format!(
                 "detected incompatible pre-split PoC Spanner database (found legacy '{legacy_table}' table); \
-                 provision a fresh Spanner database before starting jj-cc-server with --spanner-auto-migrate"
+                 provision a fresh Spanner database before starting jj-server with --spanner-auto-migrate"
             )));
         }
     }
@@ -568,7 +568,7 @@ pub(super) fn validate_existing_spanner_ddl(existing_statements: &[String]) -> S
                 if !existing_cols.contains_key(*col) {
                     return Err(StoreError::InvalidArgument(format!(
                         "detected incompatible Spanner database schema ('{table}' table lacks '{col}' column); \
-                         migrate the schema or provision a fresh Spanner database before starting jj-cc-server with --spanner-auto-migrate"
+                         migrate the schema or provision a fresh Spanner database before starting jj-server with --spanner-auto-migrate"
                     )));
                 }
             }
@@ -579,7 +579,7 @@ pub(super) fn validate_existing_spanner_ddl(existing_statements: &[String]) -> S
         if ws_pk.as_slice() != ["repoid", "workspacename"] {
             return Err(StoreError::InvalidArgument(format!(
                 "detected incompatible Spanner database ('Workspaces' table has PRIMARY KEY({}), expected PRIMARY KEY(RepoId, WorkspaceName)); \
-                 migrate 'Workspaces' before starting jj-cc-server",
+                 migrate 'Workspaces' before starting jj-server",
                 ws_pk.join(", ")
             )));
         }
@@ -588,7 +588,7 @@ pub(super) fn validate_existing_spanner_ddl(existing_statements: &[String]) -> S
             if ws_cols.get(&lower) != Some(&true) {
                 return Err(StoreError::InvalidArgument(format!(
                     "detected incompatible Spanner database schema ('Workspaces' table column '{col}' must be NOT NULL); \
-                     migrate 'Workspaces' or provision a fresh Spanner database before starting jj-cc-server with --spanner-auto-migrate"
+                     migrate 'Workspaces' or provision a fresh Spanner database before starting jj-server with --spanner-auto-migrate"
                 )));
             }
         }
@@ -660,7 +660,7 @@ pub(super) fn validate_workspaces_schema_snapshot(
             return Err(StoreError::InvalidArgument(
                 "missing Spanner 'Workspaces' table: expected BASE TABLE 'Workspaces' with \
                  PRIMARY KEY(RepoId, WorkspaceName) and all required NOT NULL columns; \
-                 apply spanner_schema.sql or start jj-cc-server with --spanner-auto-migrate"
+                 apply spanner_schema.sql or start jj-server with --spanner-auto-migrate"
                     .to_string(),
             ));
         }
@@ -675,7 +675,7 @@ pub(super) fn validate_workspaces_schema_snapshot(
         return Err(StoreError::InvalidArgument(format!(
             "incompatible Spanner 'Workspaces' object type '{table_type}': expected BASE TABLE \
              with PRIMARY KEY(RepoId, WorkspaceName); drop or replace the 'Workspaces' object \
-             before starting jj-cc-server"
+             before starting jj-server"
         )));
     }
 
@@ -687,7 +687,7 @@ pub(super) fn validate_workspaces_schema_snapshot(
     if pk_lower.len() != 2 || pk_lower[0] != "repoid" || pk_lower[1] != "workspacename" {
         return Err(StoreError::InvalidArgument(format!(
             "detected incompatible Spanner database ('Workspaces' table has PRIMARY KEY({}), \
-             expected PRIMARY KEY(RepoId, WorkspaceName)); migrate 'Workspaces' before starting jj-cc-server",
+             expected PRIMARY KEY(RepoId, WorkspaceName)); migrate 'Workspaces' before starting jj-server",
             snapshot.pk_cols.join(", ")
         )));
     }
@@ -700,13 +700,13 @@ pub(super) fn validate_workspaces_schema_snapshot(
         else {
             return Err(StoreError::InvalidArgument(format!(
                 "detected incompatible Spanner database schema ('Workspaces' table lacks required \
-                 column '{required_col}'); migrate 'Workspaces' before starting jj-cc-server"
+                 column '{required_col}'); migrate 'Workspaces' before starting jj-server"
             )));
         };
         if !col.not_null {
             return Err(StoreError::InvalidArgument(format!(
                 "detected incompatible Spanner database schema ('Workspaces' table column \
-                 '{required_col}' must be NOT NULL); migrate 'Workspaces' before starting jj-cc-server"
+                 '{required_col}' must be NOT NULL); migrate 'Workspaces' before starting jj-server"
             )));
         }
     }

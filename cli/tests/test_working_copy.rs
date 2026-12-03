@@ -16,12 +16,12 @@ use std::fs;
 use std::path::Path;
 
 use assert_cmd::Command;
-use cc_common::workspace::workspace_service_client::WorkspaceServiceClient;
-use cc_common::workspace::{
+use jj_server_common::workspace::workspace_service_client::WorkspaceServiceClient;
+use jj_server_common::workspace::{
     CheckWorkingCopyChangesRequest, DeleteWorkspaceRequest, GetWorkspaceRequest,
     ListWorkspacesRequest, UpdateWorkspaceRequest, WorkspaceState,
 };
-use cc_lib::util::{CommitCloudConfig, connect_workspace_client, run_on_tokio};
+use jj_server_lib::util::{JjServerConfig, connect_workspace_client, run_on_tokio};
 use predicates::prelude::*;
 use testutils::TestWorkspace;
 
@@ -38,7 +38,7 @@ fn jj_cmd(server: &testutils::ServerGuard, cwd: &Path, xdg: &Path) -> Command {
 }
 
 #[tokio::test]
-async fn test_commit_cloud_working_copy_syncs_state_sparse_patterns_and_cli_commands() {
+async fn test_jj_server_working_copy_syncs_state_sparse_patterns_and_cli_commands() {
     let dir = tempfile::tempdir().expect("tempdir");
     let xdg = dir.path().join("xdg");
     fs::create_dir_all(&xdg).unwrap();
@@ -47,7 +47,7 @@ async fn test_commit_cloud_working_copy_syncs_state_sparse_patterns_and_cli_comm
     let ws_main = dir.path().join("ws_main");
     jj_cmd(&server, dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -59,11 +59,11 @@ async fn test_commit_cloud_working_copy_syncs_state_sparse_patterns_and_cli_comm
         .assert()
         .success();
 
-    // Default working copy type is `commit_cloud`.
+    // Default working copy type is `jj_server`.
     let wc_type = fs::read_to_string(ws_main.join(".jj/working_copy/type")).unwrap();
-    assert_eq!(wc_type.trim(), "commit_cloud");
+    assert_eq!(wc_type.trim(), "jj_server");
 
-    let cfg = CommitCloudConfig::load_from_store(&ws_main).unwrap();
+    let cfg = JjServerConfig::load_from_store(&ws_main).unwrap();
     let repo_id = cfg.repo_id.clone();
     let server_url = cfg.server_url.clone();
 
@@ -126,7 +126,7 @@ async fn test_commit_cloud_working_copy_syncs_state_sparse_patterns_and_cli_comm
     let ws_clone = dir.path().join("ws_clone");
     jj_cmd(&server, dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             server.url(),
@@ -139,7 +139,7 @@ async fn test_commit_cloud_working_copy_syncs_state_sparse_patterns_and_cli_comm
         .success();
 
     jj_cmd(&server, &ws_main, &xdg)
-        .args(["cc", "workspace", "list"])
+        .args(["server", "workspace", "list"])
         .assert()
         .success()
         .stdout(predicate::str::contains("default (ws.tester@example.com)"))
@@ -148,32 +148,38 @@ async fn test_commit_cloud_working_copy_syncs_state_sparse_patterns_and_cli_comm
         ));
 
     jj_cmd(&server, &ws_main, &xdg)
-        .args(["cc", "workspace", "status", "--workspace-name", "default"])
+        .args([
+            "server",
+            "workspace",
+            "status",
+            "--workspace-name",
+            "default",
+        ])
         .assert()
         .success()
         .stdout(predicate::str::contains(&commit_hex))
         .stdout(predicate::str::contains("Sparse:    src"))
         .stdout(predicate::str::contains("Modified:  false"));
 
-    // Omitting --workspace-name inside a non-default Commit Cloud workspace resolves its active name.
+    // Omitting --workspace-name inside a non-default JJ Server workspace resolves its active name.
     jj_cmd(&server, &ws_clone, &xdg)
-        .args(["cc", "workspace", "status"])
+        .args(["server", "workspace", "status"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Workspace: agent-sandbox"))
         .stdout(predicate::str::contains("Sparse:    (all)"));
 
     jj_cmd(&server, &ws_main, &xdg)
-        .args(["cc", "workspace", "delete", "agent-sandbox"])
+        .args(["server", "workspace", "delete", "agent-sandbox"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "Deleted cloud workspace 'agent-sandbox'",
+            "Deleted remote workspace 'agent-sandbox'",
         ));
 }
 
 #[tokio::test]
-async fn test_cc_init_supports_explicit_local_working_copy_type() {
+async fn test_server_init_supports_explicit_local_working_copy_type() {
     let dir = tempfile::tempdir().expect("tempdir");
     let xdg = dir.path().join("xdg");
     fs::create_dir_all(&xdg).unwrap();
@@ -182,7 +188,7 @@ async fn test_cc_init_supports_explicit_local_working_copy_type() {
     let ws_local = dir.path().join("ws_local");
     jj_cmd(&server, dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -205,7 +211,7 @@ async fn test_cc_init_supports_explicit_local_working_copy_type() {
 }
 
 #[tokio::test]
-async fn test_commit_cloud_working_copy_preserves_conflicted_merge_trees_in_workspace_service() {
+async fn test_jj_server_working_copy_preserves_conflicted_merge_trees_in_workspace_service() {
     let dir = tempfile::tempdir().expect("tempdir");
     let xdg = dir.path().join("xdg");
     fs::create_dir_all(&xdg).unwrap();
@@ -214,7 +220,7 @@ async fn test_commit_cloud_working_copy_preserves_conflicted_merge_trees_in_work
     let ws_dir = dir.path().join("ws_conflict");
     jj_cmd(&server, dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -273,7 +279,7 @@ async fn test_commit_cloud_working_copy_preserves_conflicted_merge_trees_in_work
         .assert()
         .success();
 
-    let cfg = CommitCloudConfig::load_from_store(&ws_dir).unwrap();
+    let cfg = JjServerConfig::load_from_store(&ws_dir).unwrap();
     let (ws_state, change_check) = run_on_tokio(async move {
         let mut client = connect_workspace_client(cfg.server_url).await?;
         let ws = client
@@ -319,7 +325,7 @@ async fn test_snapshot_only_command_keeps_workspace_commit_current() {
     let ws_dir = dir.path().join("ws_snapshot");
     jj_cmd(&server, dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -368,7 +374,7 @@ async fn test_snapshot_only_command_keeps_workspace_commit_current() {
         .trim()
         .to_string();
 
-        let cfg = CommitCloudConfig::load_from_store(&ws_dir).unwrap();
+        let cfg = JjServerConfig::load_from_store(&ws_dir).unwrap();
         let (ws_state, change_check) = run_on_tokio(async move {
             let mut client = connect_workspace_client(cfg.server_url).await?;
             let ws = client
@@ -403,7 +409,13 @@ async fn test_snapshot_only_command_keeps_workspace_commit_current() {
         );
 
         jj_cmd(&server, &ws_dir, &xdg)
-            .args(["cc", "workspace", "status", "--workspace-name", "default"])
+            .args([
+                "server",
+                "workspace",
+                "status",
+                "--workspace-name",
+                "default",
+            ])
             .assert()
             .success()
             .stdout(predicate::str::contains(format!("Commit:    {commit_hex}")))
@@ -421,7 +433,7 @@ async fn test_workspace_status_surfaces_check_working_copy_changes_errors() {
     let ws_dir = dir.path().join("ws_err");
     jj_cmd(&server, dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -431,7 +443,7 @@ async fn test_workspace_status_surfaces_check_working_copy_changes_errors() {
         .assert()
         .success();
 
-    let cfg = CommitCloudConfig::load_from_store(&ws_dir).unwrap();
+    let cfg = JjServerConfig::load_from_store(&ws_dir).unwrap();
     #[allow(deprecated)]
     run_on_tokio(async move {
         let mut client = connect_workspace_client(cfg.server_url).await?;
@@ -443,9 +455,9 @@ async fn test_workspace_status_surfaces_check_working_copy_changes_errors() {
                     workspace_name: "missing-op".to_string(),
                     commit_id: Vec::new(),
                     operation_id: vec![0xab; 16],
-                    tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                    tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
                     sparse_patterns: Vec::new(),
-                    tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                    tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
                     conflict_labels: Vec::new(),
                     sparse_patterns_set: true,
                 }),
@@ -463,9 +475,9 @@ async fn test_workspace_status_surfaces_check_working_copy_changes_errors() {
                     workspace_name: "broken".to_string(),
                     commit_id: vec![0xde; 20],
                     operation_id: Vec::new(),
-                    tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                    tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
                     sparse_patterns: Vec::new(),
-                    tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                    tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
                     conflict_labels: Vec::new(),
                     sparse_patterns_set: true,
                 }),
@@ -481,11 +493,11 @@ async fn test_workspace_status_surfaces_check_working_copy_changes_errors() {
             repo_id: cfg.repo_id.clone(),
             user: "ws.tester@example.com".to_string(),
             workspace_name: "vfs-cas".to_string(),
-            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-            operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
-            tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
             sparse_patterns: vec![String::new()],
-            tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             conflict_labels: Vec::new(),
             sparse_patterns_set: true,
         };
@@ -522,38 +534,44 @@ async fn test_workspace_status_surfaces_check_working_copy_changes_errors() {
     .unwrap();
 
     jj_cmd(&server, &ws_dir, &xdg)
-        .args(["cc", "workspace", "status", "--workspace-name", "broken"])
+        .args([
+            "server",
+            "workspace",
+            "status",
+            "--workspace-name",
+            "broken",
+        ])
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "Cloud workspace 'broken' is not registered",
+            "Remote workspace 'broken' is not registered",
         ));
 
     drop(server);
     let offline_sandbox = testutils::DaemonSandbox::new();
     configure_jj_cmd(offline_sandbox.jj_cmd(), &ws_dir, &xdg)
-        .args(["cc", "workspace", "status"])
+        .args(["server", "workspace", "status"])
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "Failed to query cloud workspace status",
+            "Failed to query remote workspace status",
         ));
 }
 
 #[tokio::test]
-#[ignore = "needs jjfsd from the jj-vfs repo and FUSE; run with JJFSD_BIN=/path/to/jjfsd cargo test -p cli --test test_working_copy test_vfs_commit_cloud_working_copy_succeeds -- --ignored"]
-async fn test_vfs_commit_cloud_working_copy_succeeds() {
+#[ignore = "needs jjfsd from the jj-vfs repo and FUSE; run with JJFSD_BIN=/path/to/jjfsd cargo test -p cli --test test_working_copy test_vfs_jj_server_working_copy_succeeds -- --ignored"]
+async fn test_vfs_jj_server_working_copy_succeeds() {
     let ws = TestWorkspace::init().await;
 
-    let cloud_file = ws.repo_path().join("cloud_file.txt");
-    fs::write(&cloud_file, "hello from commit cloud vfs\n").unwrap();
+    let remote_file = ws.repo_path().join("remote_file.txt");
+    fs::write(&remote_file, "hello from jj-server vfs\n").unwrap();
     let src_dir = ws.repo_path().join("src");
     fs::create_dir_all(&src_dir).unwrap();
     let lib_file = src_dir.join("lib.rs");
-    fs::write(&lib_file, "pub fn cloud_fn() {}\n").unwrap();
+    fs::write(&lib_file, "pub fn server_fn() {}\n").unwrap();
 
     ws.jj_cmd()
-        .args(["describe", "-m", "commit cloud vfs test"])
+        .args(["describe", "-m", "jj-server vfs test"])
         .assert()
         .success();
 
@@ -573,8 +591,8 @@ async fn test_vfs_commit_cloud_working_copy_succeeds() {
         .success();
 
     assert!(
-        !cloud_file.exists(),
-        "cloud_file.txt should be removed from disk after sparse clear"
+        !remote_file.exists(),
+        "remote_file.txt should be removed from disk after sparse clear"
     );
     assert!(
         !src_dir.exists(),
@@ -585,14 +603,14 @@ async fn test_vfs_commit_cloud_working_copy_succeeds() {
     let mountpoint = vfs.mountpoint();
     let commit_dir = mountpoint.join("commits").join(&commit_hex);
 
-    let vfs_file1 = commit_dir.join("cloud_file.txt");
+    let vfs_file1 = commit_dir.join("remote_file.txt");
     assert!(
         vfs_file1.exists(),
-        "cloud_file.txt should exist in /commits/<id>/ via VFS"
+        "remote_file.txt should exist in /commits/<id>/ via VFS"
     );
     let vfs_content1 =
-        fs::read_to_string(&vfs_file1).expect("Failed to read cloud_file.txt via VFS");
-    assert_eq!(vfs_content1, "hello from commit cloud vfs\n");
+        fs::read_to_string(&vfs_file1).expect("Failed to read remote_file.txt via VFS");
+    assert_eq!(vfs_content1, "hello from jj-server vfs\n");
 
     let vfs_lib_file = commit_dir.join("src").join("lib.rs");
     assert!(
@@ -601,22 +619,22 @@ async fn test_vfs_commit_cloud_working_copy_succeeds() {
     );
     let vfs_lib_content =
         fs::read_to_string(&vfs_lib_file).expect("Failed to read src/lib.rs via VFS");
-    assert_eq!(vfs_lib_content, "pub fn cloud_fn() {}\n");
+    assert_eq!(vfs_lib_content, "pub fn server_fn() {}\n");
 
     let entries: Vec<String> = fs::read_dir(&commit_dir)
         .expect("Failed to read commit dir")
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .collect();
     assert!(
-        entries.contains(&"cloud_file.txt".to_string()),
-        "Directory listing should contain cloud_file.txt"
+        entries.contains(&"remote_file.txt".to_string()),
+        "Directory listing should contain remote_file.txt"
     );
     assert!(
         entries.contains(&"src".to_string()),
         "Directory listing should contain src"
     );
     assert!(
-        !cloud_file.exists(),
+        !remote_file.exists(),
         "Physical disk should still have 0 files"
     );
     assert!(
@@ -849,11 +867,11 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
         repo_id: repo_id.clone(),
         user: "agent@example.com".to_string(),
         workspace_name: "agent-1".to_string(),
-        commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-        operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
-        tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+        tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
         sparse_patterns: Vec::new(),
-        tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         conflict_labels: Vec::new(),
         sparse_patterns_set: true,
     };
@@ -900,7 +918,7 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
     assert_eq!(create_conflict.code(), tonic::Code::Aborted);
 
     // Wrong `expected_operation_id` fails with ABORTED, while matching `ROOT_OPERATION_ID` succeeds.
-    let wrong_op = vec![0xab; cc_common::OPERATION_ID_LENGTH];
+    let wrong_op = vec![0xab; jj_server_common::OPERATION_ID_LENGTH];
     let op_conflict = client
         .update_workspace(UpdateWorkspaceRequest {
             workspace: Some(modified_ws.clone()),
@@ -913,7 +931,7 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
     client
         .update_workspace(UpdateWorkspaceRequest {
             workspace: Some(modified_ws),
-            expected_operation_id: Some(cc_common::ROOT_OPERATION_ID_BYTES.to_vec()),
+            expected_operation_id: Some(jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()),
         })
         .await
         .expect("matching expected_operation_id CAS should succeed");
@@ -922,7 +940,7 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
     let missing_op_err = client
         .update_workspace(UpdateWorkspaceRequest {
             workspace: Some(WorkspaceState {
-                operation_id: vec![0x11; cc_common::OPERATION_ID_LENGTH],
+                operation_id: vec![0x11; jj_server_common::OPERATION_ID_LENGTH],
                 ..agent_ws.clone()
             }),
             expected_operation_id: None,
@@ -934,8 +952,8 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
     let missing_tree_err = client
         .update_workspace(UpdateWorkspaceRequest {
             workspace: Some(WorkspaceState {
-                tree_id: vec![0x22; cc_common::EMPTY_TREE_ID_BYTES.len()],
-                tree_ids: vec![vec![0x22; cc_common::EMPTY_TREE_ID_BYTES.len()]],
+                tree_id: vec![0x22; jj_server_common::EMPTY_TREE_ID_BYTES.len()],
+                tree_ids: vec![vec![0x22; jj_server_common::EMPTY_TREE_ID_BYTES.len()]],
                 ..agent_ws.clone()
             }),
             expected_operation_id: None,
@@ -947,11 +965,11 @@ async fn test_workspace_cas_conflicts_sparse_pagination_and_preconditions() {
     // Conflicted 3-term `Merge<TreeId>` (`[EMPTY, EMPTY, EMPTY]` with labels) round-trips
     // on SQLite and reports `has_changes = true` against the resolved single-tree root commit.
     let conflicted_ws = WorkspaceState {
-        tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
         tree_ids: vec![
-            cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-            cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-            cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
         ],
         conflict_labels: vec![
             "side-1".to_string(),
@@ -1117,7 +1135,7 @@ async fn test_working_copy_sparse_after_snapshot_rename_and_unregistered_repo_no
     assert!(after_sparse.sparse_patterns.is_empty());
     assert!(after_sparse.sparse_patterns_set);
     ws.jj_cmd()
-        .args(["cc", "workspace", "status"])
+        .args(["server", "workspace", "status"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Sparse:    (none)"));
@@ -1158,22 +1176,22 @@ async fn test_working_copy_sparse_after_snapshot_rename_and_unregistered_repo_no
         .workspace;
     assert!(new_ws.is_some(), "renamed workspace should be persisted");
     ws.jj_cmd()
-        .args(["cc", "workspace", "status"])
+        .args(["server", "workspace", "status"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Workspace: renamed-ws"));
 
     // Tree count ceiling (`> 1025`) is rejected with INVALID_ARGUMENT.
-    let huge_trees = vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec(); 1027];
+    let huge_trees = vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(); 1027];
     let err = client
         .update_workspace(UpdateWorkspaceRequest {
             workspace: Some(WorkspaceState {
                 repo_id,
                 user: "test.user@example.com".to_string(),
                 workspace_name: "renamed-ws".to_string(),
-                commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-                operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
-                tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+                tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
                 sparse_patterns: vec![String::new()],
                 tree_ids: huge_trees,
                 conflict_labels: Vec::new(),
@@ -1189,7 +1207,7 @@ async fn test_working_copy_sparse_after_snapshot_rename_and_unregistered_repo_no
 #[tokio::test]
 #[allow(deprecated)]
 async fn test_working_copy_real_conflicted_checkout_and_slash_workspace_name() {
-    use cc_common::workspace::CheckWorkingCopyChangesRequest;
+    use jj_server_common::workspace::CheckWorkingCopyChangesRequest;
 
     let ws = TestWorkspace::init_sqlite().await;
     let config_path = ws.repo_path().join(".jj/repo/store/config.toml");
@@ -1298,7 +1316,7 @@ async fn test_working_copy_real_conflicted_checkout_and_slash_workspace_name() {
 }
 
 #[tokio::test]
-async fn test_cc_workspace_resolves_repo_dir_dot_and_deep_subdirectories() {
+async fn test_server_workspace_resolves_repo_dir_dot_and_deep_subdirectories() {
     let dir = tempfile::tempdir().expect("tempdir");
     let xdg = dir.path().join("xdg");
     fs::create_dir_all(&xdg).unwrap();
@@ -1307,7 +1325,7 @@ async fn test_cc_workspace_resolves_repo_dir_dot_and_deep_subdirectories() {
     let ws_dir = dir.path().join("ws_nested");
     jj_cmd(&server, dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -1327,7 +1345,7 @@ async fn test_cc_workspace_resolves_repo_dir_dot_and_deep_subdirectories() {
     // `--repo-dir .` from a nested subdirectory resolves against cwd() and finds the active
     // non-default workspace name (`nested-ws`).
     jj_cmd(&server, &nested_sub, &xdg)
-        .args(["cc", "workspace", "list", "--repo-dir", "."])
+        .args(["server", "workspace", "list", "--repo-dir", "."])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -1335,7 +1353,7 @@ async fn test_cc_workspace_resolves_repo_dir_dot_and_deep_subdirectories() {
         ));
 
     jj_cmd(&server, &nested_sub, &xdg)
-        .args(["cc", "workspace", "status", "--repo-dir", "."])
+        .args(["server", "workspace", "status", "--repo-dir", "."])
         .assert()
         .success()
         .stdout(predicate::str::contains("Workspace: nested-ws"));
@@ -1343,14 +1361,14 @@ async fn test_cc_workspace_resolves_repo_dir_dot_and_deep_subdirectories() {
     // A deep (> 5 levels) subdirectory path works both via `--repo-dir .` and explicit path
     // from outside the repository.
     jj_cmd(&server, &deep_sub, &xdg)
-        .args(["cc", "workspace", "status", "--repo-dir", "."])
+        .args(["server", "workspace", "status", "--repo-dir", "."])
         .assert()
         .success()
         .stdout(predicate::str::contains("Workspace: nested-ws"));
 
     jj_cmd(&server, dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "workspace",
             "list",
             "--repo-dir",
@@ -1364,7 +1382,7 @@ async fn test_cc_workspace_resolves_repo_dir_dot_and_deep_subdirectories() {
 
     jj_cmd(&server, dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "workspace",
             "status",
             "--repo-dir",
@@ -1376,7 +1394,7 @@ async fn test_cc_workspace_resolves_repo_dir_dot_and_deep_subdirectories() {
 }
 
 #[tokio::test]
-async fn test_cc_workspace_rejects_traversal_and_nonexistent_repo_dir() {
+async fn test_server_workspace_rejects_traversal_and_nonexistent_repo_dir() {
     let dir = tempfile::tempdir().expect("tempdir");
     let xdg = dir.path().join("xdg");
     fs::create_dir_all(&xdg).unwrap();
@@ -1385,7 +1403,7 @@ async fn test_cc_workspace_rejects_traversal_and_nonexistent_repo_dir() {
     let ws_dir = dir.path().join("ws_main");
     jj_cmd(&server, dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -1404,27 +1422,27 @@ async fn test_cc_workspace_rejects_traversal_and_nonexistent_repo_dir() {
     // directory, and `../../does_not_exist` does not exist at all. Neither may lexically walk
     // back into `ws_main` or affect the CWD workspace.
     for (bad_dir, expected_err) in [
-        ("../../not_a_repo", "Failed to load Commit Cloud config"),
+        ("../../not_a_repo", "Failed to load JJ Server config"),
         (
             "../../does_not_exist",
             "Failed to access repository directory",
         ),
     ] {
         jj_cmd(&server, &sub_dir, &xdg)
-            .args(["cc", "workspace", "list", "--repo-dir", bad_dir])
+            .args(["server", "workspace", "list", "--repo-dir", bad_dir])
             .assert()
             .failure()
             .stderr(predicate::str::contains(expected_err));
 
         jj_cmd(&server, &sub_dir, &xdg)
-            .args(["cc", "workspace", "status", "--repo-dir", bad_dir])
+            .args(["server", "workspace", "status", "--repo-dir", bad_dir])
             .assert()
             .failure()
             .stderr(predicate::str::contains(expected_err));
 
         jj_cmd(&server, &sub_dir, &xdg)
             .args([
-                "cc",
+                "server",
                 "workspace",
                 "delete",
                 "default",
@@ -1436,15 +1454,15 @@ async fn test_cc_workspace_rejects_traversal_and_nonexistent_repo_dir() {
             .stderr(predicate::str::contains(expected_err));
     }
 
-    // The CWD Commit Cloud workspace must remain registered and untouched.
+    // The CWD JJ Server workspace must remain registered and untouched.
     jj_cmd(&server, &sub_dir, &xdg)
-        .args(["cc", "workspace", "list"])
+        .args(["server", "workspace", "list"])
         .assert()
         .success()
         .stdout(predicate::str::contains("default (ws.tester@example.com)"));
 
     jj_cmd(&server, &sub_dir, &xdg)
-        .args(["cc", "workspace", "status"])
+        .args(["server", "workspace", "status"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Workspace: default"));
@@ -1465,7 +1483,7 @@ async fn test_working_copy_accepts_non_email_and_empty_user_identity() {
         .env_remove("JJ_EMAIL")
         .env_remove("USER")
         .args([
-            "cc",
+            "server",
             "init",
             "--create",
             "--server",
@@ -1481,7 +1499,7 @@ async fn test_working_copy_accepts_non_email_and_empty_user_identity() {
         .assert()
         .success();
 
-    let empty_cfg = CommitCloudConfig::load_from_store(&dest_empty).unwrap();
+    let empty_cfg = JjServerConfig::load_from_store(&dest_empty).unwrap();
     let mut client = WorkspaceServiceClient::connect(server.url().to_string())
         .await
         .expect("Failed to connect to WorkspaceService");
@@ -1497,7 +1515,7 @@ async fn test_working_copy_accepts_non_email_and_empty_user_identity() {
         .expect("workspace with empty user must persist");
     assert_eq!(empty_ws.user, "");
 
-    // `jj cc workspace list` and `status` omit empty `user`.
+    // `jj server workspace list` and `status` omit empty `user`.
     let mut list_cmd = server.jj_cmd();
     list_cmd
         .current_dir(&dest_empty)
@@ -1505,7 +1523,7 @@ async fn test_working_copy_accepts_non_email_and_empty_user_identity() {
         .env_remove("JJ_USER")
         .env_remove("JJ_EMAIL")
         .env_remove("USER")
-        .args(["cc", "workspace", "list"])
+        .args(["server", "workspace", "list"])
         .assert()
         .success()
         .stdout(predicate::str::contains("default: commit="))
@@ -1518,7 +1536,7 @@ async fn test_working_copy_accepts_non_email_and_empty_user_identity() {
         .env_remove("JJ_USER")
         .env_remove("JJ_EMAIL")
         .env_remove("USER")
-        .args(["cc", "workspace", "status"])
+        .args(["server", "workspace", "status"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Workspace: default"))
@@ -1532,7 +1550,7 @@ async fn test_working_copy_accepts_non_email_and_empty_user_identity() {
         .env("XDG_CONFIG_HOME", &xdg)
         .env("JJ_EMAIL", "env.bypass@example.com")
         .args([
-            "cc",
+            "server",
             "init",
             "--create",
             "--server",
@@ -1548,7 +1566,7 @@ async fn test_working_copy_accepts_non_email_and_empty_user_identity() {
         .assert()
         .success();
 
-    let agent_cfg = CommitCloudConfig::load_from_store(&dest_agent).unwrap();
+    let agent_cfg = JjServerConfig::load_from_store(&dest_agent).unwrap();
     let agent_ws = client
         .get_workspace(GetWorkspaceRequest {
             repo_id: agent_cfg.repo_id,
@@ -1561,7 +1579,7 @@ async fn test_working_copy_accepts_non_email_and_empty_user_identity() {
         .expect("agent workspace must persist");
     assert_eq!(agent_ws.user, "agent-42");
 
-    // Loading and snapshotting an existing `commit_cloud` working copy under a different `user`
+    // Loading and snapshotting an existing `jj_server` working copy under a different `user`
     // succeeds and updates the mutable non-key `user` attribute in place without creating duplicates.
     fs::write(dest_empty.join("owner-update.txt"), "updated by runner\n").unwrap();
     jj_cmd(&server, &dest_empty, &xdg)
@@ -1593,7 +1611,7 @@ async fn test_working_copy_accepts_non_email_and_empty_user_identity() {
 }
 
 #[tokio::test]
-async fn test_cc_workspace_status_reads_non_default_name_without_user_email() {
+async fn test_server_workspace_status_reads_non_default_name_without_user_email() {
     let dir = tempfile::tempdir().expect("tempdir");
     let xdg_configured = dir.path().join("xdg_configured");
     let xdg_empty = dir.path().join("xdg_empty");
@@ -1604,7 +1622,7 @@ async fn test_cc_workspace_status_reads_non_default_name_without_user_email() {
     let ws_main = dir.path().join("ws_main");
     jj_cmd(&server, dir.path(), &xdg_configured)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -1616,11 +1634,11 @@ async fn test_cc_workspace_status_reads_non_default_name_without_user_email() {
         .assert()
         .success();
 
-    let cfg = CommitCloudConfig::load_from_store(&ws_main).unwrap();
+    let cfg = JjServerConfig::load_from_store(&ws_main).unwrap();
     let ws_clone = dir.path().join("ws_clone");
     jj_cmd(&server, dir.path(), &xdg_configured)
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             server.url(),
@@ -1633,7 +1651,7 @@ async fn test_cc_workspace_status_reads_non_default_name_without_user_email() {
         .success();
 
     // Inside the non-default workspace with empty XDG_CONFIG_HOME and no `JJ_EMAIL`/`user.email`,
-    // `jj cc workspace status` must resolve `ws-1234` from `.jj/working_copy` metadata rather
+    // `jj server workspace status` must resolve `ws-1234` from `.jj/working_copy` metadata rather
     // than falling back to `"default"`.
     let mut cmd = server.jj_cmd();
     cmd.current_dir(&ws_clone)
@@ -1641,7 +1659,7 @@ async fn test_cc_workspace_status_reads_non_default_name_without_user_email() {
         .env_remove("JJ_USER")
         .env_remove("JJ_EMAIL")
         .env_remove("USER")
-        .args(["cc", "workspace", "status"])
+        .args(["server", "workspace", "status"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Workspace: ws-1234"))
@@ -1658,7 +1676,7 @@ async fn test_cc_workspace_status_reads_non_default_name_without_user_email() {
         .args([
             "--config",
             "user.email=''",
-            "cc",
+            "server",
             "workspace",
             "status",
             "--repo-dir",
@@ -1678,7 +1696,7 @@ async fn test_cc_workspace_status_reads_non_default_name_without_user_email() {
         .env_remove("JJ_USER")
         .env_remove("JJ_EMAIL")
         .env_remove("USER")
-        .args(["cc", "workspace", "status"])
+        .args(["server", "workspace", "status"])
         .assert()
         .failure()
         .stderr(predicate::str::contains(
@@ -1689,7 +1707,7 @@ async fn test_cc_workspace_status_reads_non_default_name_without_user_email() {
 #[tokio::test]
 async fn test_working_copy_shared_project_sqlite_integration() {
     let db_dir = tempfile::tempdir().unwrap();
-    let db_path = db_dir.path().join("commit_cloud.db");
+    let db_path = db_dir.path().join("jj_server.db");
     let xdg = db_dir.path().join("xdg");
     fs::create_dir_all(&xdg).unwrap();
     let server = testutils::spawn_sqlite_server(&db_path).await;
@@ -1705,7 +1723,7 @@ async fn test_working_copy_shared_project_sqlite_integration() {
         .env("JJ_USER", "Client 1")
         .env("JJ_EMAIL", "client_1@example.com")
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -1726,7 +1744,7 @@ async fn test_working_copy_shared_project_sqlite_integration() {
         .env("JJ_USER", "Client 2")
         .env("JJ_EMAIL", "client_2@example.com")
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -1844,7 +1862,7 @@ async fn test_describe_writes_skipped_sync_warning_to_stderr_at_default_log_leve
     let ws_dir = dir.path().join("ws");
     jj_cmd(&server, dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -1856,8 +1874,8 @@ async fn test_describe_writes_skipped_sync_warning_to_stderr_at_default_log_leve
         .assert()
         .success();
 
-    // Place a directory at `cc_sync.lock` so `FileLock::lock` fails deterministically.
-    let lock_path = ws_dir.join(".jj/working_copy/cc_sync.lock");
+    // Place a directory at `jj_server_sync.lock` so `FileLock::lock` fails deterministically.
+    let lock_path = ws_dir.join(".jj/working_copy/jj_server_sync.lock");
     if lock_path.exists() {
         fs::remove_file(&lock_path).unwrap();
     }
@@ -1872,13 +1890,13 @@ async fn test_describe_writes_skipped_sync_warning_to_stderr_at_default_log_leve
         .unwrap();
     assert!(
         out.status.success(),
-        "jj describe must succeed locally when cc_sync.lock cannot be acquired: {}",
+        "jj describe must succeed locally when jj_server_sync.lock cannot be acquired: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("Warning:")
-            && stderr.contains("failed to acquire Commit Cloud working-copy sync lock")
+            && stderr.contains("failed to acquire JJ Server working-copy sync lock")
             && stderr.contains("skipping remote sync")
             && stderr.contains("Hint:"),
         "expected skipped-sync warning on stderr at default log level, got: {stderr}"

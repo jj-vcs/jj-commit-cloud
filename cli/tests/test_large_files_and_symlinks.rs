@@ -125,7 +125,7 @@ async fn test_second_workspace_attaches_to_existing_repo_id_and_hydrates_files()
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             ws_a.server_url(),
@@ -154,10 +154,10 @@ async fn test_second_workspace_attaches_to_existing_repo_id_and_hydrates_files()
 
 #[tokio::test]
 async fn test_backend_prefix_resolution_tree_pagination_file_sizes_and_commit_signing() {
-    use cc_common::backend::*;
     use jj_lib::backend::{Backend, Commit, CommitId, MillisSinceEpoch, Signature, Timestamp};
     use jj_lib::merge::Merge;
     use jj_lib::object_id::ObjectId;
+    use jj_server_common::backend::*;
 
     let ws = testutils::TestWorkspace::init().await;
     let repo_path = ws.repo_path();
@@ -200,8 +200,9 @@ async fn test_backend_prefix_resolution_tree_pagination_file_sizes_and_commit_si
     .trim()
     .to_string();
 
-    let cfg = cc_lib::util::CommitCloudConfig::load_from_store(&repo_path.join(".jj/repo/store"))
-        .unwrap();
+    let cfg =
+        jj_server_lib::util::JjServerConfig::load_from_store(&repo_path.join(".jj/repo/store"))
+            .unwrap();
     let server_url = cfg.server_url.clone();
     let repo_id = cfg.repo_id.clone();
     let project_id = cfg.effective_project_id().to_string();
@@ -210,9 +211,11 @@ async fn test_backend_prefix_resolution_tree_pagination_file_sizes_and_commit_si
     let change_prefix = change_zk.clone();
 
     let mut client =
-        cc_common::backend::backend_service_client::BackendServiceClient::connect(server_url)
-            .await
-            .unwrap();
+        jj_server_common::backend::backend_service_client::BackendServiceClient::connect(
+            server_url,
+        )
+        .await
+        .unwrap();
 
     // ResolveCommitPrefix and ResolveChangePrefix (`z-k` reverse-hex).
     let resolved_commit = client
@@ -315,9 +318,9 @@ async fn test_backend_prefix_resolution_tree_pagination_file_sizes_and_commit_si
         .expect_err("forged commit_id must be rejected by server");
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
 
-    // `CommitCloudBackend::write_commit` invokes `sign_with` and round-trips `secure_sig`.
+    // `JjServerBackend::write_commit` invokes `sign_with` and round-trips `secure_sig`.
     let backend =
-        cc_lib::cc_backend::CommitCloudBackend::load(&repo_path.join(".jj/repo/store")).unwrap();
+        jj_server_lib::backend::JjServerBackend::load(&repo_path.join(".jj/repo/store")).unwrap();
     let sig_author = Signature {
         name: "Agent Signer".to_string(),
         email: "signer@example.com".to_string(),

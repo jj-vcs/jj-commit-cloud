@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `jj cc init` command for creating or attaching a local Commit Cloud workspace.
+//! `jj server init` command for creating or attaching a local JJ Server workspace.
 //!
 //! # Authority and Crash-Safety Ordering
 //! Validates CLI arguments, settings, signing configuration, and workspace-name uniqueness
@@ -27,11 +27,6 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use cc_lib::cc_backend::CommitCloudBackend;
-use cc_lib::cc_index_store::CommitCloudIndexStore;
-use cc_lib::cc_op_heads_store::CommitCloudOpHeadsStore;
-use cc_lib::cc_op_store::CommitCloudOpStore;
-use cc_lib::cc_working_copy::CommitCloudWorkingCopyFactory;
 use clap::Parser;
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::command_error::{CommandError, user_error};
@@ -47,6 +42,11 @@ use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::settings::UserSettings;
 use jj_lib::signing_factory::signer_from_settings;
 use jj_lib::workspace::Workspace;
+use jj_server_lib::backend::JjServerBackend;
+use jj_server_lib::index_store::JjServerIndexStore;
+use jj_server_lib::op_heads_store::JjServerOpHeadsStore;
+use jj_server_lib::op_store::JjServerOpStore;
+use jj_server_lib::working_copy::JjServerWorkingCopyFactory;
 
 use crate::commands::clone::{
     cleanup_failed_workspace_dirs, create_workspace_dest_dir, remote_workspace_exists,
@@ -54,7 +54,7 @@ use crate::commands::clone::{
 };
 
 #[derive(Parser, Clone, Debug)]
-pub struct CcInitArgs {
+pub struct ServerInitArgs {
     /// Remote gRPC server URL (e.g. http://127.0.0.1:8080)
     #[arg(long)]
     pub server: String,
@@ -68,7 +68,7 @@ pub struct CcInitArgs {
     pub repo_id: Option<String>,
 
     /// Optional shared project ID owning commits, trees, symlinks, and blobs across repositories
-    /// (pass when attaching with `--repo-id` to share local `jj-cc-daemon` L1/L2 cache entries)
+    /// (pass when attaching with `--repo-id` to share local `jj-server-daemon` L1/L2 cache entries)
     #[arg(long)]
     pub project_id: Option<String>,
 
@@ -80,12 +80,12 @@ pub struct CcInitArgs {
     #[arg(long, default_value = "default")]
     pub workspace_name: String,
 
-    /// Working copy implementation ("commit_cloud" syncs state to WorkspaceService, or "local")
-    #[arg(long, default_value = "commit_cloud")]
+    /// Working copy implementation ("jj_server" syncs state to WorkspaceService, or "local")
+    #[arg(long, default_value = "jj_server")]
     pub working_copy_type: String,
 
     /// Full commit ID to index with its ancestors so it resolves when
-    /// commit-cloud.sync-project-commits is false (repeatable)
+    /// jj-server.sync-project-commits is false (repeatable)
     #[arg(long = "index-commit", value_name = "COMMIT_ID")]
     pub index_commits: Vec<String>,
 
@@ -94,17 +94,17 @@ pub struct CcInitArgs {
     pub destination: String,
 }
 
-pub async fn cmd_cc_init(
+pub async fn cmd_server_init(
     ui: &mut Ui,
     command_helper: &CommandHelper,
-    args: &CcInitArgs,
+    args: &ServerInitArgs,
 ) -> Result<(), CommandError> {
     let index_commit_ids = args
         .index_commits
         .iter()
         .map(|hex| {
             CommitId::try_from_hex(hex)
-                .filter(|id| id.as_bytes().len() == cc_common::COMMIT_ID_LENGTH)
+                .filter(|id| id.as_bytes().len() == jj_server_common::COMMIT_ID_LENGTH)
                 .ok_or_else(|| {
                     user_error(format!("--index-commit expects a full commit ID: {hex}"))
                 })
@@ -129,11 +129,11 @@ pub async fn cmd_cc_init(
 
     let working_copy_factory: Box<dyn jj_lib::working_copy::WorkingCopyFactory> =
         match args.working_copy_type.as_str() {
-            "commit_cloud" => Box::new(CommitCloudWorkingCopyFactory::new()),
+            "jj_server" => Box::new(JjServerWorkingCopyFactory::new()),
             "local" => Box::new(jj_lib::local_working_copy::LocalWorkingCopyFactory {}),
             other => {
                 return Err(user_error(format!(
-                    "Unsupported working copy type '{other}' (expected 'commit_cloud' or 'local')"
+                    "Unsupported working copy type '{other}' (expected 'jj_server' or 'local')"
                 )));
             }
         };
@@ -154,7 +154,7 @@ pub async fn cmd_cc_init(
         .await?
     {
         return Err(user_error(format!(
-            "Workspace '{}' already exists in repository '{existing_repo_id}'. Pass a unique `--workspace-name <name>` (or use `jj cc clone`) instead of reusing an existing workspace name.",
+            "Workspace '{}' already exists in repository '{existing_repo_id}'. Pass a unique `--workspace-name <name>` (or use `jj server clone`) instead of reusing an existing workspace name.",
             args.workspace_name
         )));
     }
@@ -166,7 +166,7 @@ pub async fn cmd_cc_init(
     let ids_slot = Arc::clone(&allocated_ids);
 
     let backend_initializer = move |_settings: &UserSettings, store_path: &Path| {
-        let backend = CommitCloudBackend::init_in_project(
+        let backend = JjServerBackend::init_in_project(
             store_path,
             &args.server,
             args.name.as_deref(),
@@ -184,7 +184,7 @@ pub async fn cmd_cc_init(
 
     let op_store_initializer =
         |_settings: &UserSettings, store_path: &Path, _root_op_data: RootOperationData| {
-            let op_store = CommitCloudOpStore::load(store_path).map_err(BackendInitError)?;
+            let op_store = JjServerOpStore::load(store_path).map_err(BackendInitError)?;
             Ok(Box::new(op_store) as Box<dyn jj_lib::op_store::OpStore>)
         };
 
@@ -193,13 +193,13 @@ pub async fn cmd_cc_init(
          store_path: &Path,
          _root_op_id: &jj_lib::op_store::OperationId| {
             let op_heads_store =
-                CommitCloudOpHeadsStore::load(store_path).map_err(BackendInitError)?;
+                JjServerOpHeadsStore::load(store_path).map_err(BackendInitError)?;
             Ok(Box::new(op_heads_store) as Box<dyn jj_lib::op_heads_store::OpHeadsStore>)
         };
 
     let index_store_initializer = |settings: &UserSettings, store_path: &Path| {
         let index_store =
-            CommitCloudIndexStore::init(settings, store_path).map_err(BackendInitError)?;
+            JjServerIndexStore::init(settings, store_path).map_err(BackendInitError)?;
         Ok(Box::new(index_store) as Box<dyn jj_lib::index_store::IndexStore>)
     };
 
@@ -258,7 +258,7 @@ pub async fn cmd_cc_init(
         let workspace_name = WorkspaceNameBuf::from(args.workspace_name.clone());
         if head_repo.view().get_wc_commit_id(&workspace_name).is_some() {
             return Err(user_error(format!(
-                "Workspace '{}' already exists in repository '{repo_id}'. Pass a unique `--workspace-name <name>` (or use `jj cc clone`) instead of reusing an existing workspace name.",
+                "Workspace '{}' already exists in repository '{repo_id}'. Pass a unique `--workspace-name <name>` (or use `jj server clone`) instead of reusing an existing workspace name.",
                 args.workspace_name
             )));
         }
@@ -346,7 +346,7 @@ pub async fn cmd_cc_init(
                         "Failed to register initialized workspace locally: {e:?}"
                     ))
                 })?;
-            cc_lib::cc_index_store::index_commits(&published_repo, &index_commit_ids)
+            jj_server_lib::index_store::index_commits(&published_repo, &index_commit_ids)
                 .await
                 .map_err(|e| {
                     user_error(format!("Failed to index --index-commit commits: {e:?}"))
@@ -393,7 +393,7 @@ pub async fn cmd_cc_init(
 
     let (repo_id, project_id) = allocated_ids.lock().unwrap().clone();
     println!(
-        "Initialized remote Commit Cloud repository (repo_id: {repo_id}, project_id: {project_id})"
+        "Initialized remote JJ Server repository (repo_id: {repo_id}, project_id: {project_id})"
     );
     Ok(())
 }

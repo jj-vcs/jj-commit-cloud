@@ -240,7 +240,7 @@ async fn test_put_commit_batches_parent_generations_and_overlong_prefixes_return
         commit_id,
         change_id,
         parent_commit_ids: parents,
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "commit\n".to_string(),
         author: None,
         committer: None,
@@ -252,7 +252,7 @@ async fn test_put_commit_batches_parent_generations_and_overlong_prefixes_return
     };
 
     // Build a chain of depth 4 (generations 1..=4) plus 18 sibling root-parented commits.
-    let mut chain_prev = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let mut chain_prev = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
     for depth in 1..=4u8 {
         let cid = vec![depth; 20];
         let commit = make_commit(cid.clone(), vec![depth; 16], vec![chain_prev]);
@@ -265,7 +265,7 @@ async fn test_put_commit_batches_parent_generations_and_overlong_prefixes_return
         let commit = make_commit(
             cid.clone(),
             vec![idx; 16],
-            vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         );
         store.put_commit("repo-gen", &cid, &commit).await.unwrap();
         merge_parents.push(cid);
@@ -334,8 +334,8 @@ async fn test_list_commits_full_scan_carries_page1_watermark_across_pages() {
         let make_commit = |byte: u8| Commit {
             commit_id: vec![byte; 20],
             change_id: vec![byte; 16],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             description: format!("commit {byte:#04x}\n"),
             author: None,
             committer: None,
@@ -474,13 +474,13 @@ async fn test_get_tree_page_enforces_ceiling_when_page_size_is_zero() {
                 &[
                     tree_id.clone(),
                     missing_tree.clone(),
-                    cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                    jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
                 ],
             )
             .await
             .unwrap();
         assert!(existing.contains(&tree_id));
-        assert!(existing.contains(cc_common::EMPTY_TREE_ID_BYTES.as_slice()));
+        assert!(existing.contains(jj_server_common::EMPTY_TREE_ID_BYTES.as_slice()));
         assert!(!existing.contains(&missing_tree));
     }
 }
@@ -686,17 +686,17 @@ async fn test_list_commits_page_token_rejects_zero_oversized_and_bad_commit_id_l
         // Truncated length header
         vec![0, 1],
         // Zero-length watermark
-        make_token(0, 0, cc_common::COMMIT_ID_LENGTH),
+        make_token(0, 0, jj_server_common::COMMIT_ID_LENGTH),
         // Oversized watermark (> 256 bytes)
         make_token(
             (MAX_WATERMARK_BYTES + 1) as u32,
             MAX_WATERMARK_BYTES + 1,
-            cc_common::COMMIT_ID_LENGTH,
+            jj_server_common::COMMIT_ID_LENGTH,
         ),
         // Bad after commit_id length (0, 19, 21)
         make_token(8, 8, 0),
-        make_token(8, 8, cc_common::COMMIT_ID_LENGTH - 1),
-        make_token(8, 8, cc_common::COMMIT_ID_LENGTH + 1),
+        make_token(8, 8, jj_server_common::COMMIT_ID_LENGTH - 1),
+        make_token(8, 8, jj_server_common::COMMIT_ID_LENGTH + 1),
     ];
     for (idx, tok) in bad_tokens.iter().enumerate() {
         let err = store
@@ -722,7 +722,7 @@ async fn test_composite_store_symlink_nul_validation() {
     ];
     for store in stores {
         store.register_repo("sym-repo", None).await.unwrap();
-        let sym_id = [0x51u8; cc_common::SYMLINK_ID_LENGTH];
+        let sym_id = [0x51u8; jj_server_common::SYMLINK_ID_LENGTH];
         assert!(matches!(
             store.put_symlink("sym-repo", &sym_id, "bad\0target").await,
             Err(StoreError::InvalidArgument(_))
@@ -749,13 +749,13 @@ async fn test_get_commit_with_generation_memory_and_sqlite() {
         Arc::new(MemoryMetadataStore::new()),
         Arc::new(SqliteMetadataStore::open(&dir.path().join("commit_gen.db")).unwrap()),
     ];
-    let cid = vec![0x61; cc_common::COMMIT_ID_LENGTH];
-    let absent_cid = [0x62u8; cc_common::COMMIT_ID_LENGTH];
+    let cid = vec![0x61; jj_server_common::COMMIT_ID_LENGTH];
+    let absent_cid = [0x62u8; jj_server_common::COMMIT_ID_LENGTH];
     let commit = Commit {
         commit_id: cid.clone(),
-        change_id: vec![0x71; cc_common::CHANGE_ID_LENGTH],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        change_id: vec![0x71; jj_server_common::CHANGE_ID_LENGTH],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "with gen\n".to_string(),
         ..Default::default()
     };
@@ -801,7 +801,7 @@ async fn test_put_file_from_temp_file_bounds_inline_reads_by_stream_memory_budge
     let small_path = dir.path().join("small.bin");
     let small_bytes = [0xabu8; 128];
     std::fs::write(&small_path, small_bytes).unwrap();
-    let small_id = [0x11u8; cc_common::FILE_ID_LENGTH];
+    let small_id = [0x11u8; jj_server_common::FILE_ID_LENGTH];
 
     let held = store
         .try_acquire_stream_memory_permit(200)
@@ -842,7 +842,7 @@ async fn test_put_file_from_temp_file_bounds_inline_reads_by_stream_memory_budge
     let medium_path = dir.path().join("medium.bin");
     let medium_bytes = [0xcdu8; 512];
     std::fs::write(&medium_path, medium_bytes).unwrap();
-    let medium_id = [0x22u8; cc_common::FILE_ID_LENGTH];
+    let medium_id = [0x22u8; jj_server_common::FILE_ID_LENGTH];
     store
         .put_file_from_temp_file(
             "proj-budget",
@@ -883,16 +883,16 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
 
     // 1. Commits: put/get/has/generations, keyset listing, incremental watermark sync, prefix.
     let watermark0 = meta.current_commit_watermark(&proj_a).await.unwrap();
-    let c1_id = vec![0x10; cc_common::COMMIT_ID_LENGTH];
+    let c1_id = vec![0x10; jj_server_common::COMMIT_ID_LENGTH];
     let c2_id = vec![
         0x10, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
     ];
-    let c3_id = vec![0x30; cc_common::COMMIT_ID_LENGTH];
+    let c3_id = vec![0x30; jj_server_common::COMMIT_ID_LENGTH];
     let make_commit = |cid: &[u8], ch: u8, desc: &str| Commit {
         commit_id: cid.to_vec(),
-        change_id: vec![ch; cc_common::CHANGE_ID_LENGTH],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        change_id: vec![ch; jj_server_common::CHANGE_ID_LENGTH],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: desc.to_string(),
         ..Default::default()
     };
@@ -962,7 +962,7 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
     assert_eq!(synced, expected_cids);
 
     // Commit prefix resolution: single match (`0x30..`) and ambiguous (`0x10..`).
-    let (min_30, max_30) = hex_prefix_byte_bounds("3030", cc_common::COMMIT_ID_LENGTH)
+    let (min_30, max_30) = hex_prefix_byte_bounds("3030", jj_server_common::COMMIT_ID_LENGTH)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -971,7 +971,7 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
             .unwrap(),
         vec![c3_id.clone()]
     );
-    let (min_10, max_10) = hex_prefix_byte_bounds("10", cc_common::COMMIT_ID_LENGTH)
+    let (min_10, max_10) = hex_prefix_byte_bounds("10", jj_server_common::COMMIT_ID_LENGTH)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -983,13 +983,13 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
     );
 
     // 2. Trees: put/get/get_tree_page/find_existing_trees.
-    let tree_id = vec![0x41; cc_common::TREE_ID_LENGTH];
+    let tree_id = vec![0x41; jj_server_common::TREE_ID_LENGTH];
     let entries = vec![
         TreeEntry {
             name: "alpha".to_string(),
             value: Some(TreeValue {
                 value: Some(tree_value::Value::File(File {
-                    id: vec![0x51; cc_common::FILE_ID_LENGTH],
+                    id: vec![0x51; jj_server_common::FILE_ID_LENGTH],
                     executable: false,
                     copy_id: Vec::new(),
                     size_bytes: Some(10),
@@ -1000,7 +1000,7 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
             name: "beta".to_string(),
             value: Some(TreeValue {
                 value: Some(tree_value::Value::File(File {
-                    id: vec![0x52; cc_common::FILE_ID_LENGTH],
+                    id: vec![0x52; jj_server_common::FILE_ID_LENGTH],
                     executable: true,
                     copy_id: Vec::new(),
                     size_bytes: Some(20),
@@ -1031,14 +1031,17 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
     let existing_trees = meta
         .find_existing_trees(
             &proj_a,
-            &[tree_id.clone(), vec![0x42; cc_common::TREE_ID_LENGTH]],
+            &[
+                tree_id.clone(),
+                vec![0x42; jj_server_common::TREE_ID_LENGTH],
+            ],
         )
         .await
         .unwrap();
     assert_eq!(existing_trees, HashSet::from([tree_id]));
 
     // 3. Symlinks: put/get/find_existing_symlinks + project isolation.
-    let sym_id = vec![0x61; cc_common::SYMLINK_ID_LENGTH];
+    let sym_id = vec![0x61; jj_server_common::SYMLINK_ID_LENGTH];
     meta.put_symlink(&proj_a, &sym_id, "../target")
         .await
         .unwrap();
@@ -1050,14 +1053,17 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
     let found_syms = meta
         .find_existing_symlinks(
             &proj_a,
-            &[sym_id.clone(), vec![0x62; cc_common::SYMLINK_ID_LENGTH]],
+            &[
+                sym_id.clone(),
+                vec![0x62; jj_server_common::SYMLINK_ID_LENGTH],
+            ],
         )
         .await
         .unwrap();
     assert_eq!(found_syms, HashSet::from([sym_id]));
 
     // 4. Blob records: project-scoped visibility, global lookup, batch sizes, replica merge.
-    let blob_id = vec![0x71; cc_common::FILE_ID_LENGTH];
+    let blob_id = vec![0x71; jj_server_common::FILE_ID_LENGTH];
     let rec = BlobRecord {
         blob_id: blob_id.clone(),
         content_size: 5,
@@ -1098,7 +1104,10 @@ pub(crate) async fn run_object_metadata_contract_tests(meta: &dyn MetadataStore)
     let sizes = meta
         .get_blob_sizes_batch(
             &proj_a,
-            &[blob_id.clone(), vec![0x72; cc_common::FILE_ID_LENGTH]],
+            &[
+                blob_id.clone(),
+                vec![0x72; jj_server_common::FILE_ID_LENGTH],
+            ],
         )
         .await
         .unwrap();
@@ -1118,20 +1127,20 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
         .unwrap();
 
     // 1. Commits: same commit_id, different commit bytes and generation -> first write wins.
-    let commit_id = vec![0x91; cc_common::COMMIT_ID_LENGTH];
+    let commit_id = vec![0x91; jj_server_common::COMMIT_ID_LENGTH];
     let first_commit = Commit {
         commit_id: commit_id.clone(),
-        change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "first commit\n".to_string(),
         ..Default::default()
     };
     let second_commit = Commit {
         commit_id: commit_id.clone(),
-        change_id: vec![0x22; cc_common::CHANGE_ID_LENGTH],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        change_id: vec![0x22; jj_server_common::CHANGE_ID_LENGTH],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "second commit\n".to_string(),
         ..Default::default()
     };
@@ -1151,12 +1160,12 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
     );
 
     // 2. Trees: same tree_id, different entry bytes / extra entry / empty slice -> first write wins.
-    let tree_id = vec![0x92; cc_common::TREE_ID_LENGTH];
+    let tree_id = vec![0x92; jj_server_common::TREE_ID_LENGTH];
     let make_file_entry = |name: &str, fill: u8, size: u64| TreeEntry {
         name: name.to_string(),
         value: Some(TreeValue {
             value: Some(tree_value::Value::File(File {
-                id: vec![fill; cc_common::FILE_ID_LENGTH],
+                id: vec![fill; jj_server_common::FILE_ID_LENGTH],
                 executable: false,
                 copy_id: Vec::new(),
                 size_bytes: Some(size),
@@ -1186,7 +1195,7 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
     );
 
     // 3. Symlinks: same symlink_id, different target -> first write wins.
-    let sym_id = vec![0x93; cc_common::SYMLINK_ID_LENGTH];
+    let sym_id = vec![0x93; jj_server_common::SYMLINK_ID_LENGTH];
     meta.put_symlink(&proj_id, &sym_id, "../first-target")
         .await
         .unwrap();
@@ -1205,7 +1214,7 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
 
     // 4. Blob records: same blob_id, different size/inline/primary -> first immutable fields win
     // while replica locations merge.
-    let blob_id = vec![0x94; cc_common::FILE_ID_LENGTH];
+    let blob_id = vec![0x94; jj_server_common::FILE_ID_LENGTH];
     let first_blob = BlobRecord {
         blob_id: blob_id.clone(),
         content_size: 5,
@@ -1253,15 +1262,15 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
     );
 
     // 5. Views (`put_view`): same view_id, different bytes -> first write wins.
-    let view_id = vec![0x95; cc_common::VIEW_ID_LENGTH];
+    let view_id = vec![0x95; jj_server_common::VIEW_ID_LENGTH];
     let first_view = View {
-        head_ids: vec![vec![0x11; cc_common::COMMIT_ID_LENGTH]],
+        head_ids: vec![vec![0x11; jj_server_common::COMMIT_ID_LENGTH]],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::new(),
         remote_bookmarks: HashMap::new(),
     };
     let second_view = View {
-        head_ids: vec![vec![0x22; cc_common::COMMIT_ID_LENGTH]],
+        head_ids: vec![vec![0x22; jj_server_common::COMMIT_ID_LENGTH]],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::new(),
         remote_bookmarks: HashMap::new(),
@@ -1281,8 +1290,8 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
 
     // 6. Operations (`put_operation`) + `publish_operation_atomic` against existing view/op:
     // preserves first-written view and op bytes while advancing heads and setting Published=true.
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let op_id = vec![0x96; cc_common::OPERATION_ID_LENGTH];
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let op_id = vec![0x96; jj_server_common::OPERATION_ID_LENGTH];
     let first_op = Operation {
         view_id: view_id.clone(),
         parents: vec![root_op.clone()],
@@ -1343,16 +1352,16 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
 
     // 7. `publish_operation_atomic` for brand-new view/op, then retry/overwrite attempts after
     // publishing must preserve the first-written bytes and never resurrect superseded heads.
-    let view2_id = vec![0x97; cc_common::VIEW_ID_LENGTH];
-    let op2_id = vec![0x98; cc_common::OPERATION_ID_LENGTH];
+    let view2_id = vec![0x97; jj_server_common::VIEW_ID_LENGTH];
+    let op2_id = vec![0x98; jj_server_common::OPERATION_ID_LENGTH];
     let view2_first = View {
-        head_ids: vec![vec![0x33; cc_common::COMMIT_ID_LENGTH]],
+        head_ids: vec![vec![0x33; jj_server_common::COMMIT_ID_LENGTH]],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::new(),
         remote_bookmarks: HashMap::new(),
     };
     let view2_alt = View {
-        head_ids: vec![vec![0x44; cc_common::COMMIT_ID_LENGTH]],
+        head_ids: vec![vec![0x44; jj_server_common::COMMIT_ID_LENGTH]],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::new(),
         remote_bookmarks: HashMap::new(),
@@ -1440,8 +1449,8 @@ pub(crate) async fn run_first_writer_wins_contract_tests(meta: &dyn MetadataStor
 /// streaming reads, and temp-file uploads against any [`BlobStore`] implementation.
 pub(crate) async fn run_blob_store_contract_tests(blobs: Arc<dyn BlobStore>) {
     let payload = Bytes::from_static(b"0123456789abcdef");
-    let blob_id = vec![0x81; cc_common::FILE_ID_LENGTH];
-    let absent_id = vec![0x82; cc_common::FILE_ID_LENGTH];
+    let blob_id = vec![0x81; jj_server_common::FILE_ID_LENGTH];
+    let absent_id = vec![0x82; jj_server_common::FILE_ID_LENGTH];
 
     assert!(
         blobs
@@ -1496,7 +1505,7 @@ pub(crate) async fn run_blob_store_contract_tests(blobs: Arc<dyn BlobStore>) {
     let temp_file = dir.path().join("upload.bin");
     let file_bytes = b"from-temp-file-payload";
     std::fs::write(&temp_file, file_bytes).unwrap();
-    let file_blob_id = vec![0x83; cc_common::FILE_ID_LENGTH];
+    let file_blob_id = vec![0x83; jj_server_common::FILE_ID_LENGTH];
     blobs
         .put_blob_from_file(&file_blob_id, &temp_file, file_bytes.len() as u64)
         .await

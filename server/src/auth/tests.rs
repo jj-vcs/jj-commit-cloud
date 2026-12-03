@@ -33,7 +33,7 @@ fn make_test_k8s_sa_jwt(label: &str) -> String {
     let header = b64(&serde_json::json!({"alg": "RS256", "kid": "k8s-test-key"}));
     let payload = b64(&serde_json::json!({
         "iss": "https://kubernetes.default.svc.cluster.local",
-        "aud": ["cloud-jj"],
+        "aud": ["jj-server"],
         "sub": format!("system:serviceaccount:ns:{label}"),
         "jti": label,
     }));
@@ -46,7 +46,7 @@ struct TempTokenFile(std::path::PathBuf);
 impl TempTokenFile {
     fn new(contents: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
-            "jj-cc-auth-test-{}-{}.txt",
+            "jj-server-auth-test-{}-{}.txt",
             std::process::id(),
             uuid::Uuid::new_v4()
         ));
@@ -179,11 +179,11 @@ fn bind_auth_policy_validates_brackets_and_requires_auth_on_non_loopback() {
         let err = enforce_bind_auth_policy(remote, false, false).unwrap_err();
         for expected in [
             "--auth-token-file",
-            "JJ_CC_SERVER_AUTH_TOKEN_FILE",
+            "JJ_SERVER_AUTH_TOKEN_FILE",
             "--auth-token",
-            "JJ_CC_SERVER_AUTH_TOKEN",
+            "JJ_SERVER_AUTH_TOKEN",
             "--allow-unauthenticated",
-            "JJ_CC_ALLOW_UNAUTHENTICATED=true",
+            "JJ_SERVER_ALLOW_UNAUTHENTICATED=true",
         ] {
             assert!(err.contains(expected), "missing {expected:?} in: {err}");
         }
@@ -229,24 +229,24 @@ fn grpc_path_classification_allows_only_known_read_only_and_health_paths() {
     assert!(!is_health_check_path("/grpc.health.v1.Health/"));
     assert!(!is_health_check_path("/grpc.health.v1.Health/Check/extra"));
     assert!(!is_health_check_path(
-        "/commit_cloud.backend.BackendService/ReadCommit"
+        "/jj_server.backend.BackendService/ReadCommit"
     ));
 
     for read_only in [
-        "/commit_cloud.backend.BackendService/ReadCommit",
-        "/commit_cloud.backend.BackendService/ReadTree",
-        "/commit_cloud.backend.BackendService/ReadFile",
-        "/commit_cloud.backend.BackendService/ReadSymlink",
-        "/commit_cloud.backend.BackendService/ListCommits",
-        "/commit_cloud.backend.BackendService/ResolveCommitPrefix",
-        "/commit_cloud.backend.BackendService/ResolveChangePrefix",
-        "/commit_cloud.op_store.OpStoreService/ReadOperation",
-        "/commit_cloud.op_store.OpStoreService/ReadView",
-        "/commit_cloud.op_store.OpStoreService/GetOpHeads",
-        "/commit_cloud.op_store.OpStoreService/ResolveOperationPrefix",
-        "/commit_cloud.workspace.WorkspaceService/GetWorkspace",
-        "/commit_cloud.workspace.WorkspaceService/ListWorkspaces",
-        "/commit_cloud.workspace.WorkspaceService/CheckWorkingCopyChanges",
+        "/jj_server.backend.BackendService/ReadCommit",
+        "/jj_server.backend.BackendService/ReadTree",
+        "/jj_server.backend.BackendService/ReadFile",
+        "/jj_server.backend.BackendService/ReadSymlink",
+        "/jj_server.backend.BackendService/ListCommits",
+        "/jj_server.backend.BackendService/ResolveCommitPrefix",
+        "/jj_server.backend.BackendService/ResolveChangePrefix",
+        "/jj_server.op_store.OpStoreService/ReadOperation",
+        "/jj_server.op_store.OpStoreService/ReadView",
+        "/jj_server.op_store.OpStoreService/GetOpHeads",
+        "/jj_server.op_store.OpStoreService/ResolveOperationPrefix",
+        "/jj_server.workspace.WorkspaceService/GetWorkspace",
+        "/jj_server.workspace.WorkspaceService/ListWorkspaces",
+        "/jj_server.workspace.WorkspaceService/CheckWorkingCopyChanges",
     ] {
         assert!(
             is_read_only_grpc_path(read_only),
@@ -255,26 +255,26 @@ fn grpc_path_classification_allows_only_known_read_only_and_health_paths() {
     }
 
     for mutating_or_unknown in [
-        "/commit_cloud.backend.BackendService/RegisterProject",
-        "/commit_cloud.backend.BackendService/RegisterRepository",
-        "/commit_cloud.backend.BackendService/DeleteRepository",
-        "/commit_cloud.backend.BackendService/WriteCommit",
-        "/commit_cloud.backend.BackendService/WriteTree",
-        "/commit_cloud.backend.BackendService/WriteFile",
-        "/commit_cloud.backend.BackendService/WriteFileStream",
-        "/commit_cloud.backend.BackendService/WriteSymlink",
-        "/commit_cloud.op_store.OpStoreService/WriteOperation",
-        "/commit_cloud.op_store.OpStoreService/WriteView",
-        "/commit_cloud.op_store.OpStoreService/UpdateOpHeads",
-        "/commit_cloud.op_store.OpStoreService/ReconcileOpHeads",
-        "/commit_cloud.op_store.OpStoreService/PublishOperation",
-        "/commit_cloud.workspace.WorkspaceService/UpdateWorkspace",
-        "/commit_cloud.workspace.WorkspaceService/DeleteWorkspace",
-        "/commit_cloud.backend.BackendService/Read",
-        "/commit_cloud.backend.BackendService/ReadCommit/extra",
+        "/jj_server.backend.BackendService/RegisterProject",
+        "/jj_server.backend.BackendService/RegisterRepository",
+        "/jj_server.backend.BackendService/DeleteRepository",
+        "/jj_server.backend.BackendService/WriteCommit",
+        "/jj_server.backend.BackendService/WriteTree",
+        "/jj_server.backend.BackendService/WriteFile",
+        "/jj_server.backend.BackendService/WriteFileStream",
+        "/jj_server.backend.BackendService/WriteSymlink",
+        "/jj_server.op_store.OpStoreService/WriteOperation",
+        "/jj_server.op_store.OpStoreService/WriteView",
+        "/jj_server.op_store.OpStoreService/UpdateOpHeads",
+        "/jj_server.op_store.OpStoreService/ReconcileOpHeads",
+        "/jj_server.op_store.OpStoreService/PublishOperation",
+        "/jj_server.workspace.WorkspaceService/UpdateWorkspace",
+        "/jj_server.workspace.WorkspaceService/DeleteWorkspace",
+        "/jj_server.backend.BackendService/Read",
+        "/jj_server.backend.BackendService/ReadCommit/extra",
         "/unknown.Service/ReadCommit",
         "/grpc.health.v1.Health/Check",
-        "commit_cloud.backend.BackendService/ReadCommit",
+        "jj_server.backend.BackendService/ReadCommit",
     ] {
         assert!(
             !is_read_only_grpc_path(mutating_or_unknown),
@@ -305,27 +305,29 @@ fn worker_for_actor_claim_parsing_covers_all_json_shapes() {
 
 #[test]
 fn oidc_and_k8s_config_validation_and_url_normalization() {
-    assert!(OidcValidator::new(OidcAuthConfig::new("http://idp.example.com", "cloud-jj")).is_err());
+    assert!(
+        OidcValidator::new(OidcAuthConfig::new("http://idp.example.com", "jj-server")).is_err()
+    );
     assert!(
         OidcValidator::new(OidcAuthConfig::new(
             "https://user:pw@idp.example.com",
-            "cloud-jj"
+            "jj-server"
         ))
         .is_err()
     );
     assert!(OidcValidator::new(OidcAuthConfig::new("https://idp.example.com", "  ")).is_err());
-    assert!(OidcValidator::new(OidcAuthConfig::new("http://127.0.0.1:8081", "cloud-jj")).is_ok());
+    assert!(OidcValidator::new(OidcAuthConfig::new("http://127.0.0.1:8081", "jj-server")).is_ok());
     assert!(
         OidcValidator::new(OidcAuthConfig::new(
             "https://idp.ate-system.svc",
-            "cloud-jj"
+            "jj-server"
         ))
         .is_ok()
     );
 
     let k8s_base = K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(
         "https://kubernetes.default.svc/",
-        "cloud-jj",
+        "jj-server",
     ))
     .unwrap();
     assert_eq!(
@@ -334,7 +336,7 @@ fn oidc_and_k8s_config_validation_and_url_normalization() {
     );
     let k8s_full = K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(
         "http://127.0.0.1:9443/apis/authentication.k8s.io/v1/tokenreviews",
-        "cloud-jj",
+        "jj-server",
     ))
     .unwrap();
     assert_eq!(
@@ -344,12 +346,18 @@ fn oidc_and_k8s_config_validation_and_url_normalization() {
     assert!(
         K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(
             "http://10.0.0.1:6443",
-            "cloud-jj"
+            "jj-server"
         ))
         .is_err()
     );
 
-    for bad_aud in ["", "  ", "cloud-jj\n", "cloud\tjj"] {
+    for bad_aud in [
+        "",
+        "  ",
+        "jj-server
+",
+        "jj	server",
+    ] {
         assert!(
             K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(
                 "https://kubernetes.default.svc",
@@ -361,23 +369,23 @@ fn oidc_and_k8s_config_validation_and_url_normalization() {
     }
 
     let bad_ca = TempTokenFile::new("not a valid PEM certificate");
-    let mut bad_ca_cfg = OidcAuthConfig::new("https://idp.example.com", "cloud-jj");
+    let mut bad_ca_cfg = OidcAuthConfig::new("https://idp.example.com", "jj-server");
     bad_ca_cfg.ca_cert = Some(bad_ca.0.clone());
     assert!(OidcValidator::new(bad_ca_cfg).is_err());
 
     let empty_sa = TempTokenFile::new("   \n");
-    let mut bad_sa_cfg = K8sTokenReviewConfig::new("https://kubernetes.default.svc", "cloud-jj");
+    let mut bad_sa_cfg = K8sTokenReviewConfig::new("https://kubernetes.default.svc", "jj-server");
     bad_sa_cfg.sa_token_file = Some(empty_sa.0.clone());
     assert!(K8sTokenReviewValidator::new(bad_sa_cfg).is_err());
 
     let mut cfg = ServerAuthConfig::default();
     assert!(!cfg.is_enabled());
-    cfg.oidc = Some(OidcAuthConfig::new("https://idp.example.com", "cloud-jj"));
+    cfg.oidc = Some(OidcAuthConfig::new("https://idp.example.com", "jj-server"));
     assert!(cfg.is_enabled());
     cfg.oidc = None;
     cfg.k8s_tokenreview = Some(K8sTokenReviewConfig::new(
         "https://kubernetes.default.svc",
-        "cloud-jj",
+        "jj-server",
     ));
     assert!(cfg.is_enabled());
 }
@@ -687,7 +695,7 @@ fn scrubbed_token_exposes_value_and_redacts_debug() {
 #[test]
 fn unverified_issuer_matches_ignores_header_algorithm() {
     let validator =
-        OidcValidator::new(OidcAuthConfig::new("https://idp.example.com", "cloud-jj")).unwrap();
+        OidcValidator::new(OidcAuthConfig::new("https://idp.example.com", "jj-server")).unwrap();
     let b64 = |val: &serde_json::Value| {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(val).unwrap())
     };
@@ -806,7 +814,7 @@ async fn verify_detailed_distinguishes_backend_failures_from_invalid_credentials
     drop(closed_listener);
     let closed_base = format!("http://{closed_addr}");
 
-    let oidc = OidcValidator::new(OidcAuthConfig::new(&closed_base, "cloud-jj")).unwrap();
+    let oidc = OidcValidator::new(OidcAuthConfig::new(&closed_base, "jj-server")).unwrap();
     assert!(matches!(
         oidc.verify_detailed("not-a-jwt").await,
         Err(VerifyError::InvalidCredential(_))
@@ -830,7 +838,7 @@ async fn verify_detailed_distinguishes_backend_failures_from_invalid_credentials
     ));
 
     let k8s =
-        K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(&closed_base, "cloud-jj")).unwrap();
+        K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(&closed_base, "jj-server")).unwrap();
     assert!(matches!(
         k8s.verify_detailed("some-sa-token").await,
         Err(VerifyError::InvalidCredential(_))
@@ -844,7 +852,7 @@ async fn verify_detailed_distinguishes_backend_failures_from_invalid_credentials
 
 #[test]
 fn apply_commit_actor_attribution_overwrites_and_strips_spoofed_values() {
-    let mut commit = cc_common::backend::Commit::default();
+    let mut commit = jj_server_common::backend::Commit::default();
     commit
         .external_ids
         .insert(ACTOR_SUB_EXTERNAL_ID_KEY.to_string(), b"spoof-sub".to_vec());
@@ -985,8 +993,11 @@ mZJ0rH7HZonvBSqqe13cpyxy/+CUJEaEjoqDrOViYkc=
 #[test]
 fn endpoint_url_validation_rejects_ascii_control_characters() {
     // Leading/trailing ASCII spaces still trim.
-    let spaced =
-        OidcValidator::new(OidcAuthConfig::new(" https://idp.example.com ", "cloud-jj")).unwrap();
+    let spaced = OidcValidator::new(OidcAuthConfig::new(
+        " https://idp.example.com ",
+        "jj-server",
+    ))
+    .unwrap();
     assert_eq!(spaced.issuer(), "https://idp.example.com");
 
     // Embedded and leading/trailing tab, CR, and LF must fail closed across all URL surfaces.
@@ -1000,11 +1011,11 @@ fn endpoint_url_validation_rejects_ascii_control_characters() {
         "https://idp.example.com\n",
     ] {
         assert!(
-            OidcValidator::new(OidcAuthConfig::new(bad_url, "cloud-jj")).is_err(),
+            OidcValidator::new(OidcAuthConfig::new(bad_url, "jj-server")).is_err(),
             "OIDC issuer must reject control chars: {bad_url:?}"
         );
 
-        let mut explicit_jwks = OidcAuthConfig::new("https://idp.example.com", "cloud-jj");
+        let mut explicit_jwks = OidcAuthConfig::new("https://idp.example.com", "jj-server");
         explicit_jwks.jwks_uri = Some(bad_url.to_string());
         assert!(
             OidcValidator::new(explicit_jwks).is_err(),
@@ -1021,7 +1032,7 @@ fn endpoint_url_validation_rejects_ascii_control_characters() {
         );
 
         assert!(
-            K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(bad_url, "cloud-jj")).is_err(),
+            K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(bad_url, "jj-server")).is_err(),
             "K8s TokenReview URL must reject control chars: {bad_url:?}"
         );
     }
@@ -1042,7 +1053,7 @@ fn endpoint_url_validation_rejects_ascii_control_characters() {
         "https://kubernetes.default.svc/apis/authentication.k8s.io/v1/token\rreviews",
     ] {
         assert!(
-            K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(bad_full, "cloud-jj")).is_err(),
+            K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(bad_full, "jj-server")).is_err(),
             "full TokenReview URL must reject control chars: {bad_full:?}"
         );
     }
@@ -1051,27 +1062,28 @@ fn endpoint_url_validation_rejects_ascii_control_characters() {
 #[test]
 fn custom_pem_ca_cert_bundle_accepts_valid_and_rejects_oversized() {
     let valid_ca = TempTokenFile::new(TEST_CA_CERT_PEM);
-    let mut oidc_cfg = OidcAuthConfig::new("https://idp.example.com", "cloud-jj");
+    let mut oidc_cfg = OidcAuthConfig::new("https://idp.example.com", "jj-server");
     oidc_cfg.ca_cert = Some(valid_ca.0.clone());
     assert!(OidcValidator::new(oidc_cfg).is_ok());
 
-    let mut k8s_cfg = K8sTokenReviewConfig::new("https://kubernetes.default.svc", "cloud-jj");
+    let mut k8s_cfg = K8sTokenReviewConfig::new("https://kubernetes.default.svc", "jj-server");
     k8s_cfg.ca_cert = Some(valid_ca.0.clone());
     assert!(K8sTokenReviewValidator::new(k8s_cfg).is_ok());
 
     let oversized_ca = TempTokenFile::new(&"a".repeat((MAX_CA_CERT_FILE_BYTES as usize) + 1));
-    let mut oidc_oversized = OidcAuthConfig::new("https://idp.example.com", "cloud-jj");
+    let mut oidc_oversized = OidcAuthConfig::new("https://idp.example.com", "jj-server");
     oidc_oversized.ca_cert = Some(oversized_ca.0.clone());
     let oidc_err = OidcValidator::new(oidc_oversized).unwrap_err();
     assert!(oidc_err.contains("exceeds maximum size"), "{oidc_err}");
 
-    let mut k8s_oversized = K8sTokenReviewConfig::new("https://kubernetes.default.svc", "cloud-jj");
+    let mut k8s_oversized =
+        K8sTokenReviewConfig::new("https://kubernetes.default.svc", "jj-server");
     k8s_oversized.ca_cert = Some(oversized_ca.0.clone());
     let k8s_err = K8sTokenReviewValidator::new(k8s_oversized).unwrap_err();
     assert!(k8s_err.contains("exceeds maximum size"), "{k8s_err}");
 
     let bad_ca = TempTokenFile::new("not a PEM certificate");
-    let mut k8s_bad_ca = K8sTokenReviewConfig::new("https://kubernetes.default.svc", "cloud-jj");
+    let mut k8s_bad_ca = K8sTokenReviewConfig::new("https://kubernetes.default.svc", "jj-server");
     k8s_bad_ca.ca_cert = Some(bad_ca.0.clone());
     assert!(K8sTokenReviewValidator::new(k8s_bad_ca).is_err());
 }
@@ -1099,7 +1111,7 @@ async fn k8s_tokenreview_bounds_in_flight_entries_and_permit_wait_timeout() {
                         "kind": "TokenReview",
                         "status": {
                             "authenticated": true,
-                            "audiences": ["cloud-jj"],
+                            "audiences": ["jj-server"],
                             "user": {
                                 "username": "system:serviceaccount:ns:sa",
                                 "uid": "sa-uid-1"
@@ -1119,7 +1131,7 @@ async fn k8s_tokenreview_bounds_in_flight_entries_and_permit_wait_timeout() {
 
     let validator = Arc::new(
         K8sTokenReviewValidator::with_limits_for_test(
-            K8sTokenReviewConfig::new(format!("http://{addr}"), "cloud-jj"),
+            K8sTokenReviewConfig::new(format!("http://{addr}"), "jj-server"),
             Duration::from_secs(30),
             1,
             2,
@@ -1378,8 +1390,8 @@ async fn server_auth_state_rate_limits_oidc_and_k8s_backend_failures_independent
     let closed_base = format!("http://{closed_addr}");
 
     let layer = ServerAuthLayer::new(ServerAuthConfig {
-        oidc: Some(OidcAuthConfig::new(&closed_base, "cloud-jj")),
-        k8s_tokenreview: Some(K8sTokenReviewConfig::new(&closed_base, "cloud-jj")),
+        oidc: Some(OidcAuthConfig::new(&closed_base, "jj-server")),
+        k8s_tokenreview: Some(K8sTokenReviewConfig::new(&closed_base, "jj-server")),
         ..Default::default()
     })
     .unwrap();
@@ -1479,11 +1491,11 @@ fn compute_stable_caller_key_isolates_claims_and_skips_static_tokens() {
         is_worker_for_actor: false,
         kind: CallerKind::OidcActor,
     };
-    let key = compute_stable_caller_key(&base, "https://idp.example", Some("cloud-jj"))
+    let key = compute_stable_caller_key(&base, "https://idp.example", Some("jj-server"))
         .expect("OIDC actor emits stable caller key");
-    assert!(cc_common::is_valid_caller_key_hex(&key));
+    assert!(jj_server_common::is_valid_caller_key_hex(&key));
     assert_eq!(
-        compute_stable_caller_key(&base, "https://idp.example", Some("cloud-jj")).as_deref(),
+        compute_stable_caller_key(&base, "https://idp.example", Some("jj-server")).as_deref(),
         Some(key.as_str()),
         "identical verified claims must hash deterministically"
     );
@@ -1492,26 +1504,26 @@ fn compute_stable_caller_key_isolates_claims_and_skips_static_tokens() {
     let mut worker = base.clone();
     worker.is_worker_for_actor = true;
     assert_ne!(
-        compute_stable_caller_key(&worker, "https://idp.example", Some("cloud-jj")).unwrap(),
+        compute_stable_caller_key(&worker, "https://idp.example", Some("jj-server")).unwrap(),
         key
     );
 
     let mut diff_uid = base.clone();
     diff_uid.actor_uid = Some("uid-2".to_string());
     assert_ne!(
-        compute_stable_caller_key(&diff_uid, "https://idp.example", Some("cloud-jj")).unwrap(),
+        compute_stable_caller_key(&diff_uid, "https://idp.example", Some("jj-server")).unwrap(),
         key
     );
 
     let mut diff_kind = base.clone();
     diff_kind.kind = CallerKind::OidcUser;
     assert_ne!(
-        compute_stable_caller_key(&diff_kind, "https://idp.example", Some("cloud-jj")).unwrap(),
+        compute_stable_caller_key(&diff_kind, "https://idp.example", Some("jj-server")).unwrap(),
         key
     );
 
     assert_ne!(
-        compute_stable_caller_key(&base, "https://other-idp.example", Some("cloud-jj")).unwrap(),
+        compute_stable_caller_key(&base, "https://other-idp.example", Some("jj-server")).unwrap(),
         key
     );
     assert_ne!(
@@ -1533,7 +1545,7 @@ fn compute_stable_caller_key_isolates_claims_and_skips_static_tokens() {
         None,
     )
     .expect("K8s SA emits stable caller key");
-    assert!(cc_common::is_valid_caller_key_hex(&k8s_key));
+    assert!(jj_server_common::is_valid_caller_key_hex(&k8s_key));
     assert_ne!(k8s_key, key);
 
     let static_id = CallerIdentity {
@@ -1555,8 +1567,8 @@ fn compute_stable_caller_key_isolates_claims_and_skips_static_tokens() {
 async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_repo_writes() {
     use std::collections::HashMap;
 
-    use cc_common::op_store::{Operation, OperationMetadata, View};
-    use cc_common::workspace::WorkspaceState;
+    use jj_server_common::op_store::{Operation, OperationMetadata, View};
+    use jj_server_common::workspace::WorkspaceState;
 
     use crate::hash_utils::{hash_operation, hash_view};
     use crate::store::CompositeStore;
@@ -1571,7 +1583,7 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
         .await
         .unwrap();
 
-    let mut oidc_cfg = OidcAuthConfig::new("https://idp.example.com", "cloud-jj");
+    let mut oidc_cfg = OidcAuthConfig::new("https://idp.example.com", "jj-server");
     oidc_cfg.enforce_actor_repo_suffix = true;
     let auth_cfg = ServerAuthConfig {
         oidc: Some(oidc_cfg),
@@ -1640,7 +1652,7 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
     );
 
     let view = View {
-        head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::new(),
         remote_bookmarks: HashMap::new(),
@@ -1648,7 +1660,7 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
     let view_id = hash_view(&view).unwrap();
     let op = Operation {
         view_id: view_id.clone(),
-        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         metadata: Some(OperationMetadata {
             description: "actor op".to_string(),
             ..Default::default()
@@ -1678,7 +1690,7 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
         writer
             .update_op_heads(
                 foreign_repo,
-                &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 &op_id
             )
             .await
@@ -1694,7 +1706,7 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
                 &view,
                 &op_id,
                 &op,
-                &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
             )
             .await
             .unwrap_err()
@@ -1724,9 +1736,9 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
         repo_id: foreign_repo.to_string(),
         user: "coder-1".to_string(),
         workspace_name: "default".to_string(),
-        commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-        operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
-        tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         sparse_patterns: vec![String::new()],
         sparse_patterns_set: true,
         ..Default::default()
@@ -1765,7 +1777,7 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
     let heads = writer
         .update_op_heads(
             own_repo,
-            &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
             &op_id,
         )
         .await
@@ -1851,7 +1863,7 @@ async fn authorized_store_enforces_actor_repo_suffix_unconditionally_across_all_
 async fn authorized_store_put_commit_enforces_actor_attribution_unconditionally() {
     use std::collections::HashMap;
 
-    use cc_common::backend::{Commit, Signature, Timestamp};
+    use jj_server_common::backend::{Commit, Signature, Timestamp};
 
     use crate::store::CompositeStore;
 
@@ -1876,9 +1888,9 @@ async fn authorized_store_put_commit_enforces_actor_attribution_unconditionally(
         external_ids.insert("custom-ref".to_string(), b"keep-me".to_vec());
         Commit {
             commit_id: Vec::new(),
-            change_id: vec![0x42; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            change_id: vec![0x42; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             description: desc.to_string(),
             author: Some(Signature {
                 name: "Dev".to_string(),
@@ -2007,11 +2019,11 @@ async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_s
     use std::collections::HashMap;
 
     use bytes::Bytes;
-    use cc_common::backend::{
+    use jj_server_common::backend::{
         Commit, File, Signature, Timestamp, TreeEntry, TreeValue, tree_value,
     };
-    use cc_common::op_store::{Operation, OperationMetadata, View};
-    use cc_common::workspace::WorkspaceState;
+    use jj_server_common::op_store::{Operation, OperationMetadata, View};
+    use jj_server_common::workspace::WorkspaceState;
 
     use crate::hash_utils::{
         compute_git_tree_hash, hash_operation, hash_view, try_compute_git_blob_hash,
@@ -2029,7 +2041,7 @@ async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_s
         .await
         .unwrap();
 
-    let mut oidc_cfg = OidcAuthConfig::new("https://idp.ate-system.svc", "cloud-jj");
+    let mut oidc_cfg = OidcAuthConfig::new("https://idp.ate-system.svc", "jj-server");
     oidc_cfg.enforce_actor_repo_suffix = true;
     let auth_cfg = ServerAuthConfig {
         oidc: Some(oidc_cfg),
@@ -2095,8 +2107,8 @@ async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_s
     );
     let mut commit = Commit {
         commit_id: Vec::new(),
-        change_id: vec![0x77; cc_common::CHANGE_ID_LENGTH],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        change_id: vec![0x77; jj_server_common::CHANGE_ID_LENGTH],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         root_tree_id: vec![tree_id],
         description: "shared project commit from coder-1\n".to_string(),
         author: Some(Signature {
@@ -2159,7 +2171,7 @@ async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_s
     let view_id = hash_view(&view).unwrap();
     let op = Operation {
         view_id: view_id.clone(),
-        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         metadata: Some(OperationMetadata {
             description: "cross-actor write attempt".to_string(),
             ..Default::default()
@@ -2173,8 +2185,8 @@ async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_s
         user: "coder-1".to_string(),
         workspace_name: "default".to_string(),
         commit_id,
-        operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
-        tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         sparse_patterns: vec![String::new()],
         sparse_patterns_set: true,
         ..Default::default()
@@ -2216,7 +2228,7 @@ async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_s
         writer
             .update_op_heads(
                 other_actor_repo,
-                &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 &op_id,
             )
             .await
@@ -2232,7 +2244,7 @@ async fn authorized_store_allows_shared_project_commit_writes_under_actor_repo_s
                 &view,
                 &op_id,
                 &op,
-                &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
             )
             .await
             .unwrap_err()
@@ -2307,7 +2319,7 @@ async fn k8s_tokenreview_negative_caches_invalid_credentials_only_and_never_cach
                             "kind": "TokenReview",
                             "status": {
                                 "authenticated": true,
-                                "audiences": ["cloud-jj"],
+                                "audiences": ["jj-server"],
                                 "user": {
                                     "username": format!("system:serviceaccount:ns:{label}"),
                                     "uid": format!("uid-{label}")
@@ -2339,7 +2351,7 @@ async fn k8s_tokenreview_negative_caches_invalid_credentials_only_and_never_cach
     });
 
     let validator = K8sTokenReviewValidator::with_cache_ttls(
-        K8sTokenReviewConfig::new(format!("http://{addr}"), "cloud-jj"),
+        K8sTokenReviewConfig::new(format!("http://{addr}"), "jj-server"),
         Duration::from_secs(30),
         Duration::from_millis(120),
     )
@@ -2418,7 +2430,7 @@ async fn k8s_tokenreview_negative_caches_invalid_credentials_only_and_never_cach
 
     // 4. Extreme negative cache TTL (`Duration::MAX`) must not panic on `Instant` overflow.
     let max_neg = K8sTokenReviewValidator::with_cache_ttls(
-        K8sTokenReviewConfig::new(format!("http://{addr}"), "cloud-jj"),
+        K8sTokenReviewConfig::new(format!("http://{addr}"), "jj-server"),
         Duration::from_secs(30),
         Duration::MAX,
     )
@@ -2442,7 +2454,7 @@ fn has_compact_jwt_shape_accepts_k8s_jwts_and_rejects_malformed_tokens() {
         "{}.{}.{}",
         b64_json(&serde_json::json!({"alg": "RS256", "kid": "k8s-signing-key-1"})),
         b64_json(&serde_json::json!({
-            "aud": ["cloud-jj"],
+            "aud": ["jj-server"],
             "exp": 1_800_000_000u64,
             "iat": 1_700_000_000u64,
             "iss": "https://kubernetes.default.svc.cluster.local",
@@ -2578,7 +2590,7 @@ async fn k8s_tokenreview_prefilter_blocks_320_distinct_junk_tokens_without_starv
                             "kind": "TokenReview",
                             "status": {
                                 "authenticated": true,
-                                "audiences": ["cloud-jj"],
+                                "audiences": ["jj-server"],
                                 "user": {
                                     "username": "system:serviceaccount:ci:valid-runner",
                                     "uid": "sa-uid-valid"
@@ -2614,7 +2626,7 @@ async fn k8s_tokenreview_prefilter_blocks_320_distinct_junk_tokens_without_starv
     let validator = Arc::new(
         K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(
             format!("http://{addr}"),
-            "cloud-jj",
+            "jj-server",
         ))
         .unwrap(),
     );
@@ -2711,7 +2723,7 @@ fn unverified_issuer_matches_normalizes_scheme_host_case_and_trailing_slash() {
             b64(&serde_json::json!({"alg": "ES256", "typ": "JWT"})),
             b64(&serde_json::json!({
                 "iss": iss,
-                "aud": "cloud-jj",
+                "aud": "jj-server",
                 "sub": "actor-1",
                 "exp": 4_000_000_000u64,
             }))
@@ -2719,7 +2731,7 @@ fn unverified_issuer_matches_normalizes_scheme_host_case_and_trailing_slash() {
     };
 
     let bare_validator =
-        OidcValidator::new(OidcAuthConfig::new("https://idp.example.com", "cloud-jj")).unwrap();
+        OidcValidator::new(OidcAuthConfig::new("https://idp.example.com", "jj-server")).unwrap();
     for matching in [
         "https://idp.example.com",
         "https://idp.example.com/",
@@ -2751,7 +2763,7 @@ fn unverified_issuer_matches_normalizes_scheme_host_case_and_trailing_slash() {
     // `iss` while keeping path segments case-sensitive.
     let path_validator = OidcValidator::new(OidcAuthConfig::new(
         "https://IDP.Example.COM/Tenant/",
-        "cloud-jj",
+        "jj-server",
     ))
     .unwrap();
     for matching in [
@@ -2780,7 +2792,7 @@ async fn oidc_verify_detailed_still_rejects_trailing_slash_and_host_case_variant
     drop(listener);
     let issuer = format!("http://{addr}");
 
-    let validator = OidcValidator::new(OidcAuthConfig::new(&issuer, "cloud-jj")).unwrap();
+    let validator = OidcValidator::new(OidcAuthConfig::new(&issuer, "jj-server")).unwrap();
     let b64 = |val: &serde_json::Value| {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(val).unwrap())
     };
@@ -2794,7 +2806,7 @@ async fn oidc_verify_detailed_still_rejects_trailing_slash_and_host_case_variant
             b64(&serde_json::json!({"alg": "ES256", "typ": "JWT"})),
             b64(&serde_json::json!({
                 "iss": variant,
-                "aud": "cloud-jj",
+                "aud": "jj-server",
                 "sub": "actor-1",
                 "exp": 4_000_000_000u64,
             }))
@@ -2878,7 +2890,7 @@ async fn oidc_expired_ttl_failed_refresh_serves_stale_within_max_stale_age_and_f
         let _ = axum::serve(listener, app).await;
     });
 
-    let mut cfg = OidcAuthConfig::new(&issuer, "cloud-jj");
+    let mut cfg = OidcAuthConfig::new(&issuer, "jj-server");
     cfg.jwks_uri = Some(format!("{issuer}/jwks.json"));
     let validator = OidcValidator::with_cache_timings(
         cfg,
@@ -2899,7 +2911,7 @@ async fn oidc_expired_ttl_failed_refresh_serves_stale_within_max_stale_age_and_f
             &hdr,
             &serde_json::json!({
                 "iss": issuer,
-                "aud": "cloud-jj",
+                "aud": "jj-server",
                 "sub": sub,
                 "exp": now + 600,
             }),
@@ -3026,7 +3038,7 @@ async fn k8s_tokenreview_positive_cache_caps_ttl_by_jwt_exp_and_skips_expired_ex
         let header = b64(&serde_json::json!({"alg": "RS256", "kid": "k8s-exp-key"}));
         let payload = b64(&serde_json::json!({
             "iss": "https://kubernetes.default.svc.cluster.local",
-            "aud": ["cloud-jj"],
+            "aud": ["jj-server"],
             "sub": format!("system:serviceaccount:ns:{label}"),
             "exp": exp,
             "jti": label,
@@ -3075,7 +3087,7 @@ async fn k8s_tokenreview_positive_cache_caps_ttl_by_jwt_exp_and_skips_expired_ex
                             "kind": "TokenReview",
                             "status": {
                                 "authenticated": true,
-                                "audiences": ["cloud-jj"],
+                                "audiences": ["jj-server"],
                                 "user": {
                                     "username": "system:serviceaccount:ns:exp-runner",
                                     "uid": "uid-exp"
@@ -3108,7 +3120,7 @@ async fn k8s_tokenreview_positive_cache_caps_ttl_by_jwt_exp_and_skips_expired_ex
 
     // Long positive cache TTL (30s) so only JWT `exp` can bound caching of `short_exp_tok`.
     let validator = K8sTokenReviewValidator::with_cache_ttl(
-        K8sTokenReviewConfig::new(format!("http://{addr}"), "cloud-jj"),
+        K8sTokenReviewConfig::new(format!("http://{addr}"), "jj-server"),
         Duration::from_secs(30),
     )
     .unwrap();
@@ -3236,7 +3248,7 @@ async fn oidc_jwks_deadline_exceeded_does_not_poison_initial_or_forced_refresh_c
     });
 
     let issuer = format!("http://{addr}");
-    let mut cfg = OidcAuthConfig::new(&issuer, "cloud-jj");
+    let mut cfg = OidcAuthConfig::new(&issuer, "jj-server");
     cfg.jwks_uri = Some(format!("{issuer}/jwks.json"));
     // Long 60s cooldown so poisoning either cooldown timestamp would immediately fail the next call.
     let validator =
@@ -3250,7 +3262,7 @@ async fn oidc_jwks_deadline_exceeded_does_not_poison_initial_or_forced_refresh_c
         + 600;
     let claims = serde_json::json!({
         "iss": issuer,
-        "aud": "cloud-jj",
+        "aud": "jj-server",
         "sub": "actor-1",
         "exp": exp,
     });
@@ -3339,7 +3351,7 @@ async fn k8s_tokenreview_leader_deadline_exceeded_promotes_coalesced_waiter() {
                         "kind": "TokenReview",
                         "status": {
                             "authenticated": true,
-                            "audiences": ["cloud-jj"],
+                            "audiences": ["jj-server"],
                             "user": {
                                 "username": "system:serviceaccount:ns:promoted-sa",
                                 "uid": "sa-uid-promoted"
@@ -3359,7 +3371,7 @@ async fn k8s_tokenreview_leader_deadline_exceeded_promotes_coalesced_waiter() {
 
     let validator = Arc::new(
         K8sTokenReviewValidator::with_cache_ttl(
-            K8sTokenReviewConfig::new(format!("http://{addr}"), "cloud-jj"),
+            K8sTokenReviewConfig::new(format!("http://{addr}"), "jj-server"),
             Duration::from_secs(30),
         )
         .unwrap(),
@@ -3421,7 +3433,7 @@ async fn k8s_tokenreview_leader_deadline_exceeded_promotes_coalesced_waiter() {
     requests.store(0, Ordering::SeqCst);
     let limited_validator = Arc::new(
         K8sTokenReviewValidator::with_limits_for_test(
-            K8sTokenReviewConfig::new(format!("http://{addr}"), "cloud-jj"),
+            K8sTokenReviewConfig::new(format!("http://{addr}"), "jj-server"),
             Duration::from_secs(30),
             1,
             4,
@@ -3568,7 +3580,7 @@ async fn k8s_tokenreview_allowed_service_accounts_enforces_allowlist() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     for bad_entry in ["invalid-no-slash", "system:serviceaccount:local:sa/extra"] {
-        let mut bad_cfg = K8sTokenReviewConfig::new("https://kubernetes.default.svc", "cloud-jj");
+        let mut bad_cfg = K8sTokenReviewConfig::new("https://kubernetes.default.svc", "jj-server");
         bad_cfg.allowed_service_accounts = vec![bad_entry.to_string()];
         assert!(
             K8sTokenReviewValidator::new(bad_cfg).is_err(),
@@ -3621,7 +3633,7 @@ async fn k8s_tokenreview_allowed_service_accounts_enforces_allowlist() {
                         "kind": "TokenReview",
                         "status": {
                             "authenticated": true,
-                            "audiences": ["cloud-jj"],
+                            "audiences": ["jj-server"],
                             "user": { "username": username }
                         }
                     })),
@@ -3636,7 +3648,7 @@ async fn k8s_tokenreview_allowed_service_accounts_enforces_allowlist() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let mut cfg = K8sTokenReviewConfig::new(format!("http://{addr}"), "cloud-jj");
+    let mut cfg = K8sTokenReviewConfig::new(format!("http://{addr}"), "jj-server");
     cfg.allowed_service_accounts = vec![
         "local/console".to_string(),
         "system:serviceaccount:local:seed".to_string(),
@@ -3674,7 +3686,7 @@ async fn k8s_tokenreview_allowed_service_accounts_enforces_allowlist() {
     // Default empty allowlist permits any authenticated ServiceAccount.
     let open_validator = K8sTokenReviewValidator::new(K8sTokenReviewConfig::new(
         format!("http://{addr}"),
-        "cloud-jj",
+        "jj-server",
     ))
     .unwrap();
     let intruder_open = open_validator

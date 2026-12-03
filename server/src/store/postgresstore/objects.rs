@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cc_common::backend::TreeEntry;
+use jj_server_common::backend::TreeEntry;
 use prost::Message as _;
 use tokio_postgres::error::SqlState;
 

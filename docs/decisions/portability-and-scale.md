@@ -2,7 +2,7 @@
 
 ## Summary
 
-jj-commit-cloud compiles every storage driver into one jj-cc-server binary with no Cargo storage feature flags, so operators pick backends at runtime and inactive drivers cannot rot.
+JJ Server compiles every storage driver into one jj-server binary with no Cargo storage feature flags, so operators pick backends at runtime and inactive drivers cannot rot.
 
 * On `main` (Milestone 1), the binary includes in-memory, WAL-mode SQLite, PostgreSQL 17, and native GoogleSQL Cloud Spanner metadata backends alongside in-memory, local disk, Cloud Storage, SigV4 S3, and `ReplicatedBlobStore` blob backends.
 * Cloud Spanner uses native GoogleSQL APIs rather than a PostgreSQL wire proxy. In Milestone 1, PostgreSQL 17 runs `READ COMMITTED` with narrow row locks and jittered retries instead of blanket `SERIALIZABLE`.
@@ -22,11 +22,11 @@ Past 1,000 concurrent coding agents, deployments hit *O*(*N*<sup>2</sup>) cross-
 
 ### One Binary With All Storage Drivers
 
-Cargo feature flags let inactive drivers break silently. jj-cc-server compiles every storage driver into one binary with zero Cargo storage feature flags. On `main` (Milestone 1), `CompositeStore` pairs four `MetadataStore` drivers (Spanner, PostgreSQL 17, SQLite, in-memory) with four `BlobStore` drivers (Cloud Storage, S3-compatible, local disk, in-memory) and optional `ReplicatedBlobStore`.
+Cargo feature flags let inactive drivers break silently. JJ Server compiles every storage driver into one binary with zero Cargo storage feature flags. On `main` (Milestone 1), `CompositeStore` pairs four `MetadataStore` drivers (Spanner, PostgreSQL 17, SQLite, in-memory) with four `BlobStore` drivers (Cloud Storage, S3-compatible, local disk, in-memory) and optional `ReplicatedBlobStore`.
 
 Operators select backends at runtime with `--store-type`. In Milestone 1, `--store-type=spanner` and `--store-type=postgres` require a blob flag (`--blob-store`, `--gcs-bucket`, `--s3-bucket`, or `--blob-path`) so durable metadata cannot pair with an unintended blob store, while keeping bucket and path auto-detection. CI is targeted to test every compiled driver against one typed trait contract as backends land (see [Storage](storage.md)).
 
-Handler and CLI end-to-end tests run against a real jj-cc-server stack, not mocked gRPC or store stubs, with isolated per-test `project_id`, `repo_id`, and workspace namespaces. `MemoryMetadataStore` works for fast protocol, CLI, and daemon tests. SQL DDL, Spanner staging or batching, PostgreSQL lock modes or retries, SQLite WAL behavior, and blob preconditions must be tested against the real engine (Spanner Emulator, PostgreSQL 17, or SQLite). Parameterized contract tests target all compiled backends and direct/daemon client paths. Unit TTL and backoff tests use virtual clocks, while subprocess daemon tests use real clocks with drain barriers.
+Handler and CLI end-to-end tests run against a real jj-server stack, not mocked gRPC or store stubs, with isolated per-test `project_id`, `repo_id`, and workspace namespaces. `MemoryMetadataStore` works for fast protocol, CLI, and daemon tests. SQL DDL, Spanner staging or batching, PostgreSQL lock modes or retries, SQLite WAL behavior, and blob preconditions must be tested against the real engine (Spanner Emulator, PostgreSQL 17, or SQLite). Parameterized contract tests target all compiled backends and direct/daemon client paths. Unit TTL and backoff tests use virtual clocks, while subprocess daemon tests use real clocks with drain barriers.
 
 ### Native Cloud Spanner GoogleSQL
 
@@ -65,11 +65,11 @@ CDC stays gated behind telemetry showing multi-gigabyte mutable binaries (media 
 
 ### Container and Workstation Transports
 
-Containers cannot mount FUSE without extra privileges, while workstations on multi-gigabyte monorepos cannot copy full trees into memory at startup. Both share one jj CLI linked with `jj-lib` over one jj-cc-server gRPC contract (see [Process Boundaries](process-boundaries.md)) and pick working-copy transport per host. On `main`, workspace crates pin one upstream `jj-lib` and `jj-cli` release without forks (proposing hooks upstream), and server-linked code passes per-request config directly without reading `$HOME`, user env vars, or writing to stdout/stderr.
+Containers cannot mount FUSE without extra privileges, while workstations on multi-gigabyte monorepos cannot copy full trees into memory at startup. Both share one jj CLI linked with `jj-lib` over one jj-server gRPC contract (see [Process Boundaries](process-boundaries.md)) and pick working-copy transport per host. On `main`, workspace crates pin one upstream `jj-lib` and `jj-cli` release without forks (proposing hooks upstream), and server-linked code passes per-request config directly without reading `$HOME`, user env vars, or writing to stdout/stderr.
 
 <!--
 Diagram styling and update instructions:
-- Compact narrow Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for CLI clients, dashed subtle blue for planned jj-vfs, soft violet (#8E6CC424 / #8E6CC4) for optional jj-cc-daemon cache, solid indigo (#4051B5 / #6C7EE1) for the server edge, medium blue (#4C7BD924 / #4C7BD9) for CompositeStore and MetadataStore cylinder, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for BlobStore, tinted blue subgraph panels (#4C7BD912), and #4C7BD9 arrows.
+- Compact narrow Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for CLI clients, dashed subtle blue for planned jj-vfs, soft violet (#8E6CC424 / #8E6CC4) for optional jj-server-daemon cache, solid indigo (#4051B5 / #6C7EE1) for the server edge, medium blue (#4C7BD924 / #4C7BD9) for CompositeStore and MetadataStore cylinder, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for BlobStore, tinted blue subgraph panels (#4C7BD912), and #4C7BD9 arrows.
 - To update: edit node or edge declarations below, keep labels wrapped with <br/> so width stays narrow, and preview in Markdown.
 -->
 ```mermaid
@@ -90,12 +90,12 @@ flowchart TD
     subgraph Workstations["Developer Workstations"]
         DevCli("jj CLI (jj-lib)"):::client
         Vfs("jj-vfs / jjfsd<br/>Planned Low-Level Linux FUSE"):::companion
-        Daemon("Optional jj-cc-daemon<br/>UDS Proxy; M1 L1/L2 Cache"):::cache
+        Daemon("Optional jj-server-daemon<br/>UDS Proxy; M1 L1/L2 Cache"):::cache
         DevCli -->|"Local gRPC (UDS)"| Daemon
         Vfs -->|"Local gRPC /<br/>Planned Shared L2 Cache"| Daemon
     end
 
-    subgraph Server["Multi-Backend jj-cc-server<br/>(Milestone 1 Target)"]
+    subgraph Server["Multi-Backend jj-server<br/>(Milestone 1 Target)"]
         Edge("Fail-Closed Auth + gRPC Services<br/>+ M1 /healthz, /statz, /metrics"):::server
         Comp("M1 CompositeStore<br/>Write-Before-Publish + Spill Budgets"):::core
         Edge --> Comp
@@ -119,19 +119,19 @@ flowchart TD
     linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
-On `main`, sandboxed containers call jj directly against jj-cc-server over gRPC to hydrate a local working copy with no daemon or FUSE mount. That avoids `CAP_SYS_ADMIN`, `PR_SET_NO_NEW_PRIVS` `EPERM` on fusermount3, memory-snapshot volume conflicts, and egress blocks. It also avoids recursive inotify watchers (which hit `fs.inotify.max_user_instances` = 128 per UID and fall back to rescans) and custom non-`jj-lib` CLI parsers that drift from upstream flags and revsets.
+On `main`, sandboxed containers call jj directly against jj-server over gRPC to hydrate a local working copy with no daemon or FUSE mount. That avoids `CAP_SYS_ADMIN`, `PR_SET_NO_NEW_PRIVS` `EPERM` on fusermount3, memory-snapshot volume conflicts, and egress blocks. It also avoids recursive inotify watchers (which hit `fs.inotify.max_user_instances` = 128 per UID and fall back to rescans) and custom non-`jj-lib` CLI parsers that drift from upstream flags and revsets.
 
-Mountless tmpfs seeding does not replace a virtual filesystem on workstations or multi-gigabyte monorepos, where full tree copies consume hundreds of MiB of RAM and add linear startup latency. Workstation FUSE in jj-vfs is a planned, unproven companion transport paired with optional jj-cc-daemon caching under one eviction owner and mode `0700` L2 disk permissions. It uses the low-level Linux FUSE inode API for `Readdirplus`, monotonic synthetic mtimes for kernel directory auto-invalidation across historical checkouts, and flag-gated kernel passthrough. Local writes flush via detached background workers with deadlines so backend throttling never stalls callers in uninterruptible Linux D-state (unkillable even with `kill -9`), returning `ENOSPC` or `EDQUOT` when local capacity fills.
+Mountless tmpfs seeding does not replace a virtual filesystem on workstations or multi-gigabyte monorepos, where full tree copies consume hundreds of MiB of RAM and add linear startup latency. Workstation FUSE in jj-vfs is a planned, unproven companion transport paired with optional jj-server-daemon caching under one eviction owner and mode `0700` L2 disk permissions. It uses the low-level Linux FUSE inode API for `Readdirplus`, monotonic synthetic mtimes for kernel directory auto-invalidation across historical checkouts, and flag-gated kernel passthrough. Local writes flush via detached background workers with deadlines so backend throttling never stalls callers in uninterruptible Linux D-state (unkillable even with `kill -9`), returning `ENOSPC` or `EDQUOT` when local capacity fills.
 
 ### Operational Limits and Service Boundaries
 
 Past 1,000 concurrent agents, deployments face ID hotspots, cross-repo indexing fan-out, quota retry storms, and silent history loss if cleanup runs blindly.
 
-**IDs and cross-repo indexing.** Repository and workspace keys use opaque, collision-resistant IDs (UUIDv4 or 64- to 128-bit random keys, see [Hierarchy](hierarchy.md)) to avoid sequential counter hotspots and 32-bit exhaustion. In Milestone 1, swarm containers set `commit-cloud.sync-project-commits = false` (`JJ_CC_SYNC_PROJECT_COMMITS=0`) so *N* isolated repositories avoid *O*(*N*<sup>2</sup>) indexing fan-out while preserving revsets for reachable commits.
+**IDs and cross-repo indexing.** Repository and workspace keys use opaque, collision-resistant IDs (UUIDv4 or 64- to 128-bit random keys, see [Hierarchy](hierarchy.md)) to avoid sequential counter hotspots and 32-bit exhaustion. In Milestone 1, swarm containers set `jj-server.sync-project-commits = false` (`JJ_SERVER_SYNC_PROJECT_COMMITS=0`) so *N* isolated repositories avoid *O*(*N*<sup>2</sup>) indexing fan-out while preserving revsets for reachable commits.
 
 **Quotas (planned).** Quota checks run before row or storage allocation instead of relying on rollback (see [Hierarchy](hierarchy.md)). Short-TTL negative caches, invalidated on deletion, block over-limit scans. Keep quota negative caches separate from authorization, and never cache permission-denied results in an object or quota cache. Per-user write quotas (files, trees, commits, views, operations) use dual-window (burst and sustained) budgets sized for jj's auto-snapshotting rate, count serialized bytes or directory entries alongside object counts, and leave the working copy readable and recoverable on mid-operation rejection.
 
-**Retries and error mapping.** Assign each retryable failure class to one retry owner: storage serialization in jj-cc-server, expected-heads CAS in reconciliation, and local socket drops in the CLI. Keep inner SDK and transport retries off beneath outer loops, and have any retrying daemon mark already-retried errors (planned for Milestone 2+) so the CLI does not re-retry them. In Milestone 1, retryable failures (`UNAVAILABLE` transport errors, expected-heads `ABORTED` races) stay separate from non-retryable rejections (`FAILED_PRECONDITION` hard quota ceilings, per-caller `RESOURCE_EXHAUSTED`, requiring caller remediation). Proxies and wrappers must never translate `RESOURCE_EXHAUSTED` into `DEADLINE_EXCEEDED`, which generic RPC clients may retry. Caller-recoverable errors map to client status codes (`INVALID_ARGUMENT`, `NOT_FOUND`, `PERMISSION_DENIED`, `FAILED_PRECONDITION`, `ABORTED`, `CANCELLED`) rather than `INTERNAL` so they do not burn availability SLOs.
+**Retries and error mapping.** Assign each retryable failure class to one retry owner: storage serialization in jj-server, expected-heads CAS in reconciliation, and local socket drops in the CLI. Keep inner SDK and transport retries off beneath outer loops, and have any retrying daemon mark already-retried errors (planned for Milestone 2+) so the CLI does not re-retry them. In Milestone 1, retryable failures (`UNAVAILABLE` transport errors, expected-heads `ABORTED` races) stay separate from non-retryable rejections (`FAILED_PRECONDITION` hard quota ceilings, per-caller `RESOURCE_EXHAUSTED`, requiring caller remediation). Proxies and wrappers must never translate `RESOURCE_EXHAUSTED` into `DEADLINE_EXCEEDED`, which generic RPC clients may retry. Caller-recoverable errors map to client status codes (`INVALID_ARGUMENT`, `NOT_FOUND`, `PERMISSION_DENIED`, `FAILED_PRECONDITION`, `ABORTED`, `CANCELLED`) rather than `INTERNAL` so they do not burn availability SLOs.
 
 **Soft delete and garbage collection (planned).** Repository deletion starts as a soft delete with a bounded recovery hold after reference verification, then rate-capped, version-checked physical erasure (see [Hierarchy](hierarchy.md)). Plain row-deletion TTLs belong only on ephemeral auxiliary tables, never on `Operations` or core history tables, where blind expiry deletes live heads of idle repositories or breaks `jj undo`. Any future collector must reclaim core history by reachability, using a grace window longer than the maximum staged write or a reachability re-check inside the write transaction so lock-free write validation never races with deletion.
 
@@ -152,15 +152,15 @@ Past 1,000 concurrent agents, deployments face ID hotspots, cross-repo indexing 
 
 ### On `main` Today (Milestone 1)
 
-* Storage backends: All drivers compile into jj-cc-server with no Cargo storage feature flags: Cloud Spanner, Spanner Omni, Spanner Emulator, PostgreSQL 17 (`deadpool-postgres`, `tokio-postgres`, `rustls`), WAL-mode SQLite (8-reader pool), in-memory, Cloud Storage, SigV4 S3 (redirects disabled), LocalFS, and `ReplicatedBlobStore`.
+* Storage backends: All drivers compile into jj-server with no Cargo storage feature flags: Cloud Spanner, Spanner Omni, Spanner Emulator, PostgreSQL 17 (`deadpool-postgres`, `tokio-postgres`, `rustls`), WAL-mode SQLite (8-reader pool), in-memory, Cloud Storage, SigV4 S3 (redirects disabled), LocalFS, and `ReplicatedBlobStore`.
 * Concurrency and batching: PostgreSQL `READ COMMITTED` narrow locks, `REPEATABLE READ` commit-sync reads, advisory locks, and 5-attempt `40001`/`40P01` retries. Spanner interleaving, serializable read-write `Ready = FALSE` tree staging above 4,000 entries or 8 MiB (unproven), and 5,000-row delete batches.
-* Blobs, swarms, auth, and metrics: 64 KiB framing, 4/256 MiB RAM and 1 GiB upload spill budgets (plus a separate 1 GiB spill budget for async write fan-out in `--spill-dir`) with a 512 MiB per-stream cap, byte-range reads, mountless direct CLI gRPC, optional jj-cc-daemon L1/L2 cache, `commit-cloud.sync-project-commits = false`, fail-closed Bearer/OIDC/TokenReview auth, and `/healthz`, `/statz`, `/metrics`.
+* Blobs, swarms, auth, and metrics: 64 KiB framing, 4/256 MiB RAM and 1 GiB upload spill budgets (plus a separate 1 GiB spill budget for async write fan-out in `--spill-dir`) with a 512 MiB per-stream cap, byte-range reads, mountless direct CLI gRPC, optional jj-server-daemon L1/L2 cache, `jj-server.sync-project-commits = false`, fail-closed Bearer/OIDC/TokenReview auth, and `/healthz`, `/statz`, `/metrics`.
 
 ### Planned Evolution
 
 * Quotas and GC (unproven): pre-allocation quotas with auth-separated negative caching, dual-window auto-snapshot write quotas, and soft-delete plus reachability-based GC (see [Hierarchy](hierarchy.md)).
 * Cross-backend CI: parameterized contract tests across all compiled backends and direct/daemon paths, plus multi-writer stress tests on live Cloud Spanner and PostgreSQL 17.
-* Workstation transport and chunking (unproven): low-level Linux FUSE in jj-vfs, single-owner L2 cache sharing with jj-cc-daemon (mode `0700`), and telemetry-gated CDC.
+* Workstation transport and chunking (unproven): low-level Linux FUSE in jj-vfs, single-owner L2 cache sharing with jj-server-daemon (mode `0700`), and telemetry-gated CDC.
 
 ## Non-Negotiable Invariants
 
@@ -168,12 +168,12 @@ Past 1,000 concurrent agents, deployments face ID hotspots, cross-repo indexing 
 
 **On `main`:**
 
-* Compile all storage drivers into jj-cc-server with zero Cargo storage feature flags, call native Cloud Spanner GoogleSQL APIs directly without PGAdapter, and fail closed on non-loopback auth.
+* Compile all storage drivers into jj-server with zero Cargo storage feature flags, call native Cloud Spanner GoogleSQL APIs directly without PGAdapter, and fail closed on non-loopback auth.
 * Support mountless direct gRPC hydration for sandboxed containers (workstation FUSE in jj-vfs is a planned companion), and keep companion build, provenance, or console services outside core crates.
 * Avoid sequential counters or owner usernames in new primary keys.
 * Keep head reads and write-validation existence checks strong. Use bounded-stale or replica reads only for immutable objects (with strong-read fallback on not-found) and listings.
 * Pin one upstream `jj-lib` and `jj-cli` release across workspace crates without forks, and keep server-linked code free of `$HOME`, user env vars, and stdout/stderr I/O.
-* Run handler and CLI end-to-end tests against a real jj-cc-server stack with per-test namespace isolation, testing SQL and engine changes against real engines rather than `MemoryMetadataStore`.
+* Run handler and CLI end-to-end tests against a real jj-server stack with per-test namespace isolation, testing SQL and engine changes against real engines rather than `MemoryMetadataStore`.
 * Keep one retry owner per failure class and disable inner retries beneath outer loops.
 
 **Milestone 1 (enforce as each PR lands):**
@@ -182,12 +182,12 @@ Past 1,000 concurrent agents, deployments face ID hotspots, cross-repo indexing 
 * Keep Spanner mutations under the 80,000-cell ceiling with bounded tree-entry and 5,000-row delete batches.
 * Run PostgreSQL 17 on `READ COMMITTED` with `FOR NO KEY UPDATE` and `FOR KEY SHARE` parent locks, targeted `FOR UPDATE` locks, `REPEATABLE READ` watermarked commit-sync reads, and connection-releasing `40001`/`40P01` retries.
 * Keep blobs whole-file with write-once creates (`ifGenerationMatch=0`, `If-None-Match: *` with `412`/`409` handling), disabled S3 redirects, byte-range reads, 4/256 MiB RAM and 1 GiB spill budgets, and a 512 MiB per-stream upload cap.
-* Set `commit-cloud.sync-project-commits = false` for swarms, and serve `/healthz`, `/statz`, and `/metrics`.
+* Set `jj-server.sync-project-commits = false` for swarms, and serve `/healthz`, `/statz`, and `/metrics`.
 * Separate retryable `UNAVAILABLE` and expected-heads `ABORTED` from non-retryable `FAILED_PRECONDITION` and `RESOURCE_EXHAUSTED`, and map caller-recoverable errors to client status codes rather than `INTERNAL`.
 
 **Milestone 2+ (once daemon retries are added):**
 
-* Mark already-retried upstream errors in jj-cc-daemon so the CLI does not re-retry them.
+* Mark already-retried upstream errors in jj-server-daemon so the CLI does not re-retry them.
 
 ### DO NOT
 

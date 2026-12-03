@@ -20,7 +20,7 @@
 //! did not create. `down` without `--purge` deletes only non-PVC manifest resources and retains
 //! created `kind` clusters and PVCs in a storage-only state (`compute_stopped = true`) so a later
 //! `up` reuses them and `down --purge` deletes the cluster. Local `ClusterIP` services are reached
-//! via loopback `kubectl port-forward` processes tracked in `.jj-cc/<env>.json`. All `kind`
+//! via loopback `kubectl port-forward` processes tracked in `.jj-server/<env>.json`. All `kind`
 //! invocations set `KIND_EXPERIMENTAL_PROVIDER=podman` when using Podman. `podman-kube` readiness
 //! loops fail fast if dependency containers exit and restart server containers exiting at startup.
 
@@ -70,18 +70,18 @@ impl K8sMode {
 
     fn pod_name(self) -> &'static str {
         match self {
-            Self::Memory => "jj-cc-memory",
-            Self::Sqlite => "jj-cc-sqlite",
-            Self::Postgres => "jj-cc-postgres",
-            Self::Spanner => "jj-cc-spanner",
-            Self::Multiregion => "jj-cc-multiregion",
+            Self::Memory => "jj-server-memory",
+            Self::Sqlite => "jj-server-sqlite",
+            Self::Postgres => "jj-server-postgres",
+            Self::Spanner => "jj-server-spanner",
+            Self::Multiregion => "jj-server-multiregion",
         }
     }
 
     fn service_name(self) -> &'static str {
         match self {
-            Self::Memory | Self::Sqlite | Self::Postgres | Self::Spanner => "jj-cc-server",
-            Self::Multiregion => "jj-cc-multiregion",
+            Self::Memory | Self::Sqlite | Self::Postgres | Self::Spanner => "jj-server",
+            Self::Multiregion => "jj-server-multiregion",
         }
     }
 
@@ -95,7 +95,7 @@ impl K8sMode {
 
     fn pod_server_containers(self) -> &'static [&'static str] {
         match self {
-            Self::Memory | Self::Sqlite | Self::Postgres | Self::Spanner => &["jj-cc-server"],
+            Self::Memory | Self::Sqlite | Self::Postgres | Self::Spanner => &["jj-server"],
             Self::Multiregion => &["server-us", "server-eu"],
         }
     }
@@ -160,9 +160,9 @@ fn kind_cluster_exists_with_bin(
     Ok(clusters_out.lines().any(|l| l.trim() == cluster_name))
 }
 
-/// Validates `--env` as an RFC-1123 lowercase `kind` cluster suffix (`jj-cc-<env>` <= 63 chars).
+/// Validates `--env` as an RFC-1123 lowercase `kind` cluster suffix (`jj-server-<env>` <= 63 chars).
 fn validate_kind_cluster_env_name(env_name: &str) -> Result<String, BoxError> {
-    let cluster_name = format!("jj-cc-{env_name}");
+    let cluster_name = format!("jj-server-{env_name}");
     let valid = !env_name.is_empty()
         && cluster_name.len() <= 63
         && !env_name.starts_with('-')
@@ -565,14 +565,12 @@ pub async fn up_k8s_with_plan(
                 println!("==> Reusing existing local kind Kubernetes cluster {cluster_name}...");
             }
 
-            println!(
-                "==> Loading localhost/jj-cc-server:local into kind cluster {cluster_name}..."
-            );
+            println!("==> Loading localhost/jj-server:local into kind cluster {cluster_name}...");
             let load_status = kind_command(&rt)
                 .args([
                     "load",
                     "docker-image",
-                    "localhost/jj-cc-server:local",
+                    "localhost/jj-server:local",
                     "--name",
                     &cluster_name,
                 ])
@@ -614,7 +612,7 @@ pub async fn up_k8s_with_plan(
             let svc_target = format!("service/{}", mode.service_name());
             let pf_marker = format!("port-forward {svc_target}");
             let pf_log = root
-                .join(".jj-cc")
+                .join(".jj-server")
                 .join(format!("{env_name}-kind-port-forward.log"));
             let forward_metrics = mode == K8sMode::Postgres
                 && primary_port == 8080
@@ -731,7 +729,7 @@ fn podman_container_running(podman_bin: &Path, container_name: &str) -> Option<b
 }
 
 /// Waits for `postgres` and `minio` inside a `podman kube play` pod to accept connections
-/// before restarting `jj-cc-server` if it exited while Postgres was running `initdb`.
+/// before restarting `jj-server` if it exited while Postgres was running `initdb`.
 async fn ensure_podman_postgres_pod_ready_with_bin(
     podman_bin: &Path,
     pod_name: &str,
@@ -740,7 +738,7 @@ async fn ensure_podman_postgres_pod_ready_with_bin(
 ) -> Result<(), BoxError> {
     let pg_container = format!("{pod_name}-postgres");
     let minio_container = format!("{pod_name}-minio");
-    let server_container = format!("{pod_name}-jj-cc-server");
+    let server_container = format!("{pod_name}-jj-server");
     let deadline = Instant::now() + timeout;
 
     let mut pg_ready = false;
@@ -763,7 +761,7 @@ async fn ensure_podman_postgres_pod_ready_with_bin(
                 "-U",
                 "jj",
                 "-d",
-                "commit_cloud",
+                "jj_server",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1208,7 +1206,7 @@ where
         && let Some(cluster) = state.resources.kind_cluster.clone()
     {
         if state.resources.kind_cluster_created && purge {
-            let cfg_path = root.join(".jj-cc").join(format!("{cluster}-kind.yaml"));
+            let cfg_path = root.join(".jj-server").join(format!("{cluster}-kind.yaml"));
             if cfg_path.exists() {
                 let _ = fs::remove_file(&cfg_path);
             }
@@ -1248,7 +1246,7 @@ where
                 match kind_cluster_exists_with_bin(kind_bin, &cluster, &rt) {
                     Ok(false) => {
                         owned_cluster_absent = true;
-                        let cfg_path = root.join(".jj-cc").join(format!("{cluster}-kind.yaml"));
+                        let cfg_path = root.join(".jj-server").join(format!("{cluster}-kind.yaml"));
                         if cfg_path.exists() {
                             let _ = fs::remove_file(&cfg_path);
                         }

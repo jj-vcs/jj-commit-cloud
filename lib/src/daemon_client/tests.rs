@@ -39,12 +39,9 @@ use super::*;
 fn state_dir_fallback_uses_home_cache_and_never_temp_dir() {
     let home = Path::new("/home/alice");
     let cache = default_daemon_cache_dir_from(None, None, Some(home));
-    assert_eq!(cache, PathBuf::from("/home/alice/.cache/jj-commit-cloud"));
+    assert_eq!(cache, PathBuf::from("/home/alice/.cache/jj-server"));
     let state = default_daemon_state_dir_from(None, None, &cache);
-    assert_eq!(
-        state,
-        PathBuf::from("/home/alice/.cache/jj-commit-cloud/run")
-    );
+    assert_eq!(state, PathBuf::from("/home/alice/.cache/jj-server/run"));
 
     let missing_all_cache = default_daemon_cache_dir_from(None, None, None);
     assert!(missing_all_cache.as_os_str().is_empty());
@@ -153,21 +150,21 @@ async fn failed_spawn_caches_negative_verdict_without_repeated_delays() {
 #[test]
 fn cmdline_matches_daemon_rejects_empty_and_unrelated_processes() {
     assert!(!cmdline_matches_daemon(b""));
-    assert!(!cmdline_matches_daemon(b"\0jj-cc-daemon\0"));
+    assert!(!cmdline_matches_daemon(b"\0jj-server-daemon\0"));
     assert!(!cmdline_matches_daemon(b"/usr/bin/sleep\x0060\0"));
     assert!(!cmdline_matches_daemon(
-        b"/usr/bin/grep\0jj-cc-daemon\0/var/log/syslog\0"
+        b"/usr/bin/grep\0jj-server-daemon\0/var/log/syslog\0"
     ));
     assert!(!cmdline_matches_daemon(
-        b"/home/alice/jj-cc-daemon/bin/python3\0-m\0http.server\0"
+        b"/home/alice/jj-server-daemon/bin/python3\0-m\0http.server\0"
     ));
     assert!(!cmdline_matches_daemon(
-        b"/usr/local/bin/jj-cc-daemon-helper\0"
+        b"/usr/local/bin/jj-server-daemon-helper\0"
     ));
     assert!(cmdline_matches_daemon(
-        b"/usr/local/bin/jj-cc-daemon\0--state-dir\0/tmp\0"
+        b"/usr/local/bin/jj-server-daemon\0--state-dir\0/tmp\0"
     ));
-    assert!(cmdline_matches_daemon(b"jj-cc-daemon\0"));
+    assert!(cmdline_matches_daemon(b"jj-server-daemon\0"));
 }
 
 #[cfg(target_os = "linux")]
@@ -192,7 +189,7 @@ fn pid_matches_daemon_returns_false_for_linux_zombie_process() {
     }
     assert!(
         !pid_matches_daemon(pid),
-        "Linux zombie PID with empty /proc/<pid>/cmdline must not match jj-cc-daemon"
+        "Linux zombie PID with empty /proc/<pid>/cmdline must not match jj-server-daemon"
     );
     let _ = child.wait();
 }
@@ -284,19 +281,19 @@ fn spawn_daemon_child_rejects_unsafe_cache_dir_permissions() {
 #[test]
 fn linux_proc_stat_is_live_rejects_zombies_and_handles_parens_in_comm() {
     assert!(linux_proc_stat_is_live(
-        "1234 (jj-cc-daemon) S 1 1234 1234 0 -1 4194304"
+        "1234 (jj-server-daemon) S 1 1234 1234 0 -1 4194304"
     ));
     assert!(linux_proc_stat_is_live(
-        "1234 (jj (cc) daemon) R 1 1234 1234 0 -1"
+        "1234 (jj (srv) daemon) R 1 1234 1234 0 -1"
     ));
     assert!(!linux_proc_stat_is_live(
-        "1234 (jj-cc-daemon) Z 1 1234 1234 0 -1"
+        "1234 (jj-server-daemon) Z 1 1234 1234 0 -1"
     ));
     assert!(!linux_proc_stat_is_live(
         "1234 (weird (proc)) Z 1 1234 1234 0 -1"
     ));
     assert!(!linux_proc_stat_is_live(
-        "1234 (jj-cc-daemon) X 1 1234 1234 0 -1"
+        "1234 (jj-server-daemon) X 1 1234 1234 0 -1"
     ));
     assert!(!linux_proc_stat_is_live(""));
     assert!(!linux_proc_stat_is_live("1234 no-closing-paren"));
@@ -304,19 +301,23 @@ fn linux_proc_stat_is_live_rejects_zombies_and_handles_parens_in_comm() {
 
 #[test]
 fn parse_unix_ps_output_matches_live_daemon_and_rejects_zombies_and_unrelated() {
-    assert!(parse_unix_ps_output("Ss   /usr/local/bin/jj-cc-daemon\n"));
     assert!(parse_unix_ps_output(
-        "S    /Users/alice/My Apps/jj-cc-daemon\n"
+        "Ss   /usr/local/bin/jj-server-daemon\n"
     ));
-    assert!(parse_unix_ps_output("S+   jj-cc-daemon\n"));
-    assert!(!parse_unix_ps_output("Z    /usr/local/bin/jj-cc-daemon\n"));
-    assert!(!parse_unix_ps_output("Z+   (jj-cc-daemon)\n"));
+    assert!(parse_unix_ps_output(
+        "S    /Users/alice/My Apps/jj-server-daemon\n"
+    ));
+    assert!(parse_unix_ps_output("S+   jj-server-daemon\n"));
+    assert!(!parse_unix_ps_output(
+        "Z    /usr/local/bin/jj-server-daemon\n"
+    ));
+    assert!(!parse_unix_ps_output("Z+   (jj-server-daemon)\n"));
     assert!(!parse_unix_ps_output("S    /usr/bin/sleep\n"));
     assert!(!parse_unix_ps_output(
-        "S    /usr/local/bin/jj-cc-daemon-helper\n"
+        "S    /usr/local/bin/jj-server-daemon-helper\n"
     ));
     assert!(!parse_unix_ps_output(
-        "S    /home/alice/jj-cc-daemon/bin/python3\n"
+        "S    /home/alice/jj-server-daemon/bin/python3\n"
     ));
     assert!(!parse_unix_ps_output(""));
     assert!(!parse_unix_ps_output("S\n"));
@@ -324,17 +325,17 @@ fn parse_unix_ps_output_matches_live_daemon_and_rejects_zombies_and_unrelated() 
 
 #[test]
 fn parse_windows_tasklist_csv_matches_exact_pid_and_image_name() {
-    let valid = "\"jj-cc-daemon.exe\",\"4242\",\"Console\",\"1\",\"12,340 K\"\r\n";
+    let valid = "\"jj-server-daemon.exe\",\"4242\",\"Console\",\"1\",\"12,340 K\"\r\n";
     assert!(parse_windows_tasklist_csv(valid, 4242));
     assert!(!parse_windows_tasklist_csv(valid, 9999));
 
-    let upper = "\"JJ-CC-DAEMON.EXE\",\"4242\",\"Console\",\"1\",\"12,340 K\"\r\n";
+    let upper = "\"JJ-SERVER-DAEMON.EXE\",\"4242\",\"Console\",\"1\",\"12,340 K\"\r\n";
     assert!(parse_windows_tasklist_csv(upper, 4242));
 
     let unrelated = "\"notepad.exe\",\"4242\",\"Console\",\"1\",\"8,192 K\"\r\n";
     assert!(!parse_windows_tasklist_csv(unrelated, 4242));
 
-    let helper = "\"jj-cc-daemon-helper.exe\",\"4242\",\"Console\",\"1\",\"8,192 K\"\r\n";
+    let helper = "\"jj-server-daemon-helper.exe\",\"4242\",\"Console\",\"1\",\"8,192 K\"\r\n";
     assert!(!parse_windows_tasklist_csv(helper, 4242));
 
     let missing = "INFO: No tasks are running which match the specified criteria.\r\n";
@@ -943,7 +944,7 @@ async fn mismatched_wire_version_is_rejected_on_connect_but_stoppable_via_any_ve
             }
             if val.to_str().ok() != Some("99") {
                 return Err(tonic::Status::failed_precondition(
-                    "CLI/daemon wire version mismatch: expected 99; run `jj cc daemon stop`",
+                    "CLI/daemon wire version mismatch: expected 99; run `jj server daemon stop`",
                 ));
             }
         }
@@ -990,7 +991,7 @@ async fn mismatched_wire_version_is_rejected_on_connect_but_stoppable_via_any_ve
     };
     assert!(
         err.to_string().contains("wire version mismatch")
-            && err.to_string().contains("jj cc daemon stop"),
+            && err.to_string().contains("jj server daemon stop"),
         "unexpected mismatch error: {err}"
     );
 
@@ -1003,7 +1004,7 @@ async fn mismatched_wire_version_is_rejected_on_connect_but_stoppable_via_any_ve
     assert!(route_err.to_string().contains("wire version mismatch"));
     DAEMON_ROUTE_CACHE.lock().unwrap().remove(&state_dir);
 
-    // `connect_existing_daemon_any_version_verified` (used by `jj cc daemon stop` and
+    // `connect_existing_daemon_any_version_verified` (used by `jj server daemon stop` and
     // `status`) still connects, verifies SO_PEERCRED peer PID, and surfaces the mismatch.
     let stoppable = connect_existing_daemon_any_version_verified(&state_dir)
         .await
@@ -1020,7 +1021,7 @@ async fn mismatched_wire_version_is_rejected_on_connect_but_stoppable_via_any_ve
         stoppable.wire_version_mismatch
     );
 
-    // `probe_daemon_channel_health` attaches `x-jj-cc-daemon-wire-version: 1` (and sees
+    // `probe_daemon_channel_health` attaches `x-jj-server-daemon-wire-version: 1` (and sees
     // the v99 server reject it), whereas `probe_daemon_channel_health_any_version` succeeds.
     assert!(
         !probe_daemon_channel_health(stoppable.channel.clone(), None).await,
@@ -1028,16 +1029,16 @@ async fn mismatched_wire_version_is_rejected_on_connect_but_stoppable_via_any_ve
     );
     assert!(
         saw_v1_header.load(Ordering::Acquire),
-        "probe_daemon_channel_health must attach x-jj-cc-daemon-wire-version: 1"
+        "probe_daemon_channel_health must attach x-jj-server-daemon-wire-version: 1"
     );
     assert!(
         probe_daemon_channel_health_any_version(stoppable.channel, None).await,
-        "unversioned health probe must succeed so `jj cc daemon stop` can poll shutdown"
+        "unversioned health probe must succeed so `jj server daemon stop` can poll shutdown"
     );
 
     // Even if `daemon.json` advertises our `wire_version`, a v99 server rejecting our
     // versioned health probe still surfaces as a mismatch error on normal connect while
-    // remaining stoppable and reporting `wire_version_mismatch` for `jj cc daemon status`.
+    // remaining stoppable and reporting `wire_version_mismatch` for `jj server daemon status`.
     let matching_record = DaemonRuntimeInfo {
         wire_version: DAEMON_WIRE_VERSION,
         ..mismatched_info.clone()
@@ -1128,7 +1129,7 @@ fn spawn_daemon_child_fails_fast_on_overlong_unix_socket_path() {
 
     let overlong_sock = dir
         .path()
-        .join("s".repeat(cc_common::MAX_UNIX_SOCKET_PATH_BYTES))
+        .join("s".repeat(jj_server_common::MAX_UNIX_SOCKET_PATH_BYTES))
         .join("daemon.sock");
     let err = spawn_daemon_child(
         &state_dir,
@@ -1141,7 +1142,7 @@ fn spawn_daemon_child_fails_fast_on_overlong_unix_socket_path() {
     )
     .expect_err("overlong Unix socket path must fail fast before spawning");
     assert!(
-        err.to_string().contains("JJ_CC_DAEMON_SOCKET"),
+        err.to_string().contains("JJ_SERVER_DAEMON_SOCKET"),
         "unexpected overlong socket error: {err}"
     );
 }
@@ -1154,24 +1155,24 @@ fn resolve_spawn_unix_socket_path_honors_env_var_override_and_filters_blanks() {
     let dir = tempfile::tempdir().unwrap();
     let overlong_state = dir
         .path()
-        .join("s".repeat(cc_common::MAX_UNIX_SOCKET_PATH_BYTES));
+        .join("s".repeat(jj_server_common::MAX_UNIX_SOCKET_PATH_BYTES));
     let short_env_sock = dir.path().join("short.sock");
 
-    // Short `JJ_CC_DAEMON_SOCKET` rescues an overlong `state_dir`.
+    // Short `JJ_SERVER_DAEMON_SOCKET` rescues an overlong `state_dir`.
     let resolved_env =
         resolve_spawn_unix_socket_path(&overlong_state, None, Some(short_env_sock.as_os_str()));
     assert_eq!(resolved_env, short_env_sock);
-    cc_common::resolve_unix_socket_path_or_ancestors(&resolved_env)
-        .expect("short JJ_CC_DAEMON_SOCKET must validate even with overlong state_dir");
+    jj_server_common::resolve_unix_socket_path_or_ancestors(&resolved_env)
+        .expect("short JJ_SERVER_DAEMON_SOCKET must validate even with overlong state_dir");
 
-    // Overlong `JJ_CC_DAEMON_SOCKET` fails fast when validated.
+    // Overlong `JJ_SERVER_DAEMON_SOCKET` fails fast when validated.
     let overlong_env_sock = overlong_state.join("env.sock");
     let resolved_overlong =
         resolve_spawn_unix_socket_path(dir.path(), None, Some(overlong_env_sock.as_os_str()));
     assert_eq!(resolved_overlong, overlong_env_sock);
-    assert!(cc_common::resolve_unix_socket_path_or_ancestors(&resolved_overlong).is_err());
+    assert!(jj_server_common::resolve_unix_socket_path_or_ancestors(&resolved_overlong).is_err());
 
-    // Whitespace/empty `JJ_CC_DAEMON_SOCKET` falls back to `state_dir/daemon.sock`.
+    // Whitespace/empty `JJ_SERVER_DAEMON_SOCKET` falls back to `state_dir/daemon.sock`.
     assert_eq!(
         resolve_spawn_unix_socket_path(dir.path(), None, Some(OsStr::new("   "))),
         dir.path().join("daemon.sock")
@@ -1181,7 +1182,7 @@ fn resolve_spawn_unix_socket_path_honors_env_var_override_and_filters_blanks() {
         dir.path().join("daemon.sock")
     );
 
-    // Whitespace/empty `--socket` override is ignored just like `JJ_CC_DAEMON_SOCKET`.
+    // Whitespace/empty `--socket` override is ignored just like `JJ_SERVER_DAEMON_SOCKET`.
     assert_eq!(
         resolve_spawn_unix_socket_path(dir.path(), Some(Path::new("   ")), None),
         dir.path().join("daemon.sock")
@@ -1199,7 +1200,7 @@ fn resolve_spawn_unix_socket_path_honors_env_var_override_and_filters_blanks() {
         short_env_sock
     );
 
-    // Explicit `--socket` override takes precedence over `JJ_CC_DAEMON_SOCKET`.
+    // Explicit `--socket` override takes precedence over `JJ_SERVER_DAEMON_SOCKET`.
     let explicit_sock = dir.path().join("explicit.sock");
     assert_eq!(
         resolve_spawn_unix_socket_path(
@@ -1221,7 +1222,7 @@ async fn stale_or_malformed_socket_path_in_daemon_json_returns_none_instead_of_e
     fs::write(&regular_file, b"plain").unwrap();
     let overlong_nonexistent = dir
         .path()
-        .join("x".repeat(cc_common::MAX_UNIX_SOCKET_PATH_BYTES))
+        .join("x".repeat(jj_server_common::MAX_UNIX_SOCKET_PATH_BYTES))
         .join("missing.sock");
 
     for bad_sock in [
@@ -1316,7 +1317,7 @@ fn read_daemon_runtime_info_defaults_missing_wire_version_for_pre_versioning_upg
     let err = check_daemon_wire_version(&info)
         .expect_err("wire_version 0 from legacy daemon.json must report mismatch");
     assert!(
-        err.contains("wire version mismatch") && err.contains("jj cc daemon stop"),
+        err.contains("wire version mismatch") && err.contains("jj server daemon stop"),
         "unexpected mismatch error: {err}"
     );
 }

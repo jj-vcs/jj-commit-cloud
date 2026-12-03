@@ -25,8 +25,7 @@ use super::health::{
 };
 use super::native::{NATIVE_S3_FORWARDED_ENV_VARS, wait_for_native_spanner_emulator};
 use super::process::{
-    LINUX_ESRCH, is_linux_proc_gone_error, parse_ps_stat_and_command, process_command_line,
-    stop_process_with_timeouts,
+    LINUX_ESRCH, is_linux_proc_gone_error, parse_ps_stat_and_command, stop_process_with_timeouts,
 };
 use crate::state::{AuthMode, ManagedProcess};
 
@@ -46,7 +45,7 @@ fn stop_managed_processes_skips_unrelated_live_process() {
     );
     st.resources.processes.push(ManagedProcess::new(
         self_pid,
-        "jj-cc-server-marker-never-matches-unit-test",
+        "jj-server-marker-never-matches-unit-test",
     ));
     st.resources.pids.push(self_pid);
     let failures = stop_managed_processes(&st);
@@ -56,12 +55,94 @@ fn stop_managed_processes_skips_unrelated_live_process() {
     );
 }
 
+#[test]
+fn server_process_marker_matches_executable_basename_including_paths_with_spaces() {
+    // Linux NUL-delimited `/proc/<pid>/cmdline`: paths with spaces before `jj-server` must match,
+    // while paths with spaces after a `jj-server` directory component must NOT falsely match.
+    let linux_server = process::parse_linux_proc_cmdline(
+        b"/home/dev/my projects/jj-server/target/debug/jj-server\0--host=127.0.0.1\0--port=8080\0",
+    )
+    .unwrap();
+    assert!(process::process_matches_marker(
+        &linux_server,
+        process::SERVER_PROCESS_MARKER,
+    ));
+
+    let linux_space_after_dir =
+        process::parse_linux_proc_cmdline(b"/home/dev/jj-server work/target/debug/xtask\0--test\0")
+            .unwrap();
+    assert!(!process::process_matches_marker(
+        &linux_space_after_dir,
+        process::SERVER_PROCESS_MARKER,
+    ));
+
+    let linux_daemon = process::parse_linux_proc_cmdline(
+        b"/home/dev/jj-server/target/debug/jj-server-daemon\0--listen\x00127.0.0.1:0\0",
+    )
+    .unwrap();
+    assert!(!process::process_matches_marker(
+        &linux_daemon,
+        process::SERVER_PROCESS_MARKER,
+    ));
+
+    // Windows ExecutablePath + CommandLine (case-insensitive `.exe`).
+    let win_server = process::parse_windows_process_info(
+        "C:\\Users\\dev\\my jj-server\\jj-server.EXE\r\n\"C:\\Users\\dev\\my jj-server\\jj-server.EXE\" --port 8080\r\n",
+    )
+    .unwrap();
+    assert!(process::process_matches_marker(
+        &win_server,
+        process::SERVER_PROCESS_MARKER,
+    ));
+
+    let win_xtask = process::parse_windows_process_info(
+        "C:\\Users\\dev\\jj-server work\\xtask.exe\r\n\"C:\\Users\\dev\\jj-server work\\xtask.exe\"\r\n",
+    )
+    .unwrap();
+    assert!(!process::process_matches_marker(
+        &win_xtask,
+        process::SERVER_PROCESS_MARKER,
+    ));
+
+    // Windows fallback when ExecutablePath is empty (emitted as blank first line by `[string]$null`).
+    let win_fallback_server = process::parse_windows_process_info(
+        "\r\n\"C:\\Users\\dev\\my jj-server\\jj-server.exe\" --port 8080\r\n",
+    )
+    .unwrap();
+    assert!(process::process_matches_marker(
+        &win_fallback_server,
+        process::SERVER_PROCESS_MARKER,
+    ));
+    let win_fallback_xtask = process::parse_windows_process_info(
+        "\r\n\"C:\\Users\\dev\\jj-server work\\xtask.exe\" --test\r\n",
+    )
+    .unwrap();
+    assert!(!process::process_matches_marker(
+        &win_fallback_xtask,
+        process::SERVER_PROCESS_MARKER,
+    ));
+
+    // Non-server markers still match full command-line substrings (e.g. kubectl port-forward).
+    let pf = process::parse_linux_proc_cmdline(
+        b"/usr/bin/kubectl\0--context\0kind-jj-server-dev\0port-forward\0service/jj-server\08080:8080\0",
+    )
+    .unwrap();
+    assert!(process::process_matches_marker(
+        &pf,
+        "port-forward service/jj-server",
+    ));
+    assert!(!process::process_matches_marker(
+        &pf,
+        process::SERVER_PROCESS_MARKER,
+    ));
+}
+
 #[cfg(unix)]
 #[test]
 fn spawn_bg_logs_output_and_stop_managed_processes_terminates_matching_child() {
     let _proc_guard = crate::lock_test_proc();
     let tmp = tempfile::tempdir().unwrap();
-    let log_path = tmp.path().join(".jj-cc").join("dev.log");
+    let log_path = tmp.path().join(".jj-server").join("dev.log");
     let mut child = spawn_bg_child(
         Path::new("sh"),
         ["-c", "echo native-server-booted; exec sleep 30"],
@@ -73,7 +154,10 @@ fn spawn_bg_logs_output_and_stop_managed_processes_terminates_matching_child() {
 
     for _ in 0..200 {
         let logged = fs::read_to_string(&log_path).unwrap_or_default();
-        let cmdline = process_command_line(pid).unwrap().unwrap_or_default();
+        let cmdline = process::inspect_process(pid)
+            .unwrap()
+            .map(|p| p.cmdline)
+            .unwrap_or_default();
         if logged.contains("native-server-booted") && cmdline.contains("sleep") {
             break;
         }
@@ -107,7 +191,7 @@ fn spawn_bg_logs_output_and_stop_managed_processes_terminates_matching_child() {
 fn stop_process_escalates_to_sigkill_when_sigterm_is_ignored() {
     let _proc_guard = crate::lock_test_proc();
     let tmp = tempfile::tempdir().unwrap();
-    let log_path = tmp.path().join(".jj-cc").join("stubborn.log");
+    let log_path = tmp.path().join(".jj-server").join("stubborn.log");
     let mut child = spawn_bg_child(
         Path::new("sh"),
         [
@@ -195,7 +279,7 @@ fn resolve_local_ports_rejects_zero_and_duplicate_multiregion_ports() {
 
 #[test]
 fn sanitize_server_env_marks_all_server_vars_removed() {
-    let mut cmd = Command::new("jj-cc-server");
+    let mut cmd = Command::new("jj-server");
     sanitize_server_env(&mut cmd);
     let removed: std::collections::HashSet<&OsStr> = cmd
         .get_envs()
@@ -250,19 +334,19 @@ fn sanitize_server_env_marks_all_server_vars_removed() {
         "SPANNER_OMNI",
         "SPANNER_OMNI_ENDPOINT",
         "SPANNER_AUTO_MIGRATE",
-        "JJ_CC_SERVER_AUTH_TOKEN",
-        "JJ_CC_SERVER_AUTH_TOKEN_FILE",
-        "JJ_CC_ALLOW_UNAUTHENTICATED",
-        "JJ_CC_AUTH_OIDC_ISSUER",
-        "JJ_CC_AUTH_OIDC_AUDIENCE",
-        "JJ_CC_AUTH_OIDC_JWKS_URI",
-        "JJ_CC_AUTH_OIDC_CA_CERT",
-        "JJ_CC_AUTH_ENFORCE_ACTOR_REPO_SUFFIX",
-        "JJ_CC_AUTH_K8S_TOKENREVIEW_URL",
-        "JJ_CC_AUTH_K8S_TOKENREVIEW_AUD",
-        "JJ_CC_AUTH_K8S_CA_CERT",
-        "JJ_CC_AUTH_K8S_SA_TOKEN_FILE",
-        "JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS",
+        "JJ_SERVER_AUTH_TOKEN",
+        "JJ_SERVER_AUTH_TOKEN_FILE",
+        "JJ_SERVER_ALLOW_UNAUTHENTICATED",
+        "JJ_SERVER_AUTH_OIDC_ISSUER",
+        "JJ_SERVER_AUTH_OIDC_AUDIENCE",
+        "JJ_SERVER_AUTH_OIDC_JWKS_URI",
+        "JJ_SERVER_AUTH_OIDC_CA_CERT",
+        "JJ_SERVER_AUTH_ENFORCE_ACTOR_REPO_SUFFIX",
+        "JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL",
+        "JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD",
+        "JJ_SERVER_AUTH_K8S_CA_CERT",
+        "JJ_SERVER_AUTH_K8S_SA_TOKEN_FILE",
+        "JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS",
         "METRICS_LISTEN",
         "K_SERVICE",
         "RECONCILE_BYPASS_REPOS",
@@ -417,15 +501,15 @@ fn ensure_loopback_port_free_detects_bound_port_and_succeeds_after_drop() {
 #[test]
 fn parse_ps_stat_and_command_ignores_zombies_and_empty_output() {
     assert_eq!(parse_ps_stat_and_command("Z+ (sleep)\n"), None);
-    assert_eq!(parse_ps_stat_and_command("Z (jj-cc-server)\n"), None);
+    assert_eq!(parse_ps_stat_and_command("Z (jj-server)\n"), None);
     assert_eq!(parse_ps_stat_and_command("  Z+   (sleep)  \n"), None);
     assert_eq!(
         parse_ps_stat_and_command("S  /usr/bin/sleep 60\n"),
         Some("/usr/bin/sleep 60".to_string())
     );
     assert_eq!(
-        parse_ps_stat_and_command("  S+   /usr/local/bin/jj-cc-server --port=8080  \n"),
-        Some("/usr/local/bin/jj-cc-server --port=8080".to_string())
+        parse_ps_stat_and_command("  S+   /usr/local/bin/jj-server --port=8080  \n"),
+        Some("/usr/local/bin/jj-server --port=8080".to_string())
     );
     assert_eq!(parse_ps_stat_and_command(""), None);
     assert_eq!(parse_ps_stat_and_command("   \n  "), None);
@@ -555,7 +639,7 @@ fn wait_until_healthy_with_containers_fails_fast_when_container_exits() {
         &fake_rt,
         r#"#!/bin/sh
 if [ "$1" = "inspect" ]; then
-  if [ "$4" = "jj-cc-dev-server" ]; then
+  if [ "$4" = "jj-server-dev-server" ]; then
 echo "false"
   else
 echo "true"
@@ -582,8 +666,8 @@ exit 1
             Duration::from_millis(20),
             &fake_rt,
             &[
-                "jj-cc-dev-spanner".to_string(),
-                "jj-cc-dev-server".to_string(),
+                "jj-server-dev-spanner".to_string(),
+                "jj-server-dev-server".to_string(),
             ],
         ))
         .unwrap_err();
@@ -594,7 +678,7 @@ exit 1
     );
     let msg = err.to_string();
     assert!(
-        msg.contains("jj-cc-dev-server") && msg.contains("logs jj-cc-dev-server"),
+        msg.contains("jj-server-dev-server") && msg.contains("logs jj-server-dev-server"),
         "unexpected error: {msg}"
     );
 }
@@ -654,7 +738,7 @@ fn wait_for_native_spanner_emulator_fails_fast_on_exit_and_reaps_on_timeout() {
         "unexpected timeout error: {err}"
     );
     assert!(
-        process_command_line(hanging_pid).unwrap().is_none(),
+        process::inspect_process(hanging_pid).unwrap().is_none(),
         "timed-out emulator process (PID {hanging_pid}) should be terminated and reaped"
     );
 }
@@ -765,7 +849,7 @@ exit 1
         wait_for_container_ports_with_bin(
             &fake_spanner_rt,
             "Cloud Spanner emulator",
-            "jj-cc-dev-spanner",
+            "jj-server-dev-spanner",
             &[
                 ("9010/tcp", ContainerPortProbe::Http2Settings),
                 (
@@ -846,7 +930,7 @@ exit 1
         wait_for_container_ports_with_bin(
             &fake_gcs_rt,
             "Cloud Storage emulator",
-            "jj-cc-dev-gcs",
+            "jj-server-dev-gcs",
             &[(
                 "4443/tcp",
                 ContainerPortProbe::Http10Get200 {
@@ -891,7 +975,7 @@ fn wait_for_container_ports_fails_fast_when_container_exits() {
         .block_on(wait_for_container_ports_with_bin(
             &fake_already_dead,
             "Cloud Spanner emulator",
-            "jj-cc-dev-spanner",
+            "jj-server-dev-spanner",
             &[
                 ("9010/tcp", ContainerPortProbe::Http2Settings),
                 (
@@ -913,7 +997,7 @@ fn wait_for_container_ports_fails_fast_when_container_exits() {
     );
     let msg = err.to_string();
     assert!(
-        msg.contains("jj-cc-dev-spanner") && msg.contains("exited before becoming ready"),
+        msg.contains("jj-server-dev-spanner") && msg.contains("exited before becoming ready"),
         "unexpected error: {msg}"
     );
 
@@ -954,7 +1038,7 @@ exit 1
         .block_on(wait_for_container_ports_with_bin(
             &fake_race_dead,
             "Cloud Storage emulator",
-            "jj-cc-dev-gcs",
+            "jj-server-dev-gcs",
             &[(
                 "4443/tcp",
                 ContainerPortProbe::Http10Get200 {
@@ -973,7 +1057,7 @@ exit 1
     );
     let msg = err.to_string();
     assert!(
-        msg.contains("jj-cc-dev-gcs") && msg.contains("exited before becoming ready"),
+        msg.contains("jj-server-dev-gcs") && msg.contains("exited before becoming ready"),
         "unexpected error: {msg}"
     );
 }
@@ -1019,7 +1103,7 @@ exit 1
         .block_on(wait_for_container_ports_with_bin(
             &fake_rt,
             "Cloud Storage emulator",
-            "jj-cc-dev-gcs",
+            "jj-server-dev-gcs",
             &[(
                 "4443/tcp",
                 ContainerPortProbe::Http10Get200 {
@@ -1034,10 +1118,10 @@ exit 1
     let msg = err.to_string();
     assert!(
         msg.contains("timed out")
-            && msg.contains("jj-cc-dev-gcs")
+            && msg.contains("jj-server-dev-gcs")
             && msg.contains("4443/tcp")
             && msg.contains(&format!("127.0.0.1:{unused_port}"))
-            && msg.contains("logs jj-cc-dev-gcs"),
+            && msg.contains("logs jj-server-dev-gcs"),
         "unexpected timeout error: {msg}"
     );
 
@@ -1077,7 +1161,7 @@ exit 1
         let err = wait_for_container_ports_with_bin(
             &fake_eof_rt,
             "Cloud Storage emulator",
-            "jj-cc-dev-gcs",
+            "jj-server-dev-gcs",
             &[(
                 "4443/tcp",
                 ContainerPortProbe::Http10Get200 {
@@ -1094,7 +1178,7 @@ exit 1
         let msg = err.to_string();
         assert!(
             msg.contains("timed out")
-                && msg.contains("jj-cc-dev-gcs")
+                && msg.contains("jj-server-dev-gcs")
                 && msg.contains("4443/tcp")
                 && (msg.contains("empty HTTP response")
                     || msg.contains("reset")

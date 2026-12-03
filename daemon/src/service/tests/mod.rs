@@ -16,13 +16,15 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use cc_common::backend::backend_service_server::{BackendService, BackendServiceServer};
-use cc_common::backend::*;
-use cc_common::op_store::op_store_service_server::{OpStoreService, OpStoreServiceServer};
-use cc_common::op_store::*;
-use cc_common::workspace::workspace_service_server::{WorkspaceService, WorkspaceServiceServer};
-use cc_common::workspace::*;
 use futures::{Stream, StreamExt};
+use jj_server_common::backend::backend_service_server::{BackendService, BackendServiceServer};
+use jj_server_common::backend::*;
+use jj_server_common::op_store::op_store_service_server::{OpStoreService, OpStoreServiceServer};
+use jj_server_common::op_store::*;
+use jj_server_common::workspace::workspace_service_server::{
+    WorkspaceService, WorkspaceServiceServer,
+};
+use jj_server_common::workspace::*;
 use prost::Message;
 use sha1::{Digest, Sha1};
 use tonic::metadata::MetadataMap;
@@ -553,7 +555,7 @@ impl BackendService for MockUpstream {
             ));
         }
         let Some(pages) = st.trees.get(&req.tree_id) else {
-            if req.tree_id.as_slice() == cc_common::EMPTY_TREE_ID_BYTES {
+            if req.tree_id.as_slice() == jj_server_common::EMPTY_TREE_ID_BYTES {
                 drop(st);
                 return Ok(self.with_caller_headers(
                     &meta,
@@ -602,7 +604,7 @@ impl BackendService for MockUpstream {
             }
         }
         let tree_id = if entries.is_empty() {
-            cc_common::EMPTY_TREE_ID_BYTES.to_vec()
+            jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()
         } else {
             Sha1::digest(
                 ReadTreeResponse {
@@ -760,9 +762,9 @@ impl OpStoreService for MockUpstream {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let op = match st.ops.get(&req.operation_id).cloned() {
             Some(op) => op,
-            None if req.operation_id.as_slice() == cc_common::ROOT_OPERATION_ID_BYTES => {
+            None if req.operation_id.as_slice() == jj_server_common::ROOT_OPERATION_ID_BYTES => {
                 Operation {
-                    view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                    view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
                     parents: Vec::new(),
                     metadata: Some(OperationMetadata {
                         description: "root()".to_string(),
@@ -809,8 +811,8 @@ impl OpStoreService for MockUpstream {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let view = match st.views.get(&req.view_id).cloned() {
             Some(view) => view,
-            None if req.view_id.as_slice() == cc_common::ROOT_VIEW_ID_BYTES => View {
-                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            None if req.view_id.as_slice() == jj_server_common::ROOT_VIEW_ID_BYTES => View {
+                head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 ..Default::default()
             },
             None => return Err(Status::not_found("view not found")),

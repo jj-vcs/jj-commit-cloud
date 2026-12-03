@@ -43,10 +43,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use async_trait::async_trait;
-use cc_common::backend::*;
-use cc_common::op_store::*;
-use cc_common::workspace::WorkspaceState;
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
+use jj_server_common::backend::*;
+use jj_server_common::op_store::*;
+use jj_server_common::workspace::WorkspaceState;
 use tokio_postgres::NoTls;
 use tokio_postgres::config::{SslMode as PgSslMode, SslNegotiation as PgSslNegotiation};
 use tokio_postgres_rustls::MakeRustlsConnect;

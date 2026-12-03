@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Server persistence traits (`MetadataStore` and `BlobStore`) and `CompositeStore`
-//! coordinator for jj-commit-cloud.
+//! coordinator for jj-server.
 //!
 //! # Authority and Crash-Safety Ordering
 //! `CompositeStore` enforces write-before-publish ordering across metadata and object
@@ -42,9 +42,9 @@ use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use cc_common::backend::*;
-use cc_common::op_store::*;
-use cc_common::workspace::WorkspaceState;
+use jj_server_common::backend::*;
+use jj_server_common::op_store::*;
+use jj_server_common::workspace::WorkspaceState;
 use prost::Message as _;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::{Semaphore, mpsc};
@@ -512,7 +512,7 @@ pub(crate) fn stream_inline_blob(
             move |tx| async move {
                 let mut pos = 0usize;
                 while pos < slice.len() {
-                    let end = (pos + cc_common::FILE_STREAM_CHUNK_SIZE).min(slice.len());
+                    let end = (pos + jj_server_common::FILE_STREAM_CHUNK_SIZE).min(slice.len());
                     if tx.send(Ok(slice.slice(pos..end))).await.is_err() {
                         return;
                     }
@@ -724,7 +724,8 @@ pub trait BlobStore: Send + Sync + 'static {
             move |tx| async move {
                 let mut pos = 0usize;
                 while pos < first_bytes.len() {
-                    let end = (pos + cc_common::FILE_STREAM_CHUNK_SIZE).min(first_bytes.len());
+                    let end =
+                        (pos + jj_server_common::FILE_STREAM_CHUNK_SIZE).min(first_bytes.len());
                     if tx.send(Ok(first_bytes.slice(pos..end))).await.is_err() {
                         return;
                     }
@@ -781,7 +782,8 @@ pub trait BlobStore: Send + Sync + 'static {
                     }
                     let mut wpos = 0usize;
                     while wpos < window.len() {
-                        let end = (wpos + cc_common::FILE_STREAM_CHUNK_SIZE).min(window.len());
+                        let end =
+                            (wpos + jj_server_common::FILE_STREAM_CHUNK_SIZE).min(window.len());
                         if tx.send(Ok(window.slice(wpos..end))).await.is_err() {
                             return;
                         }

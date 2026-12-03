@@ -279,7 +279,7 @@ pub(super) fn kubectl_resource_exists(kubectl: &Path, args: &[&str]) -> Result<b
     classify_kubectl_exists(out.status.success(), &stderr, &args.join(" "))
 }
 
-/// Refuses to clobber an existing `jj-cc-server` deployment or rotate `Secret/jj-cc-server-auth`
+/// Refuses to clobber an existing `jj-server` deployment or rotate `Secret/jj-server-auth`
 /// on a pre-existing GKE cluster before `up gke` mutates cluster state.
 pub(super) fn ensure_gke_workload_absent(
     kubectl: &Path,
@@ -542,7 +542,7 @@ pub(super) fn build_env_image_tag_uri(
         id_slug = sanitize_oci_tag_segment(&generate_image_build_id(), id_budget);
     }
     let tag = format!("{env_slug}-{id_slug}");
-    format!("{region}-docker.pkg.dev/{project_id}/{ar_repo}/jj-cc-server:{tag}")
+    format!("{region}-docker.pkg.dev/{project_id}/{ar_repo}/jj-server:{tag}")
 }
 
 fn strip_image_tag(image_uri: &str) -> &str {
@@ -688,7 +688,7 @@ pub(super) fn provision_shared_infra(
                 &opts.spanner_instance,
                 &proj_flag,
                 &format!("--config={sp_cfg}"),
-                "--description=jj-commit-cloud metadata",
+                "--description=jj-server metadata",
                 "--processing-units=100",
             ],
         )?;
@@ -731,7 +731,7 @@ pub(super) fn provision_shared_infra(
         )?;
     }
 
-    let sa_name = "jj-cc-server-sa";
+    let sa_name = "jj-server-sa";
     let sa_email = format!("{sa_name}@{}.iam.gserviceaccount.com", opts.project_id);
     if !gcloud_resource_exists(
         gcloud,
@@ -745,7 +745,7 @@ pub(super) fn provision_shared_infra(
                 "create",
                 sa_name,
                 &proj_flag,
-                "--display-name=jj-cc-server runtime",
+                "--display-name=jj-server runtime",
             ],
         )?;
     }
@@ -787,7 +787,7 @@ pub(super) fn provision_shared_infra(
     let image_uri = if let Some(img) = &opts.image_override {
         img.clone()
     } else {
-        let ar_repo = "jj-commit-cloud";
+        let ar_repo = "jj-server";
         let loc_flag = format!("--location={}", opts.region);
         if !gcloud_resource_exists(
             gcloud,

@@ -12,22 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Kubernetes / GKE Agent Substrate manifest for jj-cc-server backed by CloudNativePG
-# (PostgreSQL 17) + MinIO (S3-compatible object storage). Uses the exact same jj-cc-server image,
+# Kubernetes / GKE Agent Substrate manifest for jj-server backed by CloudNativePG
+# (PostgreSQL 17) + MinIO (S3-compatible object storage). Uses the exact same jj-server image,
 # OIDC Actor JWT + Kubernetes TokenReview authentication, /statz /metrics port (50052), and gRPC
 # Service ports (50051 -> 8080) as deploy/k8s/gcp/gke-substrate.yaml.
 #
 # Prerequisites:
-#   1. Grant jj-cc-server-ksa TokenReview permissions in your target namespace:
-#        kubectl create clusterrolebinding jj-cc-server-auth-delegator \
+#   1. Grant jj-server-ksa TokenReview permissions in your target namespace:
+#        kubectl create clusterrolebinding jj-server-auth-delegator \
 #          --clusterrole=system:auth-delegator \
-#          --serviceaccount=default:jj-cc-server-ksa
+#          --serviceaccount=default:jj-server-ksa
 #   2. Create Secrets and ConfigMap for PostgreSQL, PostgreSQL CA, S3/MinIO, and the OIDC IDP CA:
 #        kubectl create configmap substrate-idp-ca --from-file=ca.crt=./idp-ca.crt
-#        kubectl create secret generic jj-cc-pg-ca --from-file=ca.crt=./pg-ca.crt
-#        kubectl create secret generic jj-cc-postgres-app \
-#          --from-literal=uri='postgres://app:<password>@jj-cc-pg-rw:5432/commit_cloud?sslmode=verify-full&sslrootcert=/etc/jj-cc/pg-ca/ca.crt'
-#        kubectl create secret generic jj-cc-s3-credentials \
+#        kubectl create secret generic jj-server-pg-ca --from-file=ca.crt=./pg-ca.crt
+#        kubectl create secret generic jj-server-postgres-app \
+#          --from-literal=uri='postgres://app:<password>@jj-server-pg-rw:5432/jj_server?sslmode=verify-full&sslrootcert=/etc/jj-server/pg-ca/ca.crt'
+#        kubectl create secret generic jj-server-s3-credentials \
 #          --from-literal=access-key='<access-key>' \
 #          --from-literal=secret-key='<secret-key>'
 #   3. Ensure PostgreSQL `max_connections` accommodates 4 replicas x `POSTGRES_MAX_CONNS` (40)
@@ -40,39 +40,39 @@
 #          -e "s|__S3_ENDPOINT__|${S3_ENDPOINT:-http://minio.default.svc:9000}|g" \
 #          -e "s|__S3_REGION__|${S3_REGION:-us-east-1}|g" \
 #          -e "s|__OIDC_ISSUER__|${OIDC_ISSUER:-https://idp.ate-system.svc}|g" \
-#          -e "s|__OIDC_AUDIENCE__|${OIDC_AUDIENCE:-cloud-jj}|g" \
+#          -e "s|__OIDC_AUDIENCE__|${OIDC_AUDIENCE:-jj-server}|g" \
 #          deploy/k8s/gcp/gke-substrate-postgres.yaml | kubectl apply -f -
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: jj-cc-server-ksa
+  name: jj-server-ksa
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: jj-cc-server
+  name: jj-server
   labels:
-    app: jj-cc-server
+    app: jj-server
     profile: substrate-postgres
 spec:
   replicas: 4
   selector:
     matchLabels:
-      app: jj-cc-server
+      app: jj-server
   template:
     metadata:
       labels:
-        app: jj-cc-server
+        app: jj-server
         profile: substrate-postgres
     spec:
-      serviceAccountName: jj-cc-server-ksa
+      serviceAccountName: jj-server-ksa
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
       containers:
-        - name: jj-cc-server
+        - name: jj-server
           image: "__IMAGE_URI__"
           securityContext:
             runAsNonRoot: true
@@ -94,14 +94,14 @@ spec:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: jj-cc-postgres-app
+                  name: jj-server-postgres-app
                   key: uri
             - name: POSTGRES_MAX_CONNS
               value: "40"
             - name: POSTGRES_AUTO_MIGRATE
               value: "true"
             - name: POSTGRES_CA_CERT
-              value: "/etc/jj-cc/pg-ca/ca.crt"
+              value: "/etc/jj-server/pg-ca/ca.crt"
             - name: BLOB_STORE
               value: "s3"
             - name: S3_BUCKET
@@ -115,12 +115,12 @@ spec:
             - name: S3_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
-                  name: jj-cc-s3-credentials
+                  name: jj-server-s3-credentials
                   key: access-key
             - name: S3_SECRET_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
-                  name: jj-cc-s3-credentials
+                  name: jj-server-s3-credentials
                   key: secret-key
             - name: INLINE_BLOB_THRESHOLD_BYTES
               value: "16384"
@@ -130,28 +130,28 @@ spec:
               value: "/tmp"
             - name: STREAM_SPILL_BUDGET_MB
               value: "1536"
-            - name: JJ_CC_AUTH_OIDC_ISSUER
+            - name: JJ_SERVER_AUTH_OIDC_ISSUER
               value: "__OIDC_ISSUER__"
-            - name: JJ_CC_AUTH_OIDC_AUDIENCE
+            - name: JJ_SERVER_AUTH_OIDC_AUDIENCE
               value: "__OIDC_AUDIENCE__"
-            - name: JJ_CC_AUTH_OIDC_CA_CERT
-              value: "/etc/jj-cc/oidc-ca/ca.crt"
-            - name: JJ_CC_AUTH_ENFORCE_ACTOR_REPO_SUFFIX
+            - name: JJ_SERVER_AUTH_OIDC_CA_CERT
+              value: "/etc/jj-server/oidc-ca/ca.crt"
+            - name: JJ_SERVER_AUTH_ENFORCE_ACTOR_REPO_SUFFIX
               value: "true"
-            - name: JJ_CC_AUTH_K8S_TOKENREVIEW_URL
+            - name: JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL
               value: "https://kubernetes.default.svc"
-            - name: JJ_CC_AUTH_K8S_TOKENREVIEW_AUD
+            - name: JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD
               value: "__OIDC_AUDIENCE__"
-            - name: JJ_CC_AUTH_K8S_CA_CERT
+            - name: JJ_SERVER_AUTH_K8S_CA_CERT
               value: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-            - name: JJ_CC_AUTH_K8S_SA_TOKEN_FILE
+            - name: JJ_SERVER_AUTH_K8S_SA_TOKEN_FILE
               value: "/var/run/secrets/kubernetes.io/serviceaccount/token"
           volumeMounts:
             - name: oidc-ca
-              mountPath: /etc/jj-cc/oidc-ca
+              mountPath: /etc/jj-server/oidc-ca
               readOnly: true
             - name: pg-ca
-              mountPath: /etc/jj-cc/pg-ca
+              mountPath: /etc/jj-server/pg-ca
               readOnly: true
             - name: tmp
               mountPath: /tmp
@@ -187,7 +187,7 @@ spec:
             optional: false
         - name: pg-ca
           secret:
-            secretName: jj-cc-pg-ca
+            secretName: jj-server-pg-ca
             defaultMode: 0440
             optional: false
         - name: tmp
@@ -197,11 +197,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: jj-cc-server
+  name: jj-server
 spec:
   type: ClusterIP
   selector:
-    app: jj-cc-server
+    app: jj-server
   ports:
     - name: grpc
       port: 50051

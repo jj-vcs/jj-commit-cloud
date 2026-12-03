@@ -16,14 +16,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cc_common::op_store::{
-    Operation as ProtoOperation, RefTarget, RefTargetTerm, View as ProtoView,
-};
-use cc_lib::cc_op_store::{operation_from_proto, view_from_proto};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_heads_store::OpHeadsStore;
 use jj_lib::op_store::OperationId;
+use jj_server_common::op_store::{
+    Operation as ProtoOperation, RefTarget, RefTargetTerm, View as ProtoView,
+};
+use jj_server_lib::op_store::{operation_from_proto, view_from_proto};
 
 use super::super::errors::{
     ReconcileError, find_store_error, is_transient_reconcile_error, is_transient_store_error,
@@ -47,7 +47,10 @@ async fn test_reconcile_single_head_is_noop() {
         .await
         .unwrap();
     assert!(!resp.client_resolution_required);
-    assert_eq!(resp.op_head, cc_common::ROOT_OPERATION_ID_BYTES.to_vec());
+    assert_eq!(
+        resp.op_head,
+        jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()
+    );
 }
 
 #[tokio::test]
@@ -56,16 +59,16 @@ async fn test_reconcile_merges_divergent_bookmarks_and_prunes_ancestor_heads() {
     let repo_id = "reconcile-ancestry-repo";
     store.register_repo(repo_id, None).await.unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let c1_id = vec![0x01; 20];
     let c2_id = vec![0x02; 20];
     let c3_id = vec![0x03; 20];
 
     // Build commit chain: root -> c1 -> c2, and sibling root -> c3.
     for (cid, parent) in [
-        (&c1_id, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        (&c1_id, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
         (&c2_id, c1_id.clone()),
-        (&c3_id, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        (&c3_id, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
     ] {
         store
             .put_commit(repo_id, cid, &make_test_proto_commit(cid, cid[0], parent))
@@ -176,8 +179,8 @@ async fn test_reconcile_merges_divergent_bookmarks_and_prunes_ancestor_heads() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(merged_op.metadata.hostname, "jj-cc-server");
-    assert_eq!(merged_op.metadata.username, "jj-cc-server");
+    assert_eq!(merged_op.metadata.hostname, "jj-server");
+    assert_eq!(merged_op.metadata.username, "jj-server");
     let parent_set: HashSet<_> = merged_op.parents.into_iter().collect();
     assert_eq!(
         parent_set,
@@ -223,13 +226,17 @@ async fn test_reconcile_prunes_ancestor_op_head_without_cas_wedge() {
     let repo_id = "ancestor-head-repo";
     store.register_repo(repo_id, None).await.unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let c1_id = vec![0x11; 20];
     store
         .put_commit(
             repo_id,
             &c1_id,
-            &make_test_proto_commit(&c1_id, 0x11, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+            &make_test_proto_commit(
+                &c1_id,
+                0x11,
+                jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            ),
         )
         .await
         .unwrap();
@@ -294,17 +301,21 @@ async fn test_reconcile_defers_cross_branch_commit_rewrites_to_client() {
     let repo_id = "rewrite-defer-repo";
     store.register_repo(repo_id, None).await.unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let x_id = vec![0x21; 20];
     let x_rewritten_id = vec![0x22; 20];
     let y_child_id = vec![0x23; 20];
 
     for (cid, change_byte, parent) in [
-        (&x_id, 0x21u8, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        (
+            &x_id,
+            0x21u8,
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        ),
         (
             &x_rewritten_id,
             0x21u8,
-            cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
         ),
         (&y_child_id, 0x23u8, x_id.clone()),
     ] {
@@ -339,7 +350,7 @@ async fn test_reconcile_defers_cross_branch_commit_rewrites_to_client() {
         vec![x_rewritten_id.clone()],
         vec![op0_id.clone()],
         "rewrite X",
-        vec![cc_common::op_store::CommitPredecessors {
+        vec![jj_server_common::op_store::CommitPredecessors {
             commit_id: x_rewritten_id,
             predecessor_ids: vec![x_id],
         }],
@@ -383,24 +394,28 @@ async fn test_reconcile_defers_three_head_intermediate_ancestor_rewrite_to_clien
     let repo_id = "three-head-rewrite-repo";
     store.register_repo(repo_id, None).await.unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let c_id = vec![0x31; 20];
     let c_rewritten_id = vec![0x32; 20];
     let d_child_id = vec![0x33; 20];
     let w_sibling_id = vec![0x34; 20];
 
     for (cid, change_byte, parent) in [
-        (&c_id, 0x31u8, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        (
+            &c_id,
+            0x31u8,
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        ),
         (
             &c_rewritten_id,
             0x31u8,
-            cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
         ),
         (&d_child_id, 0x33u8, c_id.clone()),
         (
             &w_sibling_id,
             0x34u8,
-            cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
         ),
     ] {
         store
@@ -430,7 +445,7 @@ async fn test_reconcile_defers_three_head_intermediate_ancestor_rewrite_to_clien
         vec![c_rewritten_id.clone()],
         vec![op1_id.clone()],
         "rewrite C",
-        vec![cc_common::op_store::CommitPredecessors {
+        vec![jj_server_common::op_store::CommitPredecessors {
             commit_id: c_rewritten_id,
             predecessor_ids: vec![c_id],
         }],
@@ -480,12 +495,16 @@ async fn test_reconcile_defers_cross_branch_commit_abandon_to_client() {
     let repo_id = "abandon-defer-repo";
     store.register_repo(repo_id, None).await.unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let x_id = vec![0x41; 20];
     let y_child_id = vec![0x42; 20];
 
     for (cid, change_byte, parent) in [
-        (&x_id, 0x41u8, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        (
+            &x_id,
+            0x41u8,
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        ),
         (&y_child_id, 0x42u8, x_id.clone()),
     ] {
         store
@@ -516,7 +535,7 @@ async fn test_reconcile_defers_cross_branch_commit_abandon_to_client() {
     let op_a_id = put_view_and_op(
         &store,
         repo_id,
-        vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         vec![op0_id.clone()],
         "abandon X",
         vec![],
@@ -645,7 +664,7 @@ async fn test_reconcile_expired_deadline_returns_deadline_exceeded_not_client_fa
         .put_commit(
             project_id,
             &c1,
-            &make_test_proto_commit(&c1, 0x91, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+            &make_test_proto_commit(&c1, 0x91, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
         )
         .await
         .unwrap();
@@ -714,12 +733,12 @@ async fn test_reconcile_concurrent_new_commits_with_empty_predecessors_reconcile
         .await
         .unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let c0 = vec![0x80; 20];
     let c1 = vec![0x81; 20];
     let c2 = vec![0x82; 20];
     for (cid, parent) in [
-        (&c0, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        (&c0, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
         (&c1, c0.clone()),
         (&c2, c0.clone()),
     ] {
@@ -803,15 +822,15 @@ async fn test_reconcile_combined_abandon_and_new_commit_requires_client_resoluti
         .await
         .unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let c0 = vec![0x90; 20];
     let c1 = vec![0x91; 20];
     let c2 = vec![0x92; 20];
     for (cid, parent) in [
-        (&c0, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        (&c0, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
         (&c1, c0.clone()),
         // c2 is rooted directly on ROOT_COMMIT_ID (does not descend from abandoned c0).
-        (&c2, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        (&c2, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
     ] {
         store
             .put_commit(
@@ -884,15 +903,18 @@ async fn test_reconcile_merge_op_diamond_does_not_leak_past_common_ancestor() {
         .await
         .unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let c_old = vec![0x30; 20];
     let c_rewritten = vec![0x31; 20];
     let c_l = vec![0x32; 20];
     let c_m = vec![0x33; 20];
     let c_h1 = vec![0x34; 20];
     for (cid, parent) in [
-        (&c_old, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
-        (&c_rewritten, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        (&c_old, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        (
+            &c_rewritten,
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        ),
         (&c_l, c_rewritten.clone()),
         (&c_m, c_rewritten.clone()),
         (&c_h1, c_l.clone()),
@@ -912,7 +934,7 @@ async fn test_reconcile_merge_op_diamond_does_not_leak_past_common_ancestor() {
         vec![c_rewritten.clone()],
         vec![root_op.clone()],
         "historical rewrite",
-        vec![cc_common::op_store::CommitPredecessors {
+        vec![jj_server_common::op_store::CommitPredecessors {
             commit_id: c_rewritten,
             predecessor_ids: vec![c_old],
         }],
@@ -982,12 +1004,12 @@ async fn test_reconcile_three_head_linear_ancestor_chain_with_rewrite() {
         .await
         .unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let c0 = vec![0x40; 20];
     let c1 = vec![0x41; 20];
     let c2 = vec![0x42; 20];
     for (cid, parent) in [
-        (&c0, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+        (&c0, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
         (&c1, c0.clone()),
         (&c2, c0.clone()),
     ] {
@@ -1022,7 +1044,7 @@ async fn test_reconcile_three_head_linear_ancestor_chain_with_rewrite() {
         vec![c2.clone()],
         vec![op_h1.clone()],
         "h0 rewrite",
-        vec![cc_common::op_store::CommitPredecessors {
+        vec![jj_server_common::op_store::CommitPredecessors {
             commit_id: c2,
             predecessor_ids: vec![c1],
         }],
@@ -1059,7 +1081,7 @@ async fn test_reconcile_asymmetric_merge_diamonds_do_not_leak_past_common_ancest
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
         let c_old = vec![0x50; 20];
         let c_x = vec![0x51; 20];
         let c_d2 = vec![0x52; 20];
@@ -1069,8 +1091,8 @@ async fn test_reconcile_asymmetric_merge_diamonds_do_not_leak_past_common_ancest
         let c_b = vec![0x56; 20];
         let c_h1 = vec![0x57; 20];
         for (cid, parent) in [
-            (&c_old, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
-            (&c_x, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+            (&c_old, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+            (&c_x, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
             (&c_d2, c_x.clone()),
             (&c_d1, c_d2.clone()),
             (&c_c, c_d1.clone()),
@@ -1094,7 +1116,7 @@ async fn test_reconcile_asymmetric_merge_diamonds_do_not_leak_past_common_ancest
             vec![c_x.clone()],
             vec![root_op.clone()],
             "historical rewrite X",
-            vec![cc_common::op_store::CommitPredecessors {
+            vec![jj_server_common::op_store::CommitPredecessors {
                 commit_id: c_x.clone(),
                 predecessor_ids: vec![c_old],
             }],
@@ -1190,7 +1212,7 @@ async fn test_reconcile_asymmetric_merge_diamonds_do_not_leak_past_common_ancest
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
         let c_c2 = vec![0x60; 20];
         let c_old = vec![0x61; 20];
         let c_x = vec![0x62; 20];
@@ -1201,7 +1223,7 @@ async fn test_reconcile_asymmetric_merge_diamonds_do_not_leak_past_common_ancest
         let c_f = vec![0x67; 20];
         let c_b = vec![0x68; 20];
         for (cid, parent) in [
-            (&c_c2, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+            (&c_c2, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
             (&c_old, c_c2.clone()),
             (&c_x, c_c2.clone()),
             (&c_d2, c_x.clone()),
@@ -1236,7 +1258,7 @@ async fn test_reconcile_asymmetric_merge_diamonds_do_not_leak_past_common_ancest
             vec![c_x.clone()],
             vec![op_c2.clone()],
             "mid-history rewrite X",
-            vec![cc_common::op_store::CommitPredecessors {
+            vec![jj_server_common::op_store::CommitPredecessors {
                 commit_id: c_x.clone(),
                 predecessor_ids: vec![c_old],
             }],
@@ -1352,7 +1374,7 @@ async fn test_reconcile_asymmetric_merge_diamonds_do_not_leak_past_common_ancest
             .await
             .unwrap();
 
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
         let c_old1 = vec![0x70; 20];
         let c_x1 = vec![0x71; 20];
         let c_old2 = vec![0x72; 20];
@@ -1362,10 +1384,10 @@ async fn test_reconcile_asymmetric_merge_diamonds_do_not_leak_past_common_ancest
         let c_a = vec![0x76; 20];
         let c_h1 = vec![0x77; 20];
         for (cid, parent) in [
-            (&c_old1, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
-            (&c_x1, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
-            (&c_old2, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
-            (&c_x2, cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+            (&c_old1, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+            (&c_x1, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+            (&c_old2, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+            (&c_x2, jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()),
             (&c_e2, c_x1.clone()),
             (&c_e1, c_e2.clone()),
             (&c_a, c_e1.clone()),
@@ -1387,7 +1409,7 @@ async fn test_reconcile_asymmetric_merge_diamonds_do_not_leak_past_common_ancest
             vec![c_x1.clone()],
             vec![root_op.clone()],
             "rewrite X1",
-            vec![cc_common::op_store::CommitPredecessors {
+            vec![jj_server_common::op_store::CommitPredecessors {
                 commit_id: c_x1.clone(),
                 predecessor_ids: vec![c_old1],
             }],
@@ -1399,7 +1421,7 @@ async fn test_reconcile_asymmetric_merge_diamonds_do_not_leak_past_common_ancest
             vec![c_x2.clone()],
             vec![root_op.clone()],
             "rewrite X2",
-            vec![cc_common::op_store::CommitPredecessors {
+            vec![jj_server_common::op_store::CommitPredecessors {
                 commit_id: c_x2.clone(),
                 predecessor_ids: vec![c_old2],
             }],
@@ -1496,7 +1518,7 @@ async fn test_reconcile_fails_closed_when_commit_predecessors_unset() {
     let repo_id = "repo-unset-predecessors";
     store.register_repo(repo_id, None).await.unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let c1 = vec![0xa1; 20];
     let c2 = vec![0xa2; 20];
     for cid in [&c1, &c2] {
@@ -1504,7 +1526,11 @@ async fn test_reconcile_fails_closed_when_commit_predecessors_unset() {
             .put_commit(
                 repo_id,
                 cid,
-                &make_test_proto_commit(cid, cid[0], cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+                &make_test_proto_commit(
+                    cid,
+                    cid[0],
+                    jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                ),
             )
             .await
             .unwrap();
@@ -1564,12 +1590,12 @@ async fn test_reconcile_preserves_typed_non_transient_status_codes() {
     ));
     let repo_id = "repo-corrupt-status";
     store.register_repo(repo_id, None).await.unwrap();
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let corrupt_op_id = vec![0xf1; cc_common::OPERATION_ID_LENGTH];
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let corrupt_op_id = vec![0xf1; jj_server_common::OPERATION_ID_LENGTH];
     let valid_op_id = put_view_and_op(
         &store,
         repo_id,
-        vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         vec![root_op.clone()],
         "valid op",
         vec![],
@@ -1609,8 +1635,8 @@ async fn test_reconcile_preserves_typed_non_transient_status_codes() {
     // Missing operation head surfaces NOT_FOUND (not flattened to INTERNAL).
     let repo_missing = "repo-missing-op";
     store.register_repo(repo_missing, None).await.unwrap();
-    let missing_a = vec![0xf2; cc_common::OPERATION_ID_LENGTH];
-    let missing_b = vec![0xf3; cc_common::OPERATION_ID_LENGTH];
+    let missing_a = vec![0xf2; jj_server_common::OPERATION_ID_LENGTH];
+    let missing_b = vec![0xf3; jj_server_common::OPERATION_ID_LENGTH];
     meta.update_op_heads(repo_missing, &[root_op], &missing_a)
         .await
         .unwrap();
@@ -1631,7 +1657,7 @@ async fn test_reconcile_preserves_typed_non_transient_status_codes() {
     store.register_repo(repo_bad_single, None).await.unwrap();
     meta.update_op_heads(
         repo_bad_single,
-        &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         &[0xaa; 3],
     )
     .await
@@ -1752,7 +1778,7 @@ async fn test_reconcile_worker_propagates_tracing_span_for_work_and_panics() {
         let span = tracing::info_span!(
             "grpc_rpc",
             request_id = %"reconcile-span-req-1",
-            grpc_path = %"/commit_cloud.op_store.OpStoreService/ReconcileOpHeads",
+            grpc_path = %"/jj_server.op_store.OpStoreService/ReconcileOpHeads",
         );
         let expected_span_id = span.id().expect("grpc_rpc span must be enabled");
 
@@ -1808,8 +1834,7 @@ async fn test_reconcile_worker_propagates_tracing_span_for_work_and_panics() {
         assert!(
             line.contains("grpc_rpc")
                 && line.contains("request_id=reconcile-span-req-1")
-                && line
-                    .contains("grpc_path=/commit_cloud.op_store.OpStoreService/ReconcileOpHeads"),
+                && line.contains("grpc_path=/jj_server.op_store.OpStoreService/ReconcileOpHeads"),
             "reconcile worker log `{expected_msg}` missing grpc_rpc span fields: {line}"
         );
         assert_eq!(

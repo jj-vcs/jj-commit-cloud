@@ -28,16 +28,16 @@
 //! state while keeping shared project objects intact.
 //!
 //! # Cross-Process and RPC Boundaries
-//! State lives strictly inside the `jj-cc-server` process address space and resets on
+//! State lives strictly inside the `jj-server` process address space and resets on
 //! process exit.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 
-use cc_common::backend::*;
-use cc_common::op_store::*;
-use cc_common::workspace::WorkspaceState;
+use jj_server_common::backend::*;
+use jj_server_common::op_store::*;
+use jj_server_common::workspace::WorkspaceState;
 
 use super::{
     BlobRecord, StoreError, StoreResult, apply_op_heads_mutation, collect_non_root_op_parents,
@@ -132,7 +132,7 @@ impl MemoryMetadataStore {
         )?;
         // Respect lock order `repos -> views -> ops`.
         let views = if require_dependencies_exist
-            && op.view_id.as_slice() != cc_common::ROOT_VIEW_ID_BYTES
+            && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES
         {
             Some(self.views.lock().unwrap())
         } else {
@@ -268,7 +268,7 @@ impl MemoryMetadataStore {
         }
         if require_dependencies_exist {
             if op.view_id.as_slice() != view_id
-                && op.view_id.as_slice() != cc_common::ROOT_VIEW_ID_BYTES
+                && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES
                 && views
                     .get(repo_id)
                     .and_then(|m| m.get(&op.view_id))
@@ -281,7 +281,7 @@ impl MemoryMetadataStore {
                 });
             }
             for parent_id in &op.parents {
-                if parent_id.as_slice() != cc_common::ROOT_OPERATION_ID_BYTES
+                if parent_id.as_slice() != jj_server_common::ROOT_OPERATION_ID_BYTES
                     && !repo_ops.contains_key(parent_id)
                 {
                     return Err(StoreError::MissingDependency {
@@ -364,7 +364,7 @@ impl MemoryMetadataStore {
         // Respect lock order `repos -> ops -> workspaces`.
         if require_operation_exists
             && !workspace.operation_id.is_empty()
-            && workspace.operation_id.as_slice() != cc_common::ROOT_OPERATION_ID_BYTES
+            && workspace.operation_id.as_slice() != jj_server_common::ROOT_OPERATION_ID_BYTES
         {
             let ops = self.ops.lock().unwrap();
             if !ops

@@ -95,14 +95,14 @@ fn rejects_inapplicable_gcp_flags_on_local_and_k8s_modes() {
             "up",
             "sqlite",
             "--spanner-database",
-            "commit-cloud",
+            "jj-server",
         ],
         vec![
             "cargo xtask",
             "up",
             "k8s-spanner",
             "--spanner-database",
-            "commit-cloud",
+            "jj-server",
         ],
         vec!["cargo xtask", "up", "sqlite", "--gke-cluster", "c"],
         vec!["cargo xtask", "up", "k8s", "--gke-cluster", "c"],
@@ -659,16 +659,19 @@ fn fallback_down_never_marks_discovered_kind_cluster_as_created() {
         "dev",
         DeployMode::K8sSqlite,
         || Ok("docker".to_string()),
-        |cluster, rt| Ok(cluster == "jj-cc-dev" && rt == "docker"),
+        |cluster, rt| Ok(cluster == "jj-server-dev" && rt == "docker"),
     )
     .unwrap();
     assert_eq!(st.runtime, "kind");
-    assert_eq!(st.resources.kind_cluster.as_deref(), Some("jj-cc-dev"));
+    assert_eq!(st.resources.kind_cluster.as_deref(), Some("jj-server-dev"));
     assert!(
         !st.resources.kind_cluster_created,
         "fallback teardown without a state file must never claim ownership of a kind cluster"
     );
-    assert_eq!(st.resources.kube_context.as_deref(), Some("kind-jj-cc-dev"));
+    assert_eq!(
+        st.resources.kube_context.as_deref(),
+        Some("kind-jj-server-dev")
+    );
     assert_eq!(
         st.resources.kube_manifest.as_deref(),
         Some("deploy/k8s/sqlite.yaml")
@@ -692,9 +695,9 @@ fn sample_gcp_opts(project: &str, peer_region: Option<&str>) -> GcpDeployOptions
         project_id: project.to_string(),
         region: "us-central1".to_string(),
         peer_region: peer_region.map(ToString::to_string),
-        spanner_instance: "jj-cc-dev".to_string(),
-        spanner_database: "commit-cloud-gcp".to_string(),
-        gke_cluster: "jj-cc-cluster-gcp".to_string(),
+        spanner_instance: "jj-server-dev".to_string(),
+        spanner_database: "jj-server-gcp".to_string(),
+        gke_cluster: "jj-server-cluster-gcp".to_string(),
         image_override: None,
         local_port: 8080,
         local_peer_port: 8082,
@@ -709,12 +712,12 @@ fn cross_mode_replacement_refuses_dropping_created_gcp_storage() {
         "gcp",
         "cloud-run",
         "gcloud",
-        "https://jj-cc.a.run.app",
+        "https://jj-server.a.run.app",
         None,
         state::AuthMode::GcloudIdentityToken,
     );
     gcp_state.project_id = Some("proj-a".to_string());
-    gcp_state.resources.spanner_database = Some("commit-cloud-gcp".to_string());
+    gcp_state.resources.spanner_database = Some("jj-server-gcp".to_string());
     gcp_state.resources.spanner_database_created = true;
     gcp_state.resources.gcs_buckets_created = vec!["proj-a-jj-blobs-gcp-us-central1".to_string()];
 
@@ -743,7 +746,7 @@ fn cross_mode_replacement_refuses_dropping_created_gcp_storage() {
         "gcp",
         "cloud-run",
         "gcloud",
-        "https://jj-cc.a.run.app",
+        "https://jj-server.a.run.app",
         None,
         state::AuthMode::GcloudIdentityToken,
     );
@@ -777,11 +780,11 @@ fn gcp_redeploy_refuses_unmatched_created_storage_and_allows_matching() {
     );
     stopped_gke.project_id = Some("proj-a".to_string());
     stopped_gke.compute_stopped = true;
-    stopped_gke.resources.gke_cluster = Some("jj-cc-cluster-gcp".to_string());
+    stopped_gke.resources.gke_cluster = Some("jj-server-cluster-gcp".to_string());
     stopped_gke.resources.gke_region = Some("us-central1".to_string());
     stopped_gke.resources.gke_cluster_created = true;
-    stopped_gke.resources.spanner_instance = Some("jj-cc-dev".to_string());
-    stopped_gke.resources.spanner_database = Some("commit-cloud-gcp".to_string());
+    stopped_gke.resources.spanner_instance = Some("jj-server-dev".to_string());
+    stopped_gke.resources.spanner_database = Some("jj-server-gcp".to_string());
     stopped_gke.resources.spanner_database_created = true;
     stopped_gke.resources.gcs_buckets_created = vec!["proj-a-jj-blobs-gcp-us-central1".to_string()];
 
@@ -796,7 +799,8 @@ fn gcp_redeploy_refuses_unmatched_created_storage_and_allows_matching() {
     )
     .unwrap_err();
     assert!(
-        err.to_string().contains("GKE cluster jj-cc-cluster-gcp")
+        err.to_string()
+            .contains("GKE cluster jj-server-cluster-gcp")
             && err.to_string().contains("down --env gcp --purge"),
         "unexpected err: {err}"
     );
@@ -818,8 +822,8 @@ fn gcp_redeploy_refuses_unmatched_created_storage_and_allows_matching() {
         "gcp",
         "cloud-run",
         "gcloud",
-        "https://jj-cc.a.run.app",
-        Some("https://jj-cc-eu.a.run.app".to_string()),
+        "https://jj-server.a.run.app",
+        Some("https://jj-server-eu.a.run.app".to_string()),
         state::AuthMode::GcloudIdentityToken,
     );
     active_multi.project_id = Some("proj-a".to_string());
@@ -871,7 +875,7 @@ fn kind_redeploy_reuses_stopped_cluster_and_refuses_dropping_created_cluster() {
     );
     stopped_kind.compute_stopped = true;
     stopped_kind.resources.container_runtime = Some("docker".to_string());
-    stopped_kind.resources.kind_cluster = Some("jj-cc-dev".to_string());
+    stopped_kind.resources.kind_cluster = Some("jj-server-dev".to_string());
     stopped_kind.resources.kind_cluster_created = true;
 
     // Redeploying onto the same kind cluster reuses the retained stopped state.
@@ -882,7 +886,7 @@ fn kind_redeploy_reuses_stopped_cluster_and_refuses_dropping_created_cluster() {
             DeployMode::K8sSqlite,
             false,
             None,
-            Some(("jj-cc-dev", "docker")),
+            Some(("jj-server-dev", "docker")),
         )
         .unwrap(),
         ExistingEnvPlan::ReuseStoppedState
@@ -893,7 +897,8 @@ fn kind_redeploy_reuses_stopped_cluster_and_refuses_dropping_created_cluster() {
         plan_existing_env_transition(&stopped_kind, "dev", DeployMode::Sqlite, true, None, None)
             .unwrap_err();
     assert!(
-        err.to_string().contains("jj-cc-dev") && err.to_string().contains("down --env dev --purge"),
+        err.to_string().contains("jj-server-dev")
+            && err.to_string().contains("down --env dev --purge"),
         "unexpected err: {err}"
     );
 
@@ -904,7 +909,7 @@ fn kind_redeploy_reuses_stopped_cluster_and_refuses_dropping_created_cluster() {
         DeployMode::K8sSqlite,
         false,
         None,
-        Some(("jj-cc-dev", "podman")),
+        Some(("jj-server-dev", "podman")),
     )
     .unwrap_err();
     assert!(
@@ -923,7 +928,7 @@ fn kind_redeploy_reuses_stopped_cluster_and_refuses_dropping_created_cluster() {
             DeployMode::K8sPostgres,
             true,
             None,
-            Some(("jj-cc-dev", "docker")),
+            Some(("jj-server-dev", "docker")),
         )
         .unwrap(),
         ExistingEnvPlan::ReplaceActive {
@@ -935,7 +940,7 @@ fn kind_redeploy_reuses_stopped_cluster_and_refuses_dropping_created_cluster() {
 #[test]
 fn detect_kind_cluster_runtime_checks_alternate_runtime_when_primary_misses() {
     let mut checked = Vec::new();
-    let found = detect_kind_cluster_runtime("jj-cc-dev", "docker", |_, rt| {
+    let found = detect_kind_cluster_runtime("jj-server-dev", "docker", |_, rt| {
         checked.push(rt.to_string());
         Ok(rt == "podman")
     });
@@ -943,14 +948,14 @@ fn detect_kind_cluster_runtime_checks_alternate_runtime_when_primary_misses() {
     assert_eq!(checked, vec!["docker", "podman"]);
 
     let mut checked_rev = Vec::new();
-    let found_rev = detect_kind_cluster_runtime("jj-cc-dev", "podman", |_, rt| {
+    let found_rev = detect_kind_cluster_runtime("jj-server-dev", "podman", |_, rt| {
         checked_rev.push(rt.to_string());
         Ok(rt == "docker")
     });
     assert_eq!(found_rev.as_deref(), Some("docker"));
     assert_eq!(checked_rev, vec!["podman", "docker"]);
 
-    let none = detect_kind_cluster_runtime("jj-cc-dev", "docker", |_, _| Ok(false));
+    let none = detect_kind_cluster_runtime("jj-server-dev", "docker", |_, _| Ok(false));
     assert_eq!(none, None);
 }
 
@@ -963,7 +968,7 @@ fn build_gcp_deploy_options_rejects_missing_blank_and_invalid_fields() {
             bad_project,
             "us-central1".to_string(),
             None,
-            "jj-cc-dev".to_string(),
+            "jj-server-dev".to_string(),
             None,
             None,
             None,
@@ -986,7 +991,7 @@ fn build_gcp_deploy_options_rejects_missing_blank_and_invalid_fields() {
         Some(" proj-a ".to_string()),
         "us-central1".to_string(),
         None,
-        "jj-cc-dev".to_string(),
+        "jj-server-dev".to_string(),
         None,
         None,
         None,
@@ -997,8 +1002,8 @@ fn build_gcp_deploy_options_rejects_missing_blank_and_invalid_fields() {
     )
     .unwrap();
     assert_eq!(opts.project_id, "proj-a");
-    assert_eq!(opts.spanner_database, "commit-cloud-alice");
-    assert_eq!(opts.gke_cluster, "jj-cc-cluster-alice");
+    assert_eq!(opts.spanner_database, "jj-server-alice");
+    assert_eq!(opts.gke_cluster, "jj-server-cluster-alice");
 }
 
 #[test]

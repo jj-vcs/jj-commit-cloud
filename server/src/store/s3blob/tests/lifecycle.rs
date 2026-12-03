@@ -473,7 +473,7 @@ async fn collect_stream(
     while let Some(item) = rx.recv().await {
         let chunk = item?;
         assert!(
-            chunk.len() <= cc_common::FILE_STREAM_CHUNK_SIZE,
+            chunk.len() <= jj_server_common::FILE_STREAM_CHUNK_SIZE,
             "stream frame {} exceeded FILE_STREAM_CHUNK_SIZE",
             chunk.len()
         );
@@ -2640,13 +2640,13 @@ async fn s3_blob_store_contract_suite_live() {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
-    let require_s3 = std::env::var("JJ_CC_REQUIRE_S3")
+    let require_s3 = std::env::var("JJ_SERVER_REQUIRE_S3")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
     let Some(endpoint) = non_empty_env("S3_ENDPOINT") else {
         if require_s3 {
             panic!(
-                "s3_blob_store_contract_suite_live: JJ_CC_REQUIRE_S3 is set, \
+                "s3_blob_store_contract_suite_live: JJ_SERVER_REQUIRE_S3 is set, \
                  but S3_ENDPOINT is not configured"
             );
         }
@@ -2654,7 +2654,7 @@ async fn s3_blob_store_contract_suite_live() {
     };
     let bucket_suffix = uuid::Uuid::new_v4().simple().to_string();
     let bucket = non_empty_env("S3_BUCKET")
-        .unwrap_or_else(|| format!("jj-cc-contract-{}", &bucket_suffix[..12]));
+        .unwrap_or_else(|| format!("jj-server-contract-{}", &bucket_suffix[..12]));
     let region = non_empty_env("S3_REGION")
         .or_else(|| non_empty_env("AWS_REGION"))
         .or_else(|| non_empty_env("AWS_DEFAULT_REGION"))

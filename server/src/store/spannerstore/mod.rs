@@ -56,9 +56,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cc_common::backend::{Commit, TreeEntry};
-use cc_common::op_store::{Operation, View};
-use cc_common::workspace::WorkspaceState;
 use google_cloud_spanner::builder::{
     MultiUseReadOnlyTransactionBuilder, TransactionRunnerBuilder, WriteOnlyTransactionBuilder,
 };
@@ -69,6 +66,9 @@ use google_cloud_spanner::omni::{InstanceType, TlsConfig};
 use google_cloud_spanner::result::ResultSet;
 use google_cloud_spanner::statement::StatementBuilder;
 use google_cloud_spanner::transaction::ReadWriteTransaction;
+use jj_server_common::backend::{Commit, TreeEntry};
+use jj_server_common::op_store::{Operation, View};
+use jj_server_common::workspace::WorkspaceState;
 
 use super::{BlobRecord, CommitId, MetadataStore, OpId, StoreError, StoreResult};
 use codec::{build_statement_with_deadline, effective_rw_tx_timeout, map_spanner_err};

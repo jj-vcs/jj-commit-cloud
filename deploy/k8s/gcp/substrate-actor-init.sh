@@ -13,11 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Initializes an isolated per-actor Commit Cloud workspace inside a gVisor / Agent Substrate pod.
+# Initializes an isolated per-actor JJ Server workspace inside a gVisor / Agent Substrate pod.
 #
 # Required environment variables:
-#   JJ_CC_SERVER:     Commit Cloud gRPC endpoint (e.g. http://jj-cc-server:50051)
-#   JJ_CC_PROJECT_ID: Shared Commit Cloud project_id
+#   JJ_SERVER_URL:     JJ Server gRPC endpoint (e.g. http://jj-server:50051)
+#   JJ_SERVER_PROJECT_ID: Shared JJ Server project_id
 #   ATESPACE:         Agent Substrate atespace claim (scopes REPO_ID as <8-hex>_<atespace>_<actorName>)
 #   ACTOR_NAME:       Agent Substrate actorName claim (must match repo_id suffix)
 #   BASE_COMMIT:      Full 40-char Git SHA-1 base commit ID to index on startup
@@ -25,20 +25,20 @@
 # Optional environment variables:
 #   WORKSPACE_DIR:    Destination checkout directory (default: /workspace)
 #   JJ_BIN:           Path to custom jj binary (default: jj)
-#   JJ_CC_AUTH_TOKEN: Bearer JWT / ServiceAccount token forwarded by jj
+#   JJ_SERVER_CLIENT_AUTH_TOKEN: Bearer JWT / ServiceAccount token forwarded by jj
 
 set -euo pipefail
 
-: "${JJ_CC_SERVER:?JJ_CC_SERVER must be set (e.g. http://jj-cc-server:50051)}"
-: "${JJ_CC_PROJECT_ID:?JJ_CC_PROJECT_ID must be set}"
+: "${JJ_SERVER_URL:?JJ_SERVER_URL must be set (e.g. http://jj-server:50051)}"
+: "${JJ_SERVER_PROJECT_ID:?JJ_SERVER_PROJECT_ID must be set}"
 : "${ATESPACE:?ATESPACE must be set to a non-empty Agent Substrate atespace claim}"
 : "${ACTOR_NAME:?ACTOR_NAME must be set}"
 : "${BASE_COMMIT:?BASE_COMMIT must be set to a full 40-char commit ID}"
 
 (
   export LC_ALL=C
-  if [[ ! "$JJ_CC_PROJECT_ID" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || [[ "$JJ_CC_PROJECT_ID" == "." ]] || [[ "$JJ_CC_PROJECT_ID" == ".." ]]; then
-    echo "error: JJ_CC_PROJECT_ID must be 1-128 characters matching [A-Za-z0-9._-] (not '.' or '..')" >&2
+  if [[ ! "$JJ_SERVER_PROJECT_ID" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || [[ "$JJ_SERVER_PROJECT_ID" == "." ]] || [[ "$JJ_SERVER_PROJECT_ID" == ".." ]]; then
+    echo "error: JJ_SERVER_PROJECT_ID must be 1-128 characters matching [A-Za-z0-9._-] (not '.' or '..')" >&2
     exit 1
   fi
   if [[ ! "$ATESPACE" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
@@ -74,7 +74,7 @@ compute_sha256_prefix() {
   printf '%s' "$raw" | LC_ALL=C tr '[:upper:]' '[:lower:]'
 }
 
-HASH_PREFIX="$(compute_sha256_prefix "${JJ_CC_PROJECT_ID}:${ATESPACE}:${ACTOR_NAME}")"
+HASH_PREFIX="$(compute_sha256_prefix "${JJ_SERVER_PROJECT_ID}:${ATESPACE}:${ACTOR_NAME}")"
 export REPO_ID="${HASH_PREFIX}_${ATESPACE}_${ACTOR_NAME}"
 (
   export LC_ALL=C
@@ -83,27 +83,27 @@ export REPO_ID="${HASH_PREFIX}_${ATESPACE}_${ACTOR_NAME}"
     exit 1
   fi
 )
-export JJ_CC_SYNC_PROJECT_COMMITS=0
-export JJ_CC_USE_DAEMON=0
+export JJ_SERVER_SYNC_PROJECT_COMMITS=0
+export JJ_SERVER_USE_DAEMON=0
 
 parent_dir="$(dirname -- "$WORKSPACE_DIR")"
 if [[ -n "$parent_dir" && "$parent_dir" != "." ]]; then
   mkdir -p -- "$parent_dir"
 fi
 
-"$JJ_BIN" cc init \
-  --server="$JJ_CC_SERVER" \
-  --project-id="$JJ_CC_PROJECT_ID" \
+"$JJ_BIN" server init \
+  --server="$JJ_SERVER_URL" \
+  --project-id="$JJ_SERVER_PROJECT_ID" \
   --repo-id="$REPO_ID" \
   --working-copy-type=local \
   --index-commit="$BASE_COMMIT" \
   --create \
   -- "$WORKSPACE_DIR" >&2
 
-if ! "$JJ_BIN" --repository="$WORKSPACE_DIR" cc daemon disable >&2; then
-  echo "warning: unable to persist global jj cc daemon disable (continuing with JJ_CC_USE_DAEMON=0)" >&2
+if ! "$JJ_BIN" --repository="$WORKSPACE_DIR" server daemon disable >&2; then
+  echo "warning: unable to persist global jj server daemon disable (continuing with JJ_SERVER_USE_DAEMON=0)" >&2
 fi
-"$JJ_BIN" --repository="$WORKSPACE_DIR" config set --repo commit-cloud.sync-project-commits false >&2
+"$JJ_BIN" --repository="$WORKSPACE_DIR" config set --repo jj-server.sync-project-commits false >&2
 "$JJ_BIN" --repository="$WORKSPACE_DIR" new "$BASE_COMMIT" >&2
 
-printf 'export REPO_ID=%q\nexport JJ_CC_SYNC_PROJECT_COMMITS=0\nexport JJ_CC_USE_DAEMON=0\n' "$REPO_ID"
+printf 'export REPO_ID=%q\nexport JJ_SERVER_SYNC_PROJECT_COMMITS=0\nexport JJ_SERVER_USE_DAEMON=0\n' "$REPO_ID"

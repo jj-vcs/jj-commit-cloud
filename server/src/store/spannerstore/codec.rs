@@ -20,8 +20,6 @@
 //! dropped, and validates RFC3339 commit sync watermarks before SQL parsing.
 
 use bytes::Bytes;
-use cc_common::backend::{Commit, TreeEntry};
-use cc_common::workspace::WorkspaceState;
 use google_cloud_gax::error::rpc::Code as RpcCode;
 use google_cloud_spanner::key;
 use google_cloud_spanner::key::KeySet;
@@ -29,6 +27,8 @@ use google_cloud_spanner::mutation::Mutation;
 use google_cloud_spanner::result::{ResultSet, Row};
 use google_cloud_spanner::statement::{Statement, StatementBuilder};
 use google_cloud_spanner::types as spanner_types;
+use jj_server_common::backend::{Commit, TreeEntry};
+use jj_server_common::workspace::WorkspaceState;
 use prost::Message;
 use std::time::Duration;
 
@@ -236,7 +236,7 @@ pub(super) fn decode_spanner_watermark(token: &[u8]) -> StoreResult<(String, Vec
         ));
     }
     let after_id = &token[4 + ts_len..];
-    if !after_id.is_empty() && after_id.len() != cc_common::COMMIT_ID_LENGTH {
+    if !after_id.is_empty() && after_id.len() != jj_server_common::COMMIT_ID_LENGTH {
         return Err(StoreError::InvalidArgument(
             "invalid Spanner commit sync token".to_string(),
         ));

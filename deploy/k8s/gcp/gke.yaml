@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Production GKE template manifest for jj-cc-server (Cloud Spanner + Cloud Storage).
+# Production GKE template manifest for jj-server (Cloud Spanner + Cloud Storage).
 # Rendered and applied via `cargo xtask up gke --project <PROJECT_ID>`, or applied standalone:
 #   1. Create the Bearer auth Secret containing newline-separated token(s):
-#        kubectl create secret generic jj-cc-server-auth --from-file=tokens=./tokens.txt
+#        kubectl create secret generic jj-server-auth --from-file=tokens=./tokens.txt
 #   2. Substitute __GCP_SERVICE_ACCOUNT__, __IMAGE_URI__, __SPANNER_DATABASE__,
 #      __GCS_BUCKET__, and __GCS_PEER_BUCKETS__ (for example with sed) and apply:
 #        sed \
@@ -28,34 +28,34 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: jj-cc-server-ksa
+  name: jj-server-ksa
   annotations:
     iam.gke.io/gcp-service-account: "__GCP_SERVICE_ACCOUNT__"
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: jj-cc-server
+  name: jj-server
   labels:
-    app: jj-cc-server
+    app: jj-server
 spec:
   replicas: 2
   selector:
     matchLabels:
-      app: jj-cc-server
+      app: jj-server
   template:
     metadata:
       labels:
-        app: jj-cc-server
+        app: jj-server
     spec:
-      serviceAccountName: jj-cc-server-ksa
+      serviceAccountName: jj-server-ksa
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
       containers:
-        - name: jj-cc-server
+        - name: jj-server
           image: "__IMAGE_URI__"
           securityContext:
             runAsNonRoot: true
@@ -70,8 +70,8 @@ spec:
               value: "0.0.0.0"
             - name: PORT
               value: "8080"
-            - name: JJ_CC_SERVER_AUTH_TOKEN_FILE
-              value: "/etc/jj-cc/auth/tokens"
+            - name: JJ_SERVER_AUTH_TOKEN_FILE
+              value: "/etc/jj-server/auth/tokens"
             - name: STORE_TYPE
               value: "spanner"
             - name: SPANNER_DATABASE
@@ -88,7 +88,7 @@ spec:
               value: "1536"
           volumeMounts:
             - name: auth-tokens
-              mountPath: /etc/jj-cc/auth
+              mountPath: /etc/jj-server/auth
               readOnly: true
             - name: tmp
               mountPath: /tmp
@@ -117,7 +117,7 @@ spec:
       volumes:
         - name: auth-tokens
           secret:
-            secretName: jj-cc-server-auth
+            secretName: jj-server-auth
             defaultMode: 0440
             optional: false
         - name: tmp
@@ -127,11 +127,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: jj-cc-server
+  name: jj-server
 spec:
   type: ClusterIP
   selector:
-    app: jj-cc-server
+    app: jj-server
   ports:
     - name: grpc
       port: 8080

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Shared Tokio runtime bridge, pooled HTTP/2 gRPC channel cache, and client
-//! configuration loader for `cc-lib`.
+//! configuration loader for `jj-server-lib`.
 //!
 //! # Authority and Crash-Safety Ordering
 //! Repository connection configuration (`server_url` and `repo_id`) is persisted in
@@ -39,9 +39,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, Once, OnceLock};
 use std::time::Duration;
 
-use cc_common::backend::backend_service_client::BackendServiceClient;
-use cc_common::op_store::op_store_service_client::OpStoreServiceClient;
-use cc_common::workspace::workspace_service_client::WorkspaceServiceClient;
+use jj_server_common::backend::backend_service_client::BackendServiceClient;
+use jj_server_common::op_store::op_store_service_client::OpStoreServiceClient;
+use jj_server_common::workspace::workspace_service_client::WorkspaceServiceClient;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
@@ -91,8 +91,8 @@ impl Interceptor for ClientInterceptor {
         if let Some(up) = &self.daemon_upstream {
             req.metadata_mut().insert(UPSTREAM_HEADER, up.clone());
             req.metadata_mut().insert(
-                cc_common::DAEMON_WIRE_VERSION_HEADER,
-                MetadataValue::from_static(cc_common::DAEMON_WIRE_VERSION_STR),
+                jj_server_common::DAEMON_WIRE_VERSION_HEADER,
+                MetadataValue::from_static(jj_server_common::DAEMON_WIRE_VERSION_STR),
             );
         }
         if let Some(secret) = &self.daemon_secret {
@@ -114,10 +114,10 @@ fn shared_runtime() -> &'static tokio::runtime::Runtime {
     SHARED_RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
-            .thread_name("jj-cc-client")
+            .thread_name("jj-server-client")
             .enable_all()
             .build()
-            .expect("shared Commit Cloud Tokio runtime should initialize")
+            .expect("shared JJ Server Tokio runtime should initialize")
     })
 }
 
@@ -150,8 +150,10 @@ pub(crate) fn attach_bearer_token_from_opt(
     if let Some(token) = raw_token {
         let trimmed = token.trim();
         if !trimmed.is_empty() {
-            let mut header_val = MetadataValue::try_from(format!("Bearer {trimmed}"))
-                .map_err(|e| Status::invalid_argument(format!("invalid JJ_CC_AUTH_TOKEN: {e}")))?;
+            let mut header_val =
+                MetadataValue::try_from(format!("Bearer {trimmed}")).map_err(|e| {
+                    Status::invalid_argument(format!("invalid JJ_SERVER_CLIENT_AUTH_TOKEN: {e}"))
+                })?;
             header_val.set_sensitive(true);
             req.metadata_mut().insert("authorization", header_val);
         }
@@ -160,7 +162,7 @@ pub(crate) fn attach_bearer_token_from_opt(
 }
 
 pub fn attach_bearer_token(req: Request<()>) -> Result<Request<()>, Status> {
-    let env_val = std::env::var("JJ_CC_AUTH_TOKEN").ok();
+    let env_val = std::env::var("JJ_SERVER_CLIENT_AUTH_TOKEN").ok();
     attach_bearer_token_from_opt(req, env_val.as_deref())
 }
 
@@ -259,8 +261,8 @@ pub async fn connect_backend_client(
 ) -> Result<AuthBackendClient, Box<dyn std::error::Error + Send + Sync>> {
     let (channel, interceptor) = connect_routed_channel(server_url).await?;
     Ok(BackendServiceClient::with_interceptor(channel, interceptor)
-        .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
-        .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES))
+        .max_decoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES))
 }
 
 pub async fn connect_op_store_client(
@@ -268,8 +270,8 @@ pub async fn connect_op_store_client(
 ) -> Result<AuthOpStoreClient, Box<dyn std::error::Error + Send + Sync>> {
     let (channel, interceptor) = connect_routed_channel(server_url).await?;
     Ok(OpStoreServiceClient::with_interceptor(channel, interceptor)
-        .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
-        .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES))
+        .max_decoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES))
 }
 
 pub async fn connect_workspace_client(
@@ -278,20 +280,20 @@ pub async fn connect_workspace_client(
     let (channel, interceptor) = connect_routed_channel(server_url).await?;
     Ok(
         WorkspaceServiceClient::with_interceptor(channel, interceptor)
-            .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES),
+            .max_decoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES),
     )
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CommitCloudConfig {
+pub struct JjServerConfig {
     pub server_url: String,
     pub repo_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
 }
 
-impl CommitCloudConfig {
+impl JjServerConfig {
     pub fn effective_project_id(&self) -> &str {
         self.project_id.as_deref().unwrap_or(&self.repo_id)
     }
@@ -468,9 +470,9 @@ mod tests {
         );
         assert_eq!(
             req.metadata()
-                .get(cc_common::DAEMON_WIRE_VERSION_HEADER)
+                .get(jj_server_common::DAEMON_WIRE_VERSION_HEADER)
                 .and_then(|v| v.to_str().ok()),
-            Some(cc_common::DAEMON_WIRE_VERSION_STR)
+            Some(jj_server_common::DAEMON_WIRE_VERSION_STR)
         );
         assert!(
             !format!("{ic:?}").contains("s3cr3t"),
@@ -482,7 +484,7 @@ mod tests {
         assert!(
             direct_req
                 .metadata()
-                .get(cc_common::DAEMON_WIRE_VERSION_HEADER)
+                .get(jj_server_common::DAEMON_WIRE_VERSION_HEADER)
                 .is_none(),
             "direct server calls must not attach daemon wire-version metadata"
         );
@@ -593,44 +595,44 @@ mod tests {
     fn config_resolution_stops_at_inner_jj_boundary_and_save_writes_directly() {
         let dir = tempfile::tempdir().unwrap();
         let outer_store = dir.path().join(".jj/repo/store");
-        let outer_cfg = CommitCloudConfig {
+        let outer_cfg = JjServerConfig {
             server_url: "http://127.0.0.1:8080".to_string(),
             repo_id: "outer-repo".to_string(),
             project_id: Some("outer-proj".to_string()),
         };
         outer_cfg.save_to_store(&outer_store).unwrap();
 
-        // An inner non-Commit-Cloud `.jj/repo` directory must block parent traversal.
+        // An inner non-JJ-Server `.jj/repo` directory must block parent traversal.
         let inner_ws = dir.path().join("inner");
         fs::create_dir_all(inner_ws.join(".jj/repo/store")).unwrap();
         assert_eq!(
-            CommitCloudConfig::resolve_config_path(&inner_ws),
+            JjServerConfig::resolve_config_path(&inner_ws),
             None,
             "resolve_config_path must stop at an inner .jj/repo boundary"
         );
         assert_eq!(
-            CommitCloudConfig::resolve_config_path(&inner_ws.join(".jj/working_copy")),
+            JjServerConfig::resolve_config_path(&inner_ws.join(".jj/working_copy")),
             None,
-            "working_copy inside an inner non-CC repo must not inherit outer config"
+            "working_copy inside an inner non-JJ-Server repo must not inherit outer config"
         );
 
         // `save_to_store` must write directly into the target store path, leaving the outer
         // config intact.
         let nested_store = inner_ws.join(".jj/repo/store");
-        let inner_cfg = CommitCloudConfig {
+        let inner_cfg = JjServerConfig {
             server_url: "http://127.0.0.1:9090".to_string(),
             repo_id: "inner-repo".to_string(),
             project_id: None,
         };
         inner_cfg.save_to_store(&nested_store).unwrap();
         assert_eq!(
-            CommitCloudConfig::load_from_store(&outer_store)
+            JjServerConfig::load_from_store(&outer_store)
                 .unwrap()
                 .repo_id,
             "outer-repo"
         );
         assert_eq!(
-            CommitCloudConfig::load_from_store(&nested_store)
+            JjServerConfig::load_from_store(&nested_store)
                 .unwrap()
                 .repo_id,
             "inner-repo"
@@ -641,9 +643,9 @@ mod tests {
     fn config_resolution_ignores_unrelated_sibling_and_ancestor_store_configs() {
         let dir = tempfile::tempdir().unwrap();
 
-        // Unrelated `store/config.toml` sitting alongside a valid Commit Cloud workspace.
+        // Unrelated `store/config.toml` sitting alongside a valid JJ Server workspace.
         let bogus_store = dir.path().join("store");
-        CommitCloudConfig {
+        JjServerConfig {
             server_url: "http://127.0.0.1:1111".to_string(),
             repo_id: "bogus-unrelated".to_string(),
             project_id: None,
@@ -657,7 +659,7 @@ mod tests {
         let real_wc = ws.join(".jj/working_copy");
         fs::create_dir_all(&real_op_store).unwrap();
         fs::create_dir_all(&real_wc).unwrap();
-        CommitCloudConfig {
+        JjServerConfig {
             server_url: "http://127.0.0.1:2222".to_string(),
             repo_id: "real-ws-repo".to_string(),
             project_id: Some("real-proj".to_string()),
@@ -671,7 +673,7 @@ mod tests {
             real_op_store.as_path(),
             real_wc.as_path(),
         ] {
-            let loaded = CommitCloudConfig::load_from_store(probe).unwrap();
+            let loaded = JjServerConfig::load_from_store(probe).unwrap();
             assert_eq!(
                 loaded.repo_id,
                 "real-ws-repo",
@@ -685,35 +687,35 @@ mod tests {
         fs::create_dir_all(secondary_ws.join(".jj/working_copy")).unwrap();
         fs::write(secondary_ws.join(".jj/repo"), "../../ws/.jj/repo").unwrap();
         assert_eq!(
-            CommitCloudConfig::load_from_store(&secondary_ws)
+            JjServerConfig::load_from_store(&secondary_ws)
                 .unwrap()
                 .repo_id,
             "real-ws-repo"
         );
         assert_eq!(
-            CommitCloudConfig::load_from_store(&secondary_ws.join(".jj/working_copy"))
+            JjServerConfig::load_from_store(&secondary_ws.join(".jj/working_copy"))
                 .unwrap()
                 .repo_id,
             "real-ws-repo"
         );
 
-        // Non-Commit-Cloud directory nested within 5 levels of an unrelated `store/config.toml`
+        // Non-JJ-Server directory nested within 5 levels of an unrelated `store/config.toml`
         // must return None instead of matching the ancestor `store/config.toml`.
         let unrelated_nested = dir.path().join("other/a/b");
         fs::create_dir_all(&unrelated_nested).unwrap();
         assert_eq!(
-            CommitCloudConfig::resolve_config_path(&unrelated_nested),
+            JjServerConfig::resolve_config_path(&unrelated_nested),
             None,
             "unrelated ancestor store/config.toml must not match non-repo directories"
         );
 
-        // Inner non-CC `.jj/repo/op_store` stops at its own `.jj/repo` boundary.
-        let inner_non_cc = ws.join("sub/.jj/repo/op_store");
-        fs::create_dir_all(&inner_non_cc).unwrap();
+        // Inner non-JJ-Server `.jj/repo/op_store` stops at its own `.jj/repo` boundary.
+        let inner_non_server = ws.join("sub/.jj/repo/op_store");
+        fs::create_dir_all(&inner_non_server).unwrap();
         assert_eq!(
-            CommitCloudConfig::resolve_config_path(&inner_non_cc),
+            JjServerConfig::resolve_config_path(&inner_non_server),
             None,
-            "inner non-CC .jj/repo/op_store must not inherit outer workspace config"
+            "inner non-JJ-Server .jj/repo/op_store must not inherit outer workspace config"
         );
     }
 }

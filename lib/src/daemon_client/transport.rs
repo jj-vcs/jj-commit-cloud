@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Local Unix domain socket and loopback TCP connectors, gRPC health probes, and
-//! in-process route caching for jj-cc-daemon.
+//! in-process route caching for jj-server-daemon.
 //!
 //! # Concurrency and Merge Invariants
 //! `DAEMON_ROUTE_CACHE` caches either a verified HTTP/2 `Channel` with a bounded
@@ -117,7 +117,7 @@ pub async fn connect_existing_daemon_verified(
 }
 
 /// Connects to a live daemon in `state_dir` without failing on a `wire_version` mismatch.
-/// Used by `jj cc daemon stop`, `jj cc daemon status`, and `jj cc daemon clear-cache` so users
+/// Used by `jj server daemon stop`, `jj server daemon status`, and `jj server daemon clear-cache` so users
 /// can inspect and stop a daemon running a different wire version.
 pub async fn connect_existing_daemon_any_version_verified(
     state_dir: &Path,
@@ -157,7 +157,7 @@ where
     let version_check = check_daemon_wire_version(&info);
     // Probe with an unversioned health check when `daemon.json` already advertises a different
     // wire version so we can distinguish a live mismatched daemon from a stale `daemon.json`
-    // (and let `jj cc daemon stop` verify SO_PEERCRED / health before signaling).
+    // (and let `jj server daemon stop` verify SO_PEERCRED / health before signaling).
     let probe_with_version = version_check.is_ok();
 
     #[cfg(unix)]
@@ -212,7 +212,7 @@ where
             .await
             .unwrap_or(PidMatch::Unknown);
         let has_secret = info.secret.as_deref().is_some_and(|s| !s.is_empty());
-        // Never send the per-daemon TCP secret to a PID confirmed not to be `jj-cc-daemon`.
+        // Never send the per-daemon TCP secret to a PID confirmed not to be `jj-server-daemon`.
         // When OS inspection is unavailable (`Unknown`), require a non-empty `info.secret` so
         // `probe_daemon_health_inner` authenticates the listener.
         let pid_ok = match pid_match {
@@ -284,7 +284,7 @@ pub async fn probe_daemon_channel_health(channel: Channel, secret: Option<&str>)
     )
 }
 
-/// Probes daemon health without attaching [`DAEMON_WIRE_VERSION_HEADER`] so `jj cc daemon stop`
+/// Probes daemon health without attaching [`DAEMON_WIRE_VERSION_HEADER`] so `jj server daemon stop`
 /// can observe shutdown of a daemon running a different wire protocol version.
 pub async fn probe_daemon_channel_health_any_version(
     channel: Channel,
@@ -369,7 +369,7 @@ where
             }
             CachedDaemonState::Unavailable { retry_after } => {
                 if Instant::now() < *retry_after {
-                    return Some(Err("jj-cc-daemon unavailable (cached backoff)".into()));
+                    return Some(Err("jj-server-daemon unavailable (cached backoff)".into()));
                 }
                 guard.remove(state_dir);
                 return None;
@@ -479,7 +479,7 @@ pub(super) async fn connect_or_spawn_in(
         }
         Err(err) => {
             tracing::warn!(
-                "jj-cc-daemon unavailable in {}, falling back to direct connection: {err}",
+                "jj-server-daemon unavailable in {}, falling back to direct connection: {err}",
                 state_dir.display()
             );
             if on_shared_runtime {
@@ -511,7 +511,7 @@ async fn connect_unix_channel(
     use hyper_util::rt::TokioIo;
     use tower::service_fn;
 
-    let path = cc_common::resolve_unix_socket_path(socket_path)?;
+    let path = jj_server_common::resolve_unix_socket_path(socket_path)?;
     let check_initial_pid = Arc::new(AtomicBool::new(true));
     let peer_pid_verified = Arc::new(AtomicBool::new(false));
     let peer_pid_verified_for_conn = Arc::clone(&peer_pid_verified);

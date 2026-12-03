@@ -31,8 +31,8 @@ use super::super::{
 };
 use super::{collect_range_chunks, git_blob_id, tree_payload};
 use bytes::Bytes;
-use cc_common::backend::Commit;
-use cc_common::op_store::{Operation, View};
+use jj_server_common::backend::Commit;
+use jj_server_common::op_store::{Operation, View};
 use prost::Message;
 use sha1::{Digest, Sha1};
 use tokio::sync::{Notify, watch};
@@ -443,7 +443,7 @@ fn l2_dir_helpers_reject_symlinks_without_modifying_target_permissions() {
 async fn purge_namespace_evicts_all_auth_variants_and_preserves_shared_cas() {
     let dir = tempfile::tempdir().unwrap();
     let cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
-    let url = "https://commitcloud.example.com";
+    let url = "https://jj-server.example.com";
     let repo_a_tok1 = CacheScope::new_with_auth(url, "repo-a", Some("Bearer tok-1"));
     let repo_a_tok2 = CacheScope::new_with_auth(url, "repo-a", Some("Bearer tok-2"));
     let repo_b = CacheScope::new_with_auth(url, "repo-b", Some("Bearer tok-1"));
@@ -679,7 +679,7 @@ fn init_prunes_legacy_flat_scope_dirs_and_preserves_v2_layout() {
         "legacy 1-level blobs scope directory should be pruned on init"
     );
 
-    let scope = CacheScope::new("https://commitcloud.example.com", "repo-v2");
+    let scope = CacheScope::new("https://jj-server.example.com", "repo-v2");
     let file_bytes = Bytes::from_static(b"v2 preserved blob");
     let file_id = git_blob_id(&file_bytes);
     let view_id = vec![0x71; 16];
@@ -2000,7 +2000,7 @@ async fn commit_staged_disk_file_syncs_before_acquiring_scope_io_lock_for_rename
 
 #[test]
 fn evict_l2_prunes_empty_shard_and_scope_dirs_while_preserving_roots_siblings_and_tmp_files() {
-    use cc_common::backend::Commit;
+    use jj_server_common::backend::Commit;
     use prost::Message as _;
 
     let dir = tempfile::tempdir().unwrap();
@@ -2018,7 +2018,7 @@ fn evict_l2_prunes_empty_shard_and_scope_dirs_while_preserving_roots_siblings_an
         Commit {
             commit_id: commit1_id.clone(),
             change_id: vec![0x22; 16],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             description: "prune-me".to_string(),
             ..Default::default()
         }
@@ -4697,7 +4697,7 @@ async fn ram_only_purge_namespace_revokes_l1_coupled_shared_auth_preserves_other
     let cache = TwoTierCache::new_ram_only(4 * 1024 * 1024);
     assert!(cache.is_ram_only());
 
-    let url = "https://commitcloud.example.com";
+    let url = "https://jj-server.example.com";
     let repo_a_tok1 = CacheScope::new_with_auth(url, "repo-a", Some("Bearer tok-1"));
     let repo_a_tok2 = CacheScope::new_with_auth(url, "repo-a", Some("Bearer tok-2"));
     let repo_b = CacheScope::new_with_auth(url, "repo-b", Some("Bearer tok-1"));

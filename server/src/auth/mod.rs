@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Authentication, OIDC/Kubernetes token verification, and actor policy for `jj-cc-server`.
+//! Authentication, OIDC/Kubernetes token verification, and actor policy for `jj-server`.
 //!
 //! # Authority and Crash-Safety Ordering
 //! [`ServerAuthLayer`] and [`BearerAuthInterceptor`] execute at the `tonic` service boundary
@@ -33,8 +33,8 @@
 //! # Cross-Process and RPC Boundaries
 //! `/grpc.health.v1.Health/*` stays open; `worker-for-actor` allows only read-only RPCs. Auth
 //! backend outages return `UNAVAILABLE` (never `UNAUTHENTICATED`) so daemon callers are not
-//! evicted during IDP outages. On successful OIDC/`TokenReview` RPCs, emits `x-jj-cc-caller-key`
-//! and `x-jj-cc-caller-ttl-secs` (`<= 30s`) across rotations (omitted on static tokens or errors).
+//! evicted during IDP outages. On successful OIDC/`TokenReview` RPCs, emits `x-jj-server-caller-key`
+//! and `x-jj-server-caller-ttl-secs` (`<= 30s`) across rotations (omitted on static tokens or errors).
 //! Non-loopback binds fail closed unless auth or `--allow-unauthenticated` is set.
 
 use std::future::Future;
@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use cc_common::MAX_ACTOR_EXTERNAL_ID_LEN;
+use jj_server_common::MAX_ACTOR_EXTERNAL_ID_LEN;
 use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
 use tonic::Status;
@@ -227,7 +227,7 @@ pub(super) struct VerifiedAuth {
     pub(super) stable_caller_key: Option<String>,
     /// Monotonic deadline until which this authenticated credential remains positively valid for
     /// daemon cache scoping. Re-evaluated after `inner.call(req)` completes so slow or streaming
-    /// RPCs never emit stale pre-RPC TTLs; `None` emits `x-jj-cc-caller-ttl-secs: 0`.
+    /// RPCs never emit stale pre-RPC TTLs; `None` emits `x-jj-server-caller-ttl-secs: 0`.
     pub(super) valid_until: Option<Instant>,
 }
 
@@ -258,7 +258,7 @@ pub(super) fn compute_stable_caller_key(
     };
 
     let mut hasher = Sha256::new();
-    hasher.update(b"jj-cc-caller-key-v1\0");
+    hasher.update(b"jj-server-caller-key-v1\0");
     write_str(&mut hasher, kind_tag);
     write_str(&mut hasher, authority);
     write_opt(&mut hasher, audience);
@@ -322,7 +322,7 @@ fn ensure_crypto_providers() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         // Workspace feature unification enables both `ring` and `aws-lc-rs` on rustls 0.23,
-        // so install ring once to match `cc-lib` and `jj-cc-daemon`.
+        // so install ring once to match `jj-server-lib` and `jj-server-daemon`.
         let _ = rustls::crypto::ring::default_provider().install_default();
         let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
     });
@@ -488,27 +488,27 @@ pub fn is_health_check_path(path: &str) -> bool {
     )
 }
 
-/// Returns `true` when `path` is a known read-only Commit Cloud gRPC method.
+/// Returns `true` when `path` is a known read-only JJ Server gRPC method.
 ///
 /// Unknown services and methods fail closed (`false`) so `worker-for-actor` credentials can
 /// never invoke mutating or newly introduced write endpoints.
 pub fn is_read_only_grpc_path(path: &str) -> bool {
     matches!(
         path,
-        "/commit_cloud.backend.BackendService/ReadCommit"
-            | "/commit_cloud.backend.BackendService/ListCommits"
-            | "/commit_cloud.backend.BackendService/ResolveCommitPrefix"
-            | "/commit_cloud.backend.BackendService/ResolveChangePrefix"
-            | "/commit_cloud.backend.BackendService/ReadTree"
-            | "/commit_cloud.backend.BackendService/ReadFile"
-            | "/commit_cloud.backend.BackendService/ReadSymlink"
-            | "/commit_cloud.op_store.OpStoreService/ReadOperation"
-            | "/commit_cloud.op_store.OpStoreService/ResolveOperationPrefix"
-            | "/commit_cloud.op_store.OpStoreService/ReadView"
-            | "/commit_cloud.op_store.OpStoreService/GetOpHeads"
-            | "/commit_cloud.workspace.WorkspaceService/GetWorkspace"
-            | "/commit_cloud.workspace.WorkspaceService/ListWorkspaces"
-            | "/commit_cloud.workspace.WorkspaceService/CheckWorkingCopyChanges"
+        "/jj_server.backend.BackendService/ReadCommit"
+            | "/jj_server.backend.BackendService/ListCommits"
+            | "/jj_server.backend.BackendService/ResolveCommitPrefix"
+            | "/jj_server.backend.BackendService/ResolveChangePrefix"
+            | "/jj_server.backend.BackendService/ReadTree"
+            | "/jj_server.backend.BackendService/ReadFile"
+            | "/jj_server.backend.BackendService/ReadSymlink"
+            | "/jj_server.op_store.OpStoreService/ReadOperation"
+            | "/jj_server.op_store.OpStoreService/ResolveOperationPrefix"
+            | "/jj_server.op_store.OpStoreService/ReadView"
+            | "/jj_server.op_store.OpStoreService/GetOpHeads"
+            | "/jj_server.workspace.WorkspaceService/GetWorkspace"
+            | "/jj_server.workspace.WorkspaceService/ListWorkspaces"
+            | "/jj_server.workspace.WorkspaceService/CheckWorkingCopyChanges"
     )
 }
 
@@ -598,7 +598,7 @@ pub fn enforce_actor_repo_suffix(
 /// attribution).
 pub fn apply_commit_actor_attribution(
     identity: Option<&CallerIdentity>,
-    commit: &mut cc_common::backend::Commit,
+    commit: &mut jj_server_common::backend::Commit,
 ) {
     commit.external_ids.remove(ACTOR_SUB_EXTERNAL_ID_KEY);
     commit.external_ids.remove(ACTOR_UID_EXTERNAL_ID_KEY);
@@ -891,7 +891,7 @@ where
                                 until
                                     .saturating_duration_since(Instant::now())
                                     .as_secs()
-                                    .min(cc_common::MAX_CALLER_IDENTITY_TTL_SECS)
+                                    .min(jj_server_common::MAX_CALLER_IDENTITY_TTL_SECS)
                             })
                             .unwrap_or(0);
                         if let Ok(key_val) = http::HeaderValue::from_str(caller_key)
@@ -899,12 +899,14 @@ where
                                 http::HeaderValue::from_str(&remaining_ttl_secs.to_string())
                         {
                             resp.headers_mut().insert(
-                                http::header::HeaderName::from_static(cc_common::CALLER_KEY_HEADER),
+                                http::header::HeaderName::from_static(
+                                    jj_server_common::CALLER_KEY_HEADER,
+                                ),
                                 key_val,
                             );
                             resp.headers_mut().insert(
                                 http::header::HeaderName::from_static(
-                                    cc_common::CALLER_TTL_SECS_HEADER,
+                                    jj_server_common::CALLER_TTL_SECS_HEADER,
                                 ),
                                 ttl_val,
                             );

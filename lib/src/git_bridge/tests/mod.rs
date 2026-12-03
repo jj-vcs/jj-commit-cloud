@@ -22,13 +22,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cc_common::backend::{
+use jj_server_common::backend::{
     Commit, ReadCommitRequest, ReadFileRequest, ReadSymlinkRequest, ReadTreeRequest,
     RegisterRepositoryRequest, TreeEntry, WriteCommitRequest, WriteFileChunk, WriteFileRequest,
     WriteSymlinkRequest, WriteTreeRequest,
 };
-use cc_common::op_store::op_store_service_server::OpStoreService;
-use cc_common::op_store::{
+use jj_server_common::op_store::op_store_service_server::OpStoreService;
+use jj_server_common::op_store::{
     GetOpHeadsRequest, GetOpHeadsResponse, Operation, PublishOperationRequest,
     PublishOperationResponse, ReadOperationRequest, ReadOperationResponse, ReadViewRequest,
     ReadViewResponse, ReconcileOpHeadsRequest, ReconcileOpHeadsResponse,
@@ -81,7 +81,7 @@ impl OpStoreService for FailingReadOpStore {
             return Err(Status::unavailable("injected ReadOperation failure"));
         }
         let operation = Operation {
-            view_id: vec![1; cc_common::VIEW_ID_LENGTH],
+            view_id: vec![1; jj_server_common::VIEW_ID_LENGTH],
             ..Default::default()
         };
         Ok(Response::new(ReadOperationResponse {
@@ -136,9 +136,9 @@ impl OpStoreService for FailingReadOpStore {
         _request: Request<ReconcileOpHeadsRequest>,
     ) -> Result<Response<ReconcileOpHeadsResponse>, Status> {
         Ok(Response::new(ReconcileOpHeadsResponse {
-            op_head: vec![2; cc_common::OPERATION_ID_LENGTH],
+            op_head: vec![2; jj_server_common::OPERATION_ID_LENGTH],
             client_resolution_required: false,
-            current_op_head_ids: vec![vec![2; cc_common::OPERATION_ID_LENGTH]],
+            current_op_head_ids: vec![vec![2; jj_server_common::OPERATION_ID_LENGTH]],
         }))
     }
 
@@ -158,85 +158,87 @@ struct MockBackendService {
 }
 
 #[tonic::async_trait]
-impl cc_common::backend::backend_service_server::BackendService for MockBackendService {
+impl jj_server_common::backend::backend_service_server::BackendService for MockBackendService {
     type ReadFileStream = futures::stream::Iter<
-        std::vec::IntoIter<Result<cc_common::backend::ReadFileResponse, Status>>,
+        std::vec::IntoIter<Result<jj_server_common::backend::ReadFileResponse, Status>>,
     >;
 
     async fn register_project(
         &self,
-        _request: Request<cc_common::backend::RegisterProjectRequest>,
-    ) -> Result<Response<cc_common::backend::RegisterProjectResponse>, Status> {
+        _request: Request<jj_server_common::backend::RegisterProjectRequest>,
+    ) -> Result<Response<jj_server_common::backend::RegisterProjectResponse>, Status> {
         Err(Status::unimplemented("register_project"))
     }
 
     async fn register_repository(
         &self,
         _request: Request<RegisterRepositoryRequest>,
-    ) -> Result<Response<cc_common::backend::RegisterRepositoryResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::RegisterRepositoryResponse>, Status> {
         Err(Status::unimplemented("register_repository"))
     }
 
     async fn delete_repository(
         &self,
-        _request: Request<cc_common::backend::DeleteRepositoryRequest>,
-    ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+        _request: Request<jj_server_common::backend::DeleteRepositoryRequest>,
+    ) -> Result<Response<jj_server_common::backend::DeleteRepositoryResponse>, Status> {
         Err(Status::unimplemented("delete_repository"))
     }
 
     async fn read_commit(
         &self,
         request: Request<ReadCommitRequest>,
-    ) -> Result<Response<cc_common::backend::ReadCommitResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::ReadCommitResponse>, Status> {
         let cid = request.into_inner().commit_id;
         let commit =
             self.commits.get(&cid).cloned().ok_or_else(|| {
                 Status::not_found(format!("missing commit {}", hex::encode(&cid)))
             })?;
-        Ok(Response::new(cc_common::backend::ReadCommitResponse {
-            commit: Some(commit),
-        }))
+        Ok(Response::new(
+            jj_server_common::backend::ReadCommitResponse {
+                commit: Some(commit),
+            },
+        ))
     }
 
     async fn write_commit(
         &self,
         _request: Request<WriteCommitRequest>,
-    ) -> Result<Response<cc_common::backend::WriteCommitResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::WriteCommitResponse>, Status> {
         Err(Status::unimplemented("write_commit"))
     }
 
     async fn list_commits(
         &self,
-        _request: Request<cc_common::backend::ListCommitsRequest>,
-    ) -> Result<Response<cc_common::backend::ListCommitsResponse>, Status> {
+        _request: Request<jj_server_common::backend::ListCommitsRequest>,
+    ) -> Result<Response<jj_server_common::backend::ListCommitsResponse>, Status> {
         Err(Status::unimplemented("list_commits"))
     }
 
     async fn resolve_commit_prefix(
         &self,
-        _request: Request<cc_common::backend::ResolveCommitPrefixRequest>,
-    ) -> Result<Response<cc_common::backend::ResolveCommitPrefixResponse>, Status> {
+        _request: Request<jj_server_common::backend::ResolveCommitPrefixRequest>,
+    ) -> Result<Response<jj_server_common::backend::ResolveCommitPrefixResponse>, Status> {
         Err(Status::unimplemented("resolve_commit_prefix"))
     }
 
     async fn resolve_change_prefix(
         &self,
-        _request: Request<cc_common::backend::ResolveChangePrefixRequest>,
-    ) -> Result<Response<cc_common::backend::ResolveChangePrefixResponse>, Status> {
+        _request: Request<jj_server_common::backend::ResolveChangePrefixRequest>,
+    ) -> Result<Response<jj_server_common::backend::ResolveChangePrefixResponse>, Status> {
         Err(Status::unimplemented("resolve_change_prefix"))
     }
 
     async fn read_tree(
         &self,
         request: Request<ReadTreeRequest>,
-    ) -> Result<Response<cc_common::backend::ReadTreeResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::ReadTreeResponse>, Status> {
         let tid = request.into_inner().tree_id;
         let entries = self
             .trees
             .get(&tid)
             .cloned()
             .ok_or_else(|| Status::not_found(format!("missing tree {}", hex::encode(&tid))))?;
-        Ok(Response::new(cc_common::backend::ReadTreeResponse {
+        Ok(Response::new(jj_server_common::backend::ReadTreeResponse {
             tree_id: tid,
             entries,
             next_page_token: String::new(),
@@ -246,7 +248,7 @@ impl cc_common::backend::backend_service_server::BackendService for MockBackendS
     async fn write_tree(
         &self,
         _request: Request<WriteTreeRequest>,
-    ) -> Result<Response<cc_common::backend::WriteTreeResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::WriteTreeResponse>, Status> {
         Err(Status::unimplemented("write_tree"))
     }
 
@@ -261,42 +263,42 @@ impl cc_common::backend::backend_service_server::BackendService for MockBackendS
             .cloned()
             .ok_or_else(|| Status::not_found(format!("missing file {}", hex::encode(&fid))))?;
         Ok(Response::new(futures::stream::iter(vec![Ok(
-            cc_common::backend::ReadFileResponse { chunk: bytes },
+            jj_server_common::backend::ReadFileResponse { chunk: bytes },
         )])))
     }
 
     async fn write_file(
         &self,
         _request: Request<WriteFileRequest>,
-    ) -> Result<Response<cc_common::backend::WriteFileResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::WriteFileResponse>, Status> {
         Err(Status::unimplemented("write_file"))
     }
 
     async fn write_file_stream(
         &self,
         _request: Request<tonic::Streaming<WriteFileChunk>>,
-    ) -> Result<Response<cc_common::backend::WriteFileResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::WriteFileResponse>, Status> {
         Err(Status::unimplemented("write_file_stream"))
     }
 
     async fn read_symlink(
         &self,
         _request: Request<ReadSymlinkRequest>,
-    ) -> Result<Response<cc_common::backend::ReadSymlinkResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::ReadSymlinkResponse>, Status> {
         Err(Status::unimplemented("read_symlink"))
     }
 
     async fn write_symlink(
         &self,
         _request: Request<WriteSymlinkRequest>,
-    ) -> Result<Response<cc_common::backend::WriteSymlinkResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::WriteSymlinkResponse>, Status> {
         Err(Status::unimplemented("write_symlink"))
     }
 }
 
 struct MockOpStoreService {
-    initial_view: cc_common::op_store::View,
-    published_view: Arc<std::sync::Mutex<Option<cc_common::op_store::View>>>,
+    initial_view: jj_server_common::op_store::View,
+    published_view: Arc<std::sync::Mutex<Option<jj_server_common::op_store::View>>>,
 }
 
 #[tonic::async_trait]
@@ -307,8 +309,8 @@ impl OpStoreService for MockOpStoreService {
     ) -> Result<Response<ReadOperationResponse>, Status> {
         Ok(Response::new(ReadOperationResponse {
             operation: Some(Operation {
-                view_id: vec![1; cc_common::VIEW_ID_LENGTH],
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                view_id: vec![1; jj_server_common::VIEW_ID_LENGTH],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 ..Default::default()
             }),
         }))
@@ -333,7 +335,7 @@ impl OpStoreService for MockOpStoreService {
         _request: Request<ReadViewRequest>,
     ) -> Result<Response<ReadViewResponse>, Status> {
         Ok(Response::new(ReadViewResponse {
-            view_id: vec![1; cc_common::VIEW_ID_LENGTH],
+            view_id: vec![1; jj_server_common::VIEW_ID_LENGTH],
             view: Some(self.initial_view.clone()),
         }))
     }
@@ -350,7 +352,7 @@ impl OpStoreService for MockOpStoreService {
         _request: Request<GetOpHeadsRequest>,
     ) -> Result<Response<GetOpHeadsResponse>, Status> {
         Ok(Response::new(GetOpHeadsResponse {
-            op_head_ids: vec![vec![2; cc_common::OPERATION_ID_LENGTH]],
+            op_head_ids: vec![vec![2; jj_server_common::OPERATION_ID_LENGTH]],
         }))
     }
 
@@ -366,9 +368,9 @@ impl OpStoreService for MockOpStoreService {
         _request: Request<ReconcileOpHeadsRequest>,
     ) -> Result<Response<ReconcileOpHeadsResponse>, Status> {
         Ok(Response::new(ReconcileOpHeadsResponse {
-            op_head: vec![2; cc_common::OPERATION_ID_LENGTH],
+            op_head: vec![2; jj_server_common::OPERATION_ID_LENGTH],
             client_resolution_required: false,
-            current_op_head_ids: vec![vec![2; cc_common::OPERATION_ID_LENGTH]],
+            current_op_head_ids: vec![vec![2; jj_server_common::OPERATION_ID_LENGTH]],
         }))
     }
 
@@ -379,9 +381,9 @@ impl OpStoreService for MockOpStoreService {
         let req = request.into_inner();
         *self.published_view.lock().unwrap() = req.view;
         Ok(Response::new(PublishOperationResponse {
-            view_id: vec![3; cc_common::VIEW_ID_LENGTH],
-            operation_id: vec![4; cc_common::OPERATION_ID_LENGTH],
-            current_op_head_ids: vec![vec![4; cc_common::OPERATION_ID_LENGTH]],
+            view_id: vec![3; jj_server_common::VIEW_ID_LENGTH],
+            operation_id: vec![4; jj_server_common::OPERATION_ID_LENGTH],
+            current_op_head_ids: vec![vec![4; jj_server_common::OPERATION_ID_LENGTH]],
         }))
     }
 }
@@ -430,8 +432,8 @@ fn write_crafted_loose_tree(
 
 #[derive(Clone)]
 enum MockTreeBehavior {
-    Pages(Vec<cc_common::backend::ReadTreeResponse>),
-    TokenMap(HashMap<String, cc_common::backend::ReadTreeResponse>),
+    Pages(Vec<jj_server_common::backend::ReadTreeResponse>),
+    TokenMap(HashMap<String, jj_server_common::backend::ReadTreeResponse>),
     Oversized {
         page_entries: usize,
         total_pages: usize,
@@ -450,36 +452,38 @@ struct ValidationMockBackendService {
 }
 
 #[tonic::async_trait]
-impl cc_common::backend::backend_service_server::BackendService for ValidationMockBackendService {
+impl jj_server_common::backend::backend_service_server::BackendService
+    for ValidationMockBackendService
+{
     type ReadFileStream = futures::stream::Iter<
-        std::vec::IntoIter<Result<cc_common::backend::ReadFileResponse, Status>>,
+        std::vec::IntoIter<Result<jj_server_common::backend::ReadFileResponse, Status>>,
     >;
 
     async fn register_project(
         &self,
-        _request: Request<cc_common::backend::RegisterProjectRequest>,
-    ) -> Result<Response<cc_common::backend::RegisterProjectResponse>, Status> {
+        _request: Request<jj_server_common::backend::RegisterProjectRequest>,
+    ) -> Result<Response<jj_server_common::backend::RegisterProjectResponse>, Status> {
         Err(Status::unimplemented("register_project"))
     }
 
     async fn register_repository(
         &self,
         _request: Request<RegisterRepositoryRequest>,
-    ) -> Result<Response<cc_common::backend::RegisterRepositoryResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::RegisterRepositoryResponse>, Status> {
         Err(Status::unimplemented("register_repository"))
     }
 
     async fn delete_repository(
         &self,
-        _request: Request<cc_common::backend::DeleteRepositoryRequest>,
-    ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+        _request: Request<jj_server_common::backend::DeleteRepositoryRequest>,
+    ) -> Result<Response<jj_server_common::backend::DeleteRepositoryResponse>, Status> {
         Err(Status::unimplemented("delete_repository"))
     }
 
     async fn read_commit(
         &self,
         request: Request<ReadCommitRequest>,
-    ) -> Result<Response<cc_common::backend::ReadCommitResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::ReadCommitResponse>, Status> {
         let cid = request.into_inner().commit_id;
         *self
             .read_commit_calls
@@ -491,43 +495,45 @@ impl cc_common::backend::backend_service_server::BackendService for ValidationMo
             self.commits.get(&cid).cloned().ok_or_else(|| {
                 Status::not_found(format!("missing commit {}", hex::encode(&cid)))
             })?;
-        Ok(Response::new(cc_common::backend::ReadCommitResponse {
-            commit: Some(commit),
-        }))
+        Ok(Response::new(
+            jj_server_common::backend::ReadCommitResponse {
+                commit: Some(commit),
+            },
+        ))
     }
 
     async fn write_commit(
         &self,
         _request: Request<WriteCommitRequest>,
-    ) -> Result<Response<cc_common::backend::WriteCommitResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::WriteCommitResponse>, Status> {
         Err(Status::unimplemented("write_commit"))
     }
 
     async fn list_commits(
         &self,
-        _request: Request<cc_common::backend::ListCommitsRequest>,
-    ) -> Result<Response<cc_common::backend::ListCommitsResponse>, Status> {
+        _request: Request<jj_server_common::backend::ListCommitsRequest>,
+    ) -> Result<Response<jj_server_common::backend::ListCommitsResponse>, Status> {
         Err(Status::unimplemented("list_commits"))
     }
 
     async fn resolve_commit_prefix(
         &self,
-        _request: Request<cc_common::backend::ResolveCommitPrefixRequest>,
-    ) -> Result<Response<cc_common::backend::ResolveCommitPrefixResponse>, Status> {
+        _request: Request<jj_server_common::backend::ResolveCommitPrefixRequest>,
+    ) -> Result<Response<jj_server_common::backend::ResolveCommitPrefixResponse>, Status> {
         Err(Status::unimplemented("resolve_commit_prefix"))
     }
 
     async fn resolve_change_prefix(
         &self,
-        _request: Request<cc_common::backend::ResolveChangePrefixRequest>,
-    ) -> Result<Response<cc_common::backend::ResolveChangePrefixResponse>, Status> {
+        _request: Request<jj_server_common::backend::ResolveChangePrefixRequest>,
+    ) -> Result<Response<jj_server_common::backend::ResolveChangePrefixResponse>, Status> {
         Err(Status::unimplemented("resolve_change_prefix"))
     }
 
     async fn read_tree(
         &self,
         request: Request<ReadTreeRequest>,
-    ) -> Result<Response<cc_common::backend::ReadTreeResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::ReadTreeResponse>, Status> {
         self.read_tree_calls.fetch_add(1, Ordering::SeqCst);
         let req = request.into_inner();
         let behavior = self.trees.get(&req.tree_id).ok_or_else(|| {
@@ -574,7 +580,7 @@ impl cc_common::backend::backend_service_server::BackendService for ValidationMo
                 } else {
                     String::new()
                 };
-                Ok(Response::new(cc_common::backend::ReadTreeResponse {
+                Ok(Response::new(jj_server_common::backend::ReadTreeResponse {
                     tree_id: req.tree_id,
                     entries,
                     next_page_token,
@@ -586,7 +592,7 @@ impl cc_common::backend::backend_service_server::BackendService for ValidationMo
     async fn write_tree(
         &self,
         _request: Request<WriteTreeRequest>,
-    ) -> Result<Response<cc_common::backend::WriteTreeResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::WriteTreeResponse>, Status> {
         Err(Status::unimplemented("write_tree"))
     }
 
@@ -600,7 +606,7 @@ impl cc_common::backend::backend_service_server::BackendService for ValidationMo
             let items = chunks
                 .iter()
                 .cloned()
-                .map(|chunk| Ok(cc_common::backend::ReadFileResponse { chunk }))
+                .map(|chunk| Ok(jj_server_common::backend::ReadFileResponse { chunk }))
                 .collect::<Vec<_>>();
             return Ok(Response::new(futures::stream::iter(items)));
         }
@@ -610,42 +616,42 @@ impl cc_common::backend::backend_service_server::BackendService for ValidationMo
             .cloned()
             .ok_or_else(|| Status::not_found(format!("missing file {}", hex::encode(&fid))))?;
         Ok(Response::new(futures::stream::iter(vec![Ok(
-            cc_common::backend::ReadFileResponse { chunk: bytes },
+            jj_server_common::backend::ReadFileResponse { chunk: bytes },
         )])))
     }
 
     async fn write_file(
         &self,
         _request: Request<WriteFileRequest>,
-    ) -> Result<Response<cc_common::backend::WriteFileResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::WriteFileResponse>, Status> {
         Err(Status::unimplemented("write_file"))
     }
 
     async fn write_file_stream(
         &self,
         _request: Request<tonic::Streaming<WriteFileChunk>>,
-    ) -> Result<Response<cc_common::backend::WriteFileResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::WriteFileResponse>, Status> {
         Err(Status::unimplemented("write_file_stream"))
     }
 
     async fn read_symlink(
         &self,
         request: Request<ReadSymlinkRequest>,
-    ) -> Result<Response<cc_common::backend::ReadSymlinkResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::ReadSymlinkResponse>, Status> {
         let sid = request.into_inner().symlink_id;
         let target =
             self.symlinks.get(&sid).cloned().ok_or_else(|| {
                 Status::not_found(format!("missing symlink {}", hex::encode(&sid)))
             })?;
-        Ok(Response::new(cc_common::backend::ReadSymlinkResponse {
-            target,
-        }))
+        Ok(Response::new(
+            jj_server_common::backend::ReadSymlinkResponse { target },
+        ))
     }
 
     async fn write_symlink(
         &self,
         _request: Request<WriteSymlinkRequest>,
-    ) -> Result<Response<cc_common::backend::WriteSymlinkResponse>, Status> {
+    ) -> Result<Response<jj_server_common::backend::WriteSymlinkResponse>, Status> {
         Err(Status::unimplemented("write_symlink"))
     }
 }

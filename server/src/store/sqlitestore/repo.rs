@@ -231,7 +231,7 @@ impl SqliteMetadataStore {
             .map_err(|e| StoreError::Backend(format!("SQLite ensure project failed: {e}")))?;
 
             let initial_heads = encode_hex_id_list_json(
-                &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 "op_heads",
             )?;
             tx.execute(

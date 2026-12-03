@@ -105,7 +105,7 @@ fn validate_k8s_options_rejects_invalid_env_names_and_port_combinations() {
         .is_err()
     );
 
-    // `kind` cluster names (`jj-cc-<env>`) must be lowercase RFC-1123 labels <= 63 chars.
+    // `kind` cluster names (`jj-server-<env>`) must be lowercase RFC-1123 labels <= 63 chars.
     assert!(
         validate_k8s_options(K8sProvider::Kind, "My_Env", K8sMode::Sqlite, 8080, 8082).is_err()
     );
@@ -118,11 +118,11 @@ fn validate_k8s_options_rejects_invalid_env_names_and_port_combinations() {
     assert!(
         validate_k8s_options(K8sProvider::Kind, "-leading", K8sMode::Sqlite, 8080, 8082).is_err()
     );
-    let too_long = "a".repeat(58); // "jj-cc-" (6) + 58 = 64 > 63
+    let too_long = "a".repeat(54); // "jj-server-" (10) + 54 = 64 > 63
     assert!(
         validate_k8s_options(K8sProvider::Kind, &too_long, K8sMode::Sqlite, 8080, 8082).is_err()
     );
-    let exact_limit = "a".repeat(57); // "jj-cc-" (6) + 57 = 63
+    let exact_limit = "a".repeat(53); // "jj-server-" (10) + 53 = 63
     assert_eq!(
         validate_k8s_options(K8sProvider::Kind, &exact_limit, K8sMode::Sqlite, 8080, 8082).unwrap(),
         (8080, None)
@@ -260,7 +260,7 @@ fn prepare_k8s_up_validates_explicit_provider_clis_and_custom_kubectl() {
             primary_port: 9090,
             peer_port: None,
             target: K8sUpTarget::Kind {
-                cluster_name: "jj-cc-dev-1".to_string(),
+                cluster_name: "jj-server-dev-1".to_string(),
                 container_runtime: "podman".to_string(),
                 kubectl_bin: custom_kubectl,
             },
@@ -437,12 +437,12 @@ fn filter_non_pvc_manifest_docs_strips_pvcs_and_preserves_workloads() {
     );
     assert!(
         filtered.contains("kind: Pod")
-            && filtered.contains("name: jj-cc-sqlite")
-            && filtered.contains("claimName: jj-cc-sqlite-pvc"),
+            && filtered.contains("name: jj-server-sqlite")
+            && filtered.contains("claimName: jj-server-sqlite-pvc"),
         "Pod document must be kept intact:\n{filtered}"
     );
     assert!(
-        filtered.contains("kind: Service") && filtered.contains("name: jj-cc-server"),
+        filtered.contains("kind: Service") && filtered.contains("name: jj-server"),
         "Service document must be kept:\n{filtered}"
     );
 
@@ -452,27 +452,27 @@ fn filter_non_pvc_manifest_docs_strips_pvcs_and_preserves_workloads() {
 
 #[test]
 fn should_create_kind_cluster_reuses_owned_cluster_and_rejects_unowned() {
-    assert!(should_create_kind_cluster("jj-cc-dev", false, None).unwrap());
-    assert!(should_create_kind_cluster("jj-cc-dev", true, None).is_err());
+    assert!(should_create_kind_cluster("jj-server-dev", false, None).unwrap());
+    assert!(should_create_kind_cluster("jj-server-dev", true, None).is_err());
 
     let mut owned = EnvState::new("dev", "k8s-sqlite", "kind", "stopped", None, AuthMode::None);
     owned.compute_stopped = true;
-    owned.resources.kind_cluster = Some("jj-cc-dev".to_string());
+    owned.resources.kind_cluster = Some("jj-server-dev".to_string());
     owned.resources.kind_cluster_created = true;
 
     // Owned cluster exists -> reuse without calling `kind create cluster`.
-    assert!(!should_create_kind_cluster("jj-cc-dev", true, Some(&owned)).unwrap());
+    assert!(!should_create_kind_cluster("jj-server-dev", true, Some(&owned)).unwrap());
     // Owned cluster deleted out-of-band -> recreate.
-    assert!(should_create_kind_cluster("jj-cc-dev", false, Some(&owned)).unwrap());
+    assert!(should_create_kind_cluster("jj-server-dev", false, Some(&owned)).unwrap());
 
     // Pre-existing unowned state or mismatched cluster name must still fail closed.
     let mut unowned = owned.clone();
     unowned.resources.kind_cluster_created = false;
-    assert!(should_create_kind_cluster("jj-cc-dev", true, Some(&unowned)).is_err());
+    assert!(should_create_kind_cluster("jj-server-dev", true, Some(&unowned)).is_err());
 
     let mut other = owned;
-    other.resources.kind_cluster = Some("jj-cc-other".to_string());
-    assert!(should_create_kind_cluster("jj-cc-dev", true, Some(&other)).is_err());
+    other.resources.kind_cluster = Some("jj-server-other".to_string());
+    assert!(should_create_kind_cluster("jj-server-dev", true, Some(&other)).is_err());
 }
 
 #[cfg(unix)]
@@ -511,7 +511,7 @@ fn down_k8s_preserves_pvcs_and_cluster_without_purge_and_deletes_owned_cluster_o
     write_executable(
         &fake_kind,
         &format!(
-            "#!/bin/sh\necho \"kind $*\" >> \"{}\"\nif [ \"$1\" = \"get\" ] && [ \"$2\" = \"clusters\" ]; then echo \"jj-cc-dev\"; fi\nexit 0\n",
+            "#!/bin/sh\necho \"kind $*\" >> \"{}\"\nif [ \"$1\" = \"get\" ] && [ \"$2\" = \"clusters\" ]; then echo \"jj-server-dev\"; fi\nexit 0\n",
             calls_log.display()
         ),
     );
@@ -525,9 +525,9 @@ fn down_k8s_preserves_pvcs_and_cluster_without_purge_and_deletes_owned_cluster_o
         AuthMode::None,
     );
     created_state.resources.container_runtime = Some("docker".to_string());
-    created_state.resources.kind_cluster = Some("jj-cc-dev".to_string());
+    created_state.resources.kind_cluster = Some("jj-server-dev".to_string());
     created_state.resources.kind_cluster_created = true;
-    created_state.resources.kube_context = Some("kind-jj-cc-dev".to_string());
+    created_state.resources.kube_context = Some("kind-jj-server-dev".to_string());
     created_state.resources.kube_manifest = Some("deploy/k8s/sqlite.yaml".to_string());
 
     // Non-purge `down` on a created kind cluster deletes only non-PVC resources, keeps the
@@ -546,7 +546,7 @@ fn down_k8s_preserves_pvcs_and_cluster_without_purge_and_deletes_owned_cluster_o
         "non-purge down must keep kind cluster intact, got:\n{calls}"
     );
     assert!(
-        calls.contains("kubectl --context kind-jj-cc-dev delete --ignore-not-found -f -"),
+        calls.contains("kubectl --context kind-jj-server-dev delete --ignore-not-found -f -"),
         "non-purge down must pipe filtered non-PVC manifest to kubectl, got:\n{calls}"
     );
     let piped = fs::read_to_string(&stdin_capture).unwrap();
@@ -581,7 +581,7 @@ fn down_k8s_preserves_pvcs_and_cluster_without_purge_and_deletes_owned_cluster_o
         "kubectl delete should be skipped when purging a created kind cluster, got:\n{calls}"
     );
     assert!(
-        calls.contains("kind delete cluster --name jj-cc-dev"),
+        calls.contains("kind delete cluster --name jj-server-dev"),
         "expected kind cluster deletion on purge, got:\n{calls}"
     );
     assert!(!created_state.compute_stopped);
@@ -601,9 +601,9 @@ fn down_k8s_preserves_pvcs_and_cluster_without_purge_and_deletes_owned_cluster_o
         AuthMode::None,
     );
     preexisting_state.resources.container_runtime = Some("docker".to_string());
-    preexisting_state.resources.kind_cluster = Some("jj-cc-unowned".to_string());
+    preexisting_state.resources.kind_cluster = Some("jj-server-unowned".to_string());
     preexisting_state.resources.kind_cluster_created = false;
-    preexisting_state.resources.kube_context = Some("kind-jj-cc-unowned".to_string());
+    preexisting_state.resources.kube_context = Some("kind-jj-server-unowned".to_string());
     preexisting_state.resources.kube_manifest = Some("deploy/k8s/sqlite.yaml".to_string());
 
     let err = down_k8s_with(
@@ -620,7 +620,7 @@ fn down_k8s_preserves_pvcs_and_cluster_without_purge_and_deletes_owned_cluster_o
     );
     let calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
-        calls.contains("kubectl --context kind-jj-cc-unowned delete --ignore-not-found -f -"),
+        calls.contains("kubectl --context kind-jj-server-unowned delete --ignore-not-found -f -"),
         "expected filtered kubectl delete for preexisting cluster without purge, got:\n{calls}"
     );
     assert!(
@@ -655,7 +655,7 @@ fn down_k8s_preserves_pvcs_and_cluster_without_purge_and_deletes_owned_cluster_o
     let calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
         calls.contains(
-            "kubectl --context kind-jj-cc-unowned delete --ignore-not-found -f deploy/k8s/sqlite.yaml"
+            "kubectl --context kind-jj-server-unowned delete --ignore-not-found -f deploy/k8s/sqlite.yaml"
         ),
         "purge on preexisting cluster should delete full manifest including PVCs, got:\n{calls}"
     );
@@ -699,9 +699,9 @@ fn down_k8s_preserves_pvcs_and_cluster_without_purge_and_deletes_owned_cluster_o
     );
     absent_state.compute_stopped = true;
     absent_state.resources.container_runtime = Some("docker".to_string());
-    absent_state.resources.kind_cluster = Some("jj-cc-gone".to_string());
+    absent_state.resources.kind_cluster = Some("jj-server-gone".to_string());
     absent_state.resources.kind_cluster_created = true;
-    absent_state.resources.kube_context = Some("kind-jj-cc-gone".to_string());
+    absent_state.resources.kube_context = Some("kind-jj-server-gone".to_string());
     absent_state.resources.kube_manifest = Some("deploy/k8s/sqlite.yaml".to_string());
 
     down_k8s_with(
@@ -738,9 +738,9 @@ fn down_k8s_preserves_pvcs_and_cluster_without_purge_and_deletes_owned_cluster_o
         AuthMode::None,
     );
     err_state.resources.container_runtime = Some("docker".to_string());
-    err_state.resources.kind_cluster = Some("jj-cc-probe-err".to_string());
+    err_state.resources.kind_cluster = Some("jj-server-probe-err".to_string());
     err_state.resources.kind_cluster_created = true;
-    err_state.resources.kube_context = Some("kind-jj-cc-probe-err".to_string());
+    err_state.resources.kube_context = Some("kind-jj-server-probe-err".to_string());
     err_state.resources.kube_manifest = Some("deploy/k8s/sqlite.yaml".to_string());
 
     let probe_err = down_k8s_with(
@@ -758,21 +758,21 @@ fn down_k8s_preserves_pvcs_and_cluster_without_purge_and_deletes_owned_cluster_o
     assert!(err_state.resources.kind_cluster_created);
     assert_eq!(
         err_state.resources.kind_cluster.as_deref(),
-        Some("jj-cc-probe-err")
+        Some("jj-server-probe-err")
     );
 }
 
 #[test]
 fn build_kind_port_forward_args_includes_metrics_for_postgres_only_when_requested() {
     let with_metrics =
-        build_kind_port_forward_args("kind-jj-cc-dev", "service/jj-cc-server", 8080, None, true);
+        build_kind_port_forward_args("kind-jj-server-dev", "service/jj-server", 8080, None, true);
     assert_eq!(
         with_metrics,
         vec![
             "--context",
-            "kind-jj-cc-dev",
+            "kind-jj-server-dev",
             "port-forward",
-            "service/jj-cc-server",
+            "service/jj-server",
             "8080:8080",
             "50052:50052",
             "--address=127.0.0.1",
@@ -780,22 +780,22 @@ fn build_kind_port_forward_args_includes_metrics_for_postgres_only_when_requeste
     );
 
     let without_metrics =
-        build_kind_port_forward_args("kind-jj-cc-dev", "service/jj-cc-server", 9090, None, false);
+        build_kind_port_forward_args("kind-jj-server-dev", "service/jj-server", 9090, None, false);
     assert_eq!(
         without_metrics,
         vec![
             "--context",
-            "kind-jj-cc-dev",
+            "kind-jj-server-dev",
             "port-forward",
-            "service/jj-cc-server",
+            "service/jj-server",
             "9090:8080",
             "--address=127.0.0.1",
         ]
     );
 
     let multi = build_kind_port_forward_args(
-        "kind-jj-cc-dev",
-        "service/jj-cc-multiregion",
+        "kind-jj-server-dev",
+        "service/jj-server-multiregion",
         8081,
         Some(8082),
         false,
@@ -804,9 +804,9 @@ fn build_kind_port_forward_args_includes_metrics_for_postgres_only_when_requeste
         multi,
         vec![
             "--context",
-            "kind-jj-cc-dev",
+            "kind-jj-server-dev",
             "port-forward",
-            "service/jj-cc-multiregion",
+            "service/jj-server-multiregion",
             "8081:8081",
             "8082:8082",
             "--address=127.0.0.1",
@@ -839,11 +839,11 @@ case "$1" in
   inspect)
 target="$4"
 case "$target" in
-  jj-cc-postgres-postgres|jj-cc-postgres-minio)
+  jj-server-postgres-postgres|jj-server-postgres-minio)
     echo "true"
     exit 0
     ;;
-  jj-cc-postgres-jj-cc-server)
+  jj-server-postgres-jj-server)
     cat "{srv}"
     exit 0
     ;;
@@ -880,7 +880,7 @@ exit 1
 
     rt.block_on(ensure_podman_postgres_pod_ready_with_bin(
         &fake_podman,
-        "jj-cc-postgres",
+        "jj-server-postgres",
         Duration::from_secs(5),
         Duration::from_millis(10),
     ))
@@ -888,11 +888,11 @@ exit 1
 
     let calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
-        calls.contains("exec jj-cc-postgres-postgres pg_isready"),
+        calls.contains("exec jj-server-postgres-postgres pg_isready"),
         "expected pg_isready probe, got:\n{calls}"
     );
     assert!(
-        calls.contains("start jj-cc-postgres-jj-cc-server"),
+        calls.contains("start jj-server-postgres-jj-server"),
         "expected exited server container to be restarted, got:\n{calls}"
     );
 
@@ -900,14 +900,14 @@ exit 1
     fs::write(&calls_log, "").unwrap();
     rt.block_on(ensure_podman_postgres_pod_ready_with_bin(
         &fake_podman,
-        "jj-cc-postgres",
+        "jj-server-postgres",
         Duration::from_secs(5),
         Duration::from_millis(10),
     ))
     .unwrap();
     let second_calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
-        !second_calls.contains("start jj-cc-postgres-jj-cc-server"),
+        !second_calls.contains("start jj-server-postgres-jj-server"),
         "running server should not be restarted, got:\n{second_calls}"
     );
 }
@@ -924,19 +924,19 @@ fn ensure_podman_postgres_pod_ready_fails_fast_when_dependency_exits() {
     let fake_pg_dead = tmp.path().join("podman-pg-dead.sh");
     write_executable(
         &fake_pg_dead,
-        "#!/bin/sh\nif [ \"$1\" = \"inspect\" ] && [ \"$4\" = \"jj-cc-postgres-postgres\" ]; then echo \"false\"; exit 0; fi\nexit 1\n",
+        "#!/bin/sh\nif [ \"$1\" = \"inspect\" ] && [ \"$4\" = \"jj-server-postgres-postgres\" ]; then echo \"false\"; exit 0; fi\nexit 1\n",
     );
     let err = rt
         .block_on(ensure_podman_postgres_pod_ready_with_bin(
             &fake_pg_dead,
-            "jj-cc-postgres",
+            "jj-server-postgres",
             Duration::from_secs(5),
             Duration::from_millis(10),
         ))
         .unwrap_err();
     assert!(
         err.to_string()
-            .contains("PostgreSQL container 'jj-cc-postgres-postgres' exited"),
+            .contains("PostgreSQL container 'jj-server-postgres-postgres' exited"),
         "unexpected err: {err}"
     );
 
@@ -946,7 +946,7 @@ fn ensure_podman_postgres_pod_ready_fails_fast_when_dependency_exits() {
         r#"#!/bin/sh
 case "$1" in
   inspect)
-if [ "$4" = "jj-cc-postgres-minio" ]; then echo "false"; else echo "true"; fi
+if [ "$4" = "jj-server-postgres-minio" ]; then echo "false"; else echo "true"; fi
 exit 0
 ;;
   exec)
@@ -960,14 +960,14 @@ exit 1
     let err = rt
         .block_on(ensure_podman_postgres_pod_ready_with_bin(
             &fake_minio_dead,
-            "jj-cc-postgres",
+            "jj-server-postgres",
             Duration::from_secs(5),
             Duration::from_millis(10),
         ))
         .unwrap_err();
     assert!(
         err.to_string()
-            .contains("MinIO container 'jj-cc-postgres-minio' exited"),
+            .contains("MinIO container 'jj-server-postgres-minio' exited"),
         "unexpected err: {err}"
     );
 }
@@ -994,18 +994,18 @@ echo "$*" >> "{calls}"
 case "$1" in
   inspect)
     case "$4" in
-      jj-cc-spanner-spanner-emulator|jj-cc-spanner-gcs-emulator)
+      jj-server-spanner-spanner-emulator|jj-server-spanner-gcs-emulator)
         echo "true"
         exit 0
         ;;
-      jj-cc-spanner-jj-cc-server)
+      jj-server-spanner-jj-server)
         cat "{srv}"
         exit 0
         ;;
     esac
     ;;
   start)
-    if [ "$2" = "jj-cc-spanner-jj-cc-server" ]; then
+    if [ "$2" = "jj-server-spanner-jj-server" ]; then
       echo "true" > "{srv}"
       exit 0
     fi
@@ -1044,7 +1044,7 @@ exit 1
 
     let calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
-        calls.contains("start jj-cc-spanner-jj-cc-server"),
+        calls.contains("start jj-server-spanner-jj-server"),
         "expected exited server container to be restarted, got:\n{calls}"
     );
 
@@ -1062,7 +1062,7 @@ exit 1
     .unwrap();
     let second_calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
-        !second_calls.contains("start jj-cc-spanner-jj-cc-server"),
+        !second_calls.contains("start jj-server-spanner-jj-server"),
         "already-running server must not be restarted, got:\n{second_calls}"
     );
 }
@@ -1089,18 +1089,18 @@ echo "$*" >> "{calls}"
 case "$1" in
   inspect)
     case "$4" in
-      jj-cc-multiregion-spanner-emulator|jj-cc-multiregion-gcs-emulator|jj-cc-multiregion-server-us)
+      jj-server-multiregion-spanner-emulator|jj-server-multiregion-gcs-emulator|jj-server-multiregion-server-us)
         echo "true"
         exit 0
         ;;
-      jj-cc-multiregion-server-eu)
+      jj-server-multiregion-server-eu)
         cat "{eu}"
         exit 0
         ;;
     esac
     ;;
   start)
-    if [ "$2" = "jj-cc-multiregion-server-eu" ]; then
+    if [ "$2" = "jj-server-multiregion-server-eu" ]; then
       echo "true" > "{eu}"
       exit 0
     fi
@@ -1145,11 +1145,11 @@ exit 1
     );
     let calls = fs::read_to_string(&calls_log).unwrap();
     assert!(
-        calls.contains("start jj-cc-multiregion-server-eu"),
+        calls.contains("start jj-server-multiregion-server-eu"),
         "expected exited server-eu to be restarted, got:\n{calls}"
     );
     assert!(
-        !calls.contains("start jj-cc-multiregion-server-us"),
+        !calls.contains("start jj-server-multiregion-server-us"),
         "running server-us must not be restarted, got:\n{calls}"
     );
 }
@@ -1167,7 +1167,7 @@ fn ensure_podman_spanner_pod_ready_fails_fast_when_dependency_exits() {
     let fake_sp_dead = tmp.path().join("podman-sp-dead.sh");
     write_executable(
         &fake_sp_dead,
-        "#!/bin/sh\nif [ \"$1\" = \"inspect\" ] && [ \"$4\" = \"jj-cc-spanner-spanner-emulator\" ]; then echo \"false\"; exit 0; fi\necho \"true\"\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" = \"inspect\" ] && [ \"$4\" = \"jj-server-spanner-spanner-emulator\" ]; then echo \"false\"; exit 0; fi\necho \"true\"\nexit 0\n",
     );
     let started = Instant::now();
     let err = rt
@@ -1183,14 +1183,15 @@ fn ensure_podman_spanner_pod_ready_fails_fast_when_dependency_exits() {
         .unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(
-        err.to_string().contains("jj-cc-spanner-spanner-emulator"),
+        err.to_string()
+            .contains("jj-server-spanner-spanner-emulator"),
         "unexpected err: {err}"
     );
 
     let fake_gcs_dead = tmp.path().join("podman-gcs-dead.sh");
     write_executable(
         &fake_gcs_dead,
-        "#!/bin/sh\nif [ \"$1\" = \"inspect\" ] && [ \"$4\" = \"jj-cc-multiregion-gcs-emulator\" ]; then echo \"false\"; exit 0; fi\necho \"true\"\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" = \"inspect\" ] && [ \"$4\" = \"jj-server-multiregion-gcs-emulator\" ]; then echo \"false\"; exit 0; fi\necho \"true\"\nexit 0\n",
     );
     let started = Instant::now();
     let err = rt
@@ -1206,7 +1207,8 @@ fn ensure_podman_spanner_pod_ready_fails_fast_when_dependency_exits() {
         .unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(
-        err.to_string().contains("jj-cc-multiregion-gcs-emulator"),
+        err.to_string()
+            .contains("jj-server-multiregion-gcs-emulator"),
         "unexpected err: {err}"
     );
 }
@@ -1229,7 +1231,7 @@ fn ensure_podman_spanner_pod_ready_times_out_with_diagnostics_and_propagates_sta
         r#"#!/bin/sh
 case "$1" in
   inspect)
-    if [ "$4" = "jj-cc-spanner-jj-cc-server" ]; then
+    if [ "$4" = "jj-server-spanner-jj-server" ]; then
       echo "false"
     else
       echo "true"
@@ -1256,13 +1258,13 @@ exit 1
         .unwrap_err();
     let msg = err.to_string();
     assert!(
-        msg.contains("jj-cc-spanner")
+        msg.contains("jj-server-spanner")
             && msg.contains("http://127.0.0.1:8080")
-            && msg.contains("jj-cc-spanner-jj-cc-server")
+            && msg.contains("jj-server-spanner-jj-server")
             && msg.contains("restarts: ")
             && !msg.contains("restarts: 0")
             && msg.contains("connection refused")
-            && msg.contains("logs jj-cc-spanner-jj-cc-server"),
+            && msg.contains("logs jj-server-spanner-jj-server"),
         "unexpected timeout diagnostics: {msg}"
     );
 
@@ -1273,7 +1275,7 @@ exit 1
         r#"#!/bin/sh
 case "$1" in
   inspect)
-    if [ "$4" = "jj-cc-spanner-jj-cc-server" ]; then echo "false"; else echo "true"; fi
+    if [ "$4" = "jj-server-spanner-jj-server" ]; then echo "false"; else echo "true"; fi
     exit 0
     ;;
   start)
@@ -1297,7 +1299,7 @@ exit 1
         .unwrap_err();
     assert!(
         err.to_string()
-            .contains("podman start jj-cc-spanner-jj-cc-server")
+            .contains("podman start jj-server-spanner-jj-server")
             && err.to_string().contains("unable to start container"),
         "unexpected start error: {err}"
     );
@@ -1325,7 +1327,7 @@ fn ensure_podman_spanner_pod_ready_handles_restart_policy_race_backoff_and_probe
             r#"#!/bin/sh
 case "$1" in
   inspect)
-    if [ "$4" = "jj-cc-spanner-jj-cc-server" ]; then
+    if [ "$4" = "jj-server-spanner-jj-server" ]; then
       cat "{st}"
     else
       echo "true"
@@ -1367,7 +1369,7 @@ exit 1
             r#"#!/bin/sh
 case "$1" in
   inspect)
-    if [ "$4" = "jj-cc-spanner-jj-cc-server" ]; then echo "false"; else echo "true"; fi
+    if [ "$4" = "jj-server-spanner-jj-server" ]; then echo "false"; else echo "true"; fi
     exit 0
     ;;
   start)

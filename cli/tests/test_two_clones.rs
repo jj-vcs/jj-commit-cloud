@@ -32,7 +32,7 @@ fn jj(server: &ServerGuard, dir: &Path) -> Command {
 
 fn init_clone(server: &ServerGuard, dir: &Path, workspace_name: &str, create: bool) {
     let mut args = vec![
-        "cc",
+        "server",
         "init",
         "--server",
         server.url(),

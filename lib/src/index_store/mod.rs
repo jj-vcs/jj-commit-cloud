@@ -16,9 +16,9 @@
 //! local revset index using per-operation incremental server watermarks.
 //!
 //! # Authority and Crash-Safety Ordering
-//! `CommitCloudIndexStore` wraps `jj_lib::default_index::DefaultIndexStore`. On
+//! `JjServerIndexStore` wraps `jj_lib::default_index::DefaultIndexStore`. On
 //! `get_index_at_op`, it reads the operation's `sync_token` and `commit_segment_id` from
-//! `.jj/repo/index/cc_sync_cursor.json` before loading the index (invalidating stale
+//! `.jj/repo/index/jj_server_sync_cursor.json` before loading the index (invalidating stale
 //! watermarks on rebuild, segment/version mismatch, or missing anchor), fetches and
 //! persists missing commits parents-first in bounded batches (`INDEX_SYNC_BATCH_SIZE`),
 //! and saves the op's watermark only after the final batch completes. `write_index`
@@ -28,7 +28,7 @@
 //! Commits written in sibling repositories sharing the same `project_id` (or imported
 //! from Git) become resolvable in local revsets (`jj log <id>`, `jj new <id>`) in
 //! O(delta commits) without advancing watermarks of other operations. Setting
-//! `commit-cloud.sync-project-commits = false` or `JJ_CC_SYNC_PROJECT_COMMITS=0` skips
+//! `jj-server.sync-project-commits = false` or `JJ_SERVER_SYNC_PROJECT_COMMITS=0` skips
 //! project-wide sync and indexes only view-reachable commits plus CLI commit ID hints.
 //!
 //! # Cross-Process and RPC Boundaries
@@ -62,14 +62,14 @@ use jj_lib::settings::UserSettings;
 use jj_lib::store::Store;
 use serde::{Deserialize, Serialize};
 
-use crate::cc_backend::CLIENT_BACKEND_CONCURRENCY;
-use crate::util::{CommitCloudConfig, connect_backend_client, run_on_tokio};
+use crate::backend::CLIENT_BACKEND_CONCURRENCY;
+use crate::util::{JjServerConfig, connect_backend_client, run_on_tokio};
 
 const LIST_COMMITS_PAGE_SIZE: u32 = 5_000;
 const MAX_LIST_COMMITS_PAGES: usize = 10_000;
 const INDEX_SYNC_BATCH_SIZE: usize = 1_000;
-const SYNC_CURSOR_FILENAME: &str = "cc_sync_cursor.json";
-const SYNC_CURSOR_LOCK_FILENAME: &str = "cc_sync_cursor.lock";
+const SYNC_CURSOR_FILENAME: &str = "jj_server_sync_cursor.json";
+const SYNC_CURSOR_LOCK_FILENAME: &str = "jj_server_sync_cursor.lock";
 const SYNC_CURSOR_SCHEMA_VERSION: u32 = 1;
 const MAX_OP_WATERMARKS: usize = 256;
 
@@ -93,16 +93,16 @@ impl std::error::Error for ListCommitsPageLimitError {}
 
 /// jj config key (boolean, default `true`) that syncs commits written by other
 /// repositories in the same project into the local index on every repository load.
-pub const SYNC_PROJECT_COMMITS_CONFIG_KEY: &str = "commit-cloud.sync-project-commits";
+pub const SYNC_PROJECT_COMMITS_CONFIG_KEY: &str = "jj-server.sync-project-commits";
 
 /// Environment variable (`0`/`false` disables, `1`/`true` enables) overriding the default
-/// project-wide commit sync when `commit-cloud.sync-project-commits` is unset in jj config.
-pub const SYNC_PROJECT_COMMITS_ENV: &str = "JJ_CC_SYNC_PROJECT_COMMITS";
+/// project-wide commit sync when `jj-server.sync-project-commits` is unset in jj config.
+pub const SYNC_PROJECT_COMMITS_ENV: &str = "JJ_SERVER_SYNC_PROJECT_COMMITS";
 
 static CLI_COMMIT_HINTS: Mutex<Vec<CommitId>> = Mutex::new(Vec::new());
 
 /// Records any full 40-character hexadecimal commit IDs appearing in process CLI arguments
-/// so `CommitCloudIndexStore` can fetch and index them on demand (`O(depth)`) when
+/// so `JjServerIndexStore` can fetch and index them on demand (`O(depth)`) when
 /// project-wide commit sync is disabled.
 pub fn register_cli_commit_hints<I, S>(args: I)
 where
@@ -118,7 +118,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    const HEX_LEN: usize = cc_common::COMMIT_ID_LENGTH * 2;
+    const HEX_LEN: usize = jj_server_common::COMMIT_ID_LENGTH * 2;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for arg in args.into_iter().skip(1) {
@@ -135,7 +135,7 @@ where
                 }
                 if i - start == HEX_LEN
                     && let Some(cid) = CommitId::try_from_hex(&s[start..i])
-                    && cid.as_bytes().len() == cc_common::COMMIT_ID_LENGTH
+                    && cid.as_bytes().len() == jj_server_common::COMMIT_ID_LENGTH
                     && seen.insert(cid.clone())
                 {
                     out.push(cid);
@@ -238,9 +238,9 @@ struct IndexSyncCursor {
 }
 
 #[derive(Debug)]
-pub struct CommitCloudIndexStore {
+pub struct JjServerIndexStore {
     inner: DefaultIndexStore,
-    config: CommitCloudConfig,
+    config: JjServerConfig,
     index_dir: PathBuf,
     sync_project_commits: bool,
     sync_batch_size: usize,
@@ -248,9 +248,9 @@ pub struct CommitCloudIndexStore {
     cursor_lock: Arc<Mutex<()>>,
 }
 
-impl CommitCloudIndexStore {
+impl JjServerIndexStore {
     pub fn name() -> &'static str {
-        "commit_cloud"
+        "jj_server"
     }
 
     pub fn init(
@@ -258,7 +258,7 @@ impl CommitCloudIndexStore {
         store_path: &Path,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let inner = DefaultIndexStore::init(store_path)?;
-        let config = CommitCloudConfig::load_from_store(store_path)?;
+        let config = JjServerConfig::load_from_store(store_path)?;
         let sync_project_commits = sync_project_commits_setting(settings)?;
         Ok(Self {
             inner,
@@ -276,7 +276,7 @@ impl CommitCloudIndexStore {
         store_path: &Path,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let inner = DefaultIndexStore::load(store_path);
-        let config = CommitCloudConfig::load_from_store(store_path)?;
+        let config = JjServerConfig::load_from_store(store_path)?;
         let sync_project_commits = sync_project_commits_setting(settings)?;
         Ok(Self {
             inner,
@@ -497,7 +497,7 @@ async fn validate_watermark(
 }
 
 #[async_trait(?Send)]
-impl IndexStore for CommitCloudIndexStore {
+impl IndexStore for JjServerIndexStore {
     fn name(&self) -> &str {
         Self::name()
     }
@@ -560,7 +560,7 @@ impl IndexStore for CommitCloudIndexStore {
         let (remote_commit_ids, new_sync_token) = match listed {
             Ok(listed) => listed,
             Err(err) => {
-                return keep_local_index_or_fail(index, err, "Commit Cloud project commit sync");
+                return keep_local_index_or_fail(index, err, "JJ Server project commit sync");
             }
         };
         let prev_anchor = if cursor_reset {
@@ -702,7 +702,7 @@ fn lock_cursor_file<'a>(
         }),
         Err(err) => {
             tracing::warn!(
-                "Failed to acquire Commit Cloud sync cursor lock ({err}); skipping cursor update"
+                "Failed to acquire JJ Server sync cursor lock ({err}); skipping cursor update"
             );
             None
         }
@@ -756,7 +756,7 @@ async fn list_project_commits_with_max_pages(
         loop {
             match client
                 .list_commits(tonic::Request::new(
-                    cc_common::backend::ListCommitsRequest {
+                    jj_server_common::backend::ListCommitsRequest {
                         project_id: project_id.clone(),
                         page_token: page_token.clone(),
                         page_size: LIST_COMMITS_PAGE_SIZE,
@@ -782,11 +782,11 @@ async fn list_project_commits_with_max_pages(
                         final_sync_token = res.sync_token;
                     }
                     for b in res.commit_ids {
-                        if b.len() != cc_common::COMMIT_ID_LENGTH {
+                        if b.len() != jj_server_common::COMMIT_ID_LENGTH {
                             return Err(format!(
                                 "ListCommits returned invalid commit_id length {} (expected {})",
                                 b.len(),
-                                cc_common::COMMIT_ID_LENGTH
+                                jj_server_common::COMMIT_ID_LENGTH
                             )
                             .into());
                         }
@@ -819,7 +819,7 @@ async fn list_project_commits_with_max_pages(
                     tracing::warn!(
                         project_id = %project_id,
                         error = %status,
-                        "Server rejected saved CommitCloudIndexStore sync_token; clearing cursor and falling back to full sync"
+                        "Server rejected saved JjServerIndexStore sync_token; clearing cursor and falling back to full sync"
                     );
                     let lock = Arc::clone(&cursor_lock);
                     let path = cursor_path.clone();
@@ -843,7 +843,7 @@ async fn list_project_commits_with_max_pages(
 }
 
 /// Indexes `commit_ids` and their ancestors that are missing from the index at `repo`'s
-/// operation, so they resolve in revsets when `commit-cloud.sync-project-commits` is off.
+/// operation, so they resolve in revsets when `jj-server.sync-project-commits` is off.
 /// Indexes of later operations build on this one, so the commits stay resolvable.
 pub async fn index_commits(repo: &ReadonlyRepo, commit_ids: &[CommitId]) -> IndexStoreResult<()> {
     let index = repo.readonly_index();
@@ -872,7 +872,7 @@ pub async fn index_commits(repo: &ReadonlyRepo, commit_ids: &[CommitId]) -> Inde
     Ok(())
 }
 
-impl CommitCloudIndexStore {
+impl JjServerIndexStore {
     #[allow(clippy::too_many_arguments)]
     async fn sync_missing_commits_in_batches(
         &self,
@@ -908,9 +908,9 @@ impl CommitCloudIndexStore {
                 Ok(fetched) => fetched,
                 Err(err) => {
                     let context = if persisted_any {
-                        "remaining Commit Cloud project commit sync batches"
+                        "remaining JJ Server project commit sync batches"
                     } else {
-                        "Commit Cloud project commit sync"
+                        "JJ Server project commit sync"
                     };
                     return keep_local_index_or_fail(index, err, context).map(|idx| (idx, false));
                 }
@@ -998,7 +998,7 @@ impl CommitCloudIndexStore {
                     return keep_local_index_or_fail(
                         index,
                         err.into(),
-                        "Commit Cloud hinted commit indexing",
+                        "JJ Server hinted commit indexing",
                     );
                 }
             }
@@ -1017,7 +1017,7 @@ impl CommitCloudIndexStore {
         {
             Ok(fetched) => fetched,
             Err(err) => {
-                return keep_local_index_or_fail(index, err, "Commit Cloud hinted commit indexing");
+                return keep_local_index_or_fail(index, err, "JJ Server hinted commit indexing");
             }
         };
         let mut mut_index = index.start_modification();

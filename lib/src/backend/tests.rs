@@ -15,17 +15,17 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use cc_common::backend::backend_service_server::{BackendService, BackendServiceServer};
-use cc_common::backend::*;
-use cc_common::op_store::op_store_service_server::{OpStoreService, OpStoreServiceServer};
-use cc_common::op_store::{
+use jj_lib::backend::{Commit, Signature, Timestamp};
+use jj_server_common::backend::backend_service_server::{BackendService, BackendServiceServer};
+use jj_server_common::backend::*;
+use jj_server_common::op_store::op_store_service_server::{OpStoreService, OpStoreServiceServer};
+use jj_server_common::op_store::{
     GetOpHeadsRequest, GetOpHeadsResponse, PublishOperationRequest, PublishOperationResponse,
     ReadOperationRequest, ReadOperationResponse, ReadViewRequest, ReadViewResponse,
     ReconcileOpHeadsRequest, ReconcileOpHeadsResponse, ResolveOperationPrefixRequest,
     ResolveOperationPrefixResponse, UpdateOpHeadsRequest, UpdateOpHeadsResponse,
     WriteOperationRequest, WriteOperationResponse, WriteViewRequest, WriteViewResponse,
 };
-use jj_lib::backend::{Commit, Signature, Timestamp};
 use sha1::{Digest as _, Sha1};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -202,7 +202,7 @@ impl OpStoreService for ExistingRepoOpStore {
     ) -> Result<Response<GetOpHeadsResponse>, Status> {
         if req.into_inner().repo_id == self.existing_repo_id {
             Ok(Response::new(GetOpHeadsResponse {
-                op_head_ids: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                op_head_ids: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
             }))
         } else {
             Err(Status::not_found("repo not found"))
@@ -236,13 +236,15 @@ impl OpStoreService for ExistingRepoOpStore {
 
 fn make_base_commit() -> Commit {
     Commit {
-        parents: vec![CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES)],
+        parents: vec![CommitId::from_bytes(
+            &jj_server_common::ROOT_COMMIT_ID_BYTES,
+        )],
         predecessors: Vec::new(),
         root_tree: jj_lib::merge::Merge::resolved(TreeId::from_bytes(
-            &cc_common::EMPTY_TREE_ID_BYTES,
+            &jj_server_common::EMPTY_TREE_ID_BYTES,
         )),
         conflict_labels: jj_lib::merge::Merge::resolved(String::new()),
-        change_id: ChangeId::from_bytes(&[0x42; cc_common::CHANGE_ID_LENGTH]),
+        change_id: ChangeId::from_bytes(&[0x42; jj_server_common::CHANGE_ID_LENGTH]),
         description: "signed test commit".to_string(),
         author: Signature {
             name: "Alice".to_string(),
@@ -295,7 +297,7 @@ fn test_write_file_falls_back_to_unary_write_file_and_caches_preference() {
     .unwrap();
 
     let dir = tempfile::tempdir().unwrap();
-    let backend = CommitCloudBackend::init_in_project(
+    let backend = JjServerBackend::init_in_project(
         dir.path(),
         &url,
         None,
@@ -324,7 +326,7 @@ fn test_write_file_falls_back_to_unary_write_file_and_caches_preference() {
     // `init_in_project(create = false)` must verify project binding and fail closed on mismatch.
     let attach_bad = tempfile::tempdir().unwrap();
     assert!(
-        CommitCloudBackend::init_in_project(
+        JjServerBackend::init_in_project(
             attach_bad.path(),
             &url,
             None,
@@ -341,7 +343,7 @@ fn test_write_file_falls_back_to_unary_write_file_and_caches_preference() {
     );
 
     let attach_ok = tempfile::tempdir().unwrap();
-    let attached = CommitCloudBackend::init_in_project(
+    let attached = JjServerBackend::init_in_project(
         attach_ok.path(),
         &url,
         None,
@@ -358,7 +360,7 @@ fn test_write_file_falls_back_to_unary_write_file_and_caches_preference() {
 fn init_in_project_rejects_missing_or_blank_identifiers() {
     let dir = tempfile::tempdir().unwrap();
     assert!(
-        CommitCloudBackend::init_in_project(
+        JjServerBackend::init_in_project(
             dir.path(),
             "http://127.0.0.1:1",
             None,
@@ -370,7 +372,7 @@ fn init_in_project_rejects_missing_or_blank_identifiers() {
         "create = false without repo_id must fail"
     );
     assert!(
-        CommitCloudBackend::init_in_project(
+        JjServerBackend::init_in_project(
             dir.path(),
             "http://127.0.0.1:1",
             None,
@@ -382,7 +384,7 @@ fn init_in_project_rejects_missing_or_blank_identifiers() {
         "whitespace-only repo_id must fail"
     );
     assert!(
-        CommitCloudBackend::init_in_project(
+        JjServerBackend::init_in_project(
             dir.path(),
             "http://127.0.0.1:1",
             None,
@@ -427,7 +429,7 @@ fn apply_commit_signing_and_verified_commit_from_proto_roundtrip() {
 
     // Empty sig.sig rejected.
     let mut empty_sig = proto.clone();
-    empty_sig.secure_sig = Some(cc_common::backend::SecureSig {
+    empty_sig.secure_sig = Some(jj_server_common::backend::SecureSig {
         data: sig.data.clone(),
         sig: Vec::new(),
     });
@@ -459,7 +461,7 @@ fn apply_commit_signing_and_verified_commit_from_proto_roundtrip() {
     // Raw hand-formatted Git commit with multi-line `gpgsig` header also round-trips.
     let hand_raw = format!(
         "tree {}\nauthor Signer <signer@example.com> 1700000000 +0000\ncommitter Signer <signer@example.com> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n wsBcBAABCAAQ\n -----END PGP SIGNATURE-----\n\nsigned imported commit\n",
-        cc_common::EMPTY_TREE_ID_HEX
+        jj_server_common::EMPTY_TREE_ID_HEX
     );
     let (parsed_sig, parsed_data) =
         gix::objs::CommitRefIter::signature(hand_raw.as_bytes(), gix::hash::Kind::Sha1)
@@ -474,33 +476,33 @@ fn apply_commit_signing_and_verified_commit_from_proto_roundtrip() {
         .unwrap()
         .as_bytes(),
     );
-    let hand_proto = cc_common::backend::Commit {
+    let hand_proto = jj_server_common::backend::Commit {
         commit_id: hand_id.as_bytes().to_vec(),
         change_id: jj_lib::git_backend::synthetic_change_id_from_git_commit_id(&hand_id)
             .as_bytes()
             .to_vec(),
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "signed imported commit\n".to_string(),
-        author: Some(cc_common::backend::Signature {
+        author: Some(jj_server_common::backend::Signature {
             name: "Signer".to_string(),
             email: "signer@example.com".to_string(),
-            timestamp: Some(cc_common::backend::Timestamp {
+            timestamp: Some(jj_server_common::backend::Timestamp {
                 millis_since_epoch: 1_700_000_000_000,
                 tz_offset: 0,
             }),
         }),
-        committer: Some(cc_common::backend::Signature {
+        committer: Some(jj_server_common::backend::Signature {
             name: "Signer".to_string(),
             email: "signer@example.com".to_string(),
-            timestamp: Some(cc_common::backend::Timestamp {
+            timestamp: Some(jj_server_common::backend::Timestamp {
                 millis_since_epoch: 1_700_000_000_000,
                 tz_offset: 0,
             }),
         }),
         predecessors: Vec::new(),
         conflict_labels: Vec::new(),
-        secure_sig: Some(cc_common::backend::SecureSig {
+        secure_sig: Some(jj_server_common::backend::SecureSig {
             data: Vec::from(parsed_data.to_bstring()),
             sig: parsed_sig.as_ref().to_vec(),
         }),
@@ -569,14 +571,14 @@ fn verified_commit_from_proto_rejects_malformed_wire_payloads_without_panicking(
     let mut even_trees = proto.clone();
     even_trees
         .root_tree_id
-        .push(cc_common::EMPTY_TREE_ID_BYTES.to_vec());
+        .push(jj_server_common::EMPTY_TREE_ID_BYTES.to_vec());
     assert!(verified_commit_from_proto(&expected_id, even_trees).is_err());
 
     let mut short_tree = proto.clone();
     short_tree.root_tree_id = vec![
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
         vec![0xaa; 5],
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
     ];
     assert!(verified_commit_from_proto(&expected_id, short_tree.clone()).is_err());
     assert!(canonical_git_commit_bytes(&short_tree, None, true).is_err());
@@ -587,9 +589,9 @@ fn verified_commit_from_proto_rejects_malformed_wire_payloads_without_panicking(
 
     let mut newline_label = proto.clone();
     newline_label.root_tree_id = vec![
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
     ];
     newline_label.conflict_labels = vec!["a\nb".into(), "base".into(), "c".into()];
     assert!(verified_commit_from_proto(&expected_id, newline_label).is_err());
@@ -613,12 +615,12 @@ fn verified_commit_from_proto_rejects_malformed_wire_payloads_without_panicking(
 
 #[test]
 fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
-    let valid_file = |name: &str| cc_common::backend::TreeEntry {
+    let valid_file = |name: &str| jj_server_common::backend::TreeEntry {
         name: name.to_string(),
-        value: Some(cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::File(
-                cc_common::backend::File {
-                    id: vec![0xab; cc_common::FILE_ID_LENGTH],
+        value: Some(jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::File(
+                jj_server_common::backend::File {
+                    id: vec![0xab; jj_server_common::FILE_ID_LENGTH],
                     executable: false,
                     copy_id: Vec::new(),
                     size_bytes: None,
@@ -634,11 +636,11 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
         );
     }
 
-    let short_file = cc_common::backend::TreeEntry {
+    let short_file = jj_server_common::backend::TreeEntry {
         name: "f.txt".to_string(),
-        value: Some(cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::File(
-                cc_common::backend::File {
+        value: Some(jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::File(
+                jj_server_common::backend::File {
                     id: vec![0xab; 19],
                     executable: false,
                     copy_id: Vec::new(),
@@ -649,10 +651,10 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
     };
     assert!(tree_entry_from_proto(short_file).is_err());
 
-    let short_tree = cc_common::backend::TreeEntry {
+    let short_tree = jj_server_common::backend::TreeEntry {
         name: "dir".to_string(),
-        value: Some(cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::TreeId(vec![
+        value: Some(jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::TreeId(vec![
                 0xab;
                 10
             ])),
@@ -660,35 +662,32 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
     };
     assert!(tree_entry_from_proto(short_tree).is_err());
 
-    let short_symlink = cc_common::backend::TreeEntry {
+    let short_symlink = jj_server_common::backend::TreeEntry {
         name: "sym".to_string(),
-        value: Some(cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::SymlinkId(vec![
-                0xab;
-                19
-            ])),
+        value: Some(jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::SymlinkId(
+                vec![0xab; 19],
+            )),
         }),
     };
     assert!(tree_entry_from_proto(short_symlink).is_err());
 
-    let short_submodule = cc_common::backend::TreeEntry {
+    let short_submodule = jj_server_common::backend::TreeEntry {
         name: "sub".to_string(),
-        value: Some(cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::GitSubmoduleId(vec![
-                0xab;
-                19
-            ])),
+        value: Some(jj_server_common::backend::TreeValue {
+            value: Some(
+                jj_server_common::backend::tree_value::Value::GitSubmoduleId(vec![0xab; 19]),
+            ),
         }),
     };
     assert!(tree_entry_from_proto(short_submodule).is_err());
 
-    let conflict_entry = cc_common::backend::TreeEntry {
+    let conflict_entry = jj_server_common::backend::TreeEntry {
         name: "conflicted".to_string(),
-        value: Some(cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::ConflictId(vec![
-                0xab;
-                20
-            ])),
+        value: Some(jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::ConflictId(
+                vec![0xab; 20],
+            )),
         }),
     };
     let conflict_err =
@@ -698,12 +697,12 @@ fn tree_deserialization_rejects_invalid_names_lengths_and_duplicates() {
         "unexpected ConflictId error: {conflict_err}"
     );
 
-    let non_empty_copy_id = cc_common::backend::TreeEntry {
+    let non_empty_copy_id = jj_server_common::backend::TreeEntry {
         name: "copied.txt".to_string(),
-        value: Some(cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::File(
-                cc_common::backend::File {
-                    id: vec![0xab; cc_common::FILE_ID_LENGTH],
+        value: Some(jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::File(
+                jj_server_common::backend::File {
+                    id: vec![0xab; jj_server_common::FILE_ID_LENGTH],
                     executable: false,
                     copy_id: vec![0xcd; 4],
                     size_bytes: None,
@@ -728,12 +727,14 @@ fn tree_entry_proto_roundtrips_all_tree_value_variants() {
     let expected_entries = vec![
         (
             RepoPathComponentBuf::new("dir").unwrap(),
-            TreeValue::Tree(TreeId::from_bytes(&[0x11; cc_common::TREE_ID_LENGTH])),
+            TreeValue::Tree(TreeId::from_bytes(
+                &[0x11; jj_server_common::TREE_ID_LENGTH],
+            )),
         ),
         (
             RepoPathComponentBuf::new("exec.sh").unwrap(),
             TreeValue::File {
-                id: FileId::from_bytes(&[0x22; cc_common::FILE_ID_LENGTH]),
+                id: FileId::from_bytes(&[0x22; jj_server_common::FILE_ID_LENGTH]),
                 executable: true,
                 copy_id: CopyId::placeholder(),
             },
@@ -741,18 +742,22 @@ fn tree_entry_proto_roundtrips_all_tree_value_variants() {
         (
             RepoPathComponentBuf::new("file.txt").unwrap(),
             TreeValue::File {
-                id: FileId::from_bytes(&[0x33; cc_common::FILE_ID_LENGTH]),
+                id: FileId::from_bytes(&[0x33; jj_server_common::FILE_ID_LENGTH]),
                 executable: false,
                 copy_id: CopyId::placeholder(),
             },
         ),
         (
             RepoPathComponentBuf::new("link").unwrap(),
-            TreeValue::Symlink(SymlinkId::from_bytes(&[0x44; cc_common::SYMLINK_ID_LENGTH])),
+            TreeValue::Symlink(SymlinkId::from_bytes(
+                &[0x44; jj_server_common::SYMLINK_ID_LENGTH],
+            )),
         ),
         (
             RepoPathComponentBuf::new("submod").unwrap(),
-            TreeValue::GitSubmodule(CommitId::from_bytes(&[0x55; cc_common::COMMIT_ID_LENGTH])),
+            TreeValue::GitSubmodule(CommitId::from_bytes(
+                &[0x55; jj_server_common::COMMIT_ID_LENGTH],
+            )),
         ),
     ];
     let tree = Tree::from_sorted_entries(expected_entries.clone());
@@ -810,7 +815,7 @@ fn verified_commit_from_proto_binds_synthetic_change_id_and_validates_external_i
 
     // Mutating change_id away from the synthetic Git change ID is rejected.
     let mut wrong_change_id = proto.clone();
-    wrong_change_id.change_id = vec![0x99; cc_common::CHANGE_ID_LENGTH];
+    wrong_change_id.change_id = vec![0x99; jj_server_common::CHANGE_ID_LENGTH];
     assert!(verified_commit_from_proto(&expected_id, wrong_change_id).is_err());
 
     // External IDs validation: valid entries (including 65..=256 byte server-stamped
@@ -896,9 +901,9 @@ fn verified_commit_from_proto_binds_synthetic_change_id_and_validates_external_i
 fn verified_commit_from_proto_accepts_legacy_all_empty_conflict_labels_and_rejects_invalid() {
     let mut commit = make_base_commit();
     commit.root_tree = jj_lib::merge::Merge::from_vec(vec![
-        TreeId::from_bytes(&[0x11; cc_common::TREE_ID_LENGTH]),
-        TreeId::from_bytes(&[0x22; cc_common::TREE_ID_LENGTH]),
-        TreeId::from_bytes(&[0x33; cc_common::TREE_ID_LENGTH]),
+        TreeId::from_bytes(&[0x11; jj_server_common::TREE_ID_LENGTH]),
+        TreeId::from_bytes(&[0x22; jj_server_common::TREE_ID_LENGTH]),
+        TreeId::from_bytes(&[0x33; jj_server_common::TREE_ID_LENGTH]),
     ]);
     let mut proto = commit_to_proto(&commit);
     let canonical_bytes = canonical_git_commit_bytes(&proto, None, true).unwrap();
@@ -965,9 +970,9 @@ fn verified_commit_from_proto_handles_all_empty_raw_conflict_labels_header() {
     use gix::objs::WriteTo as _;
 
     let trees = [
-        vec![0x11; cc_common::TREE_ID_LENGTH],
-        vec![0x22; cc_common::TREE_ID_LENGTH],
-        vec![0x33; cc_common::TREE_ID_LENGTH],
+        vec![0x11; jj_server_common::TREE_ID_LENGTH],
+        vec![0x22; jj_server_common::TREE_ID_LENGTH],
+        vec![0x33; jj_server_common::TREE_ID_LENGTH],
     ];
     let trees_header = trees
         .iter()
@@ -1063,7 +1068,7 @@ enum ReadTreeMockMode {
     MismatchedTreeId,
     EmptyPageWithNextToken,
     ExceedEntryCap {
-        page_entries: Vec<cc_common::backend::TreeEntry>,
+        page_entries: Vec<jj_server_common::backend::TreeEntry>,
     },
 }
 
@@ -1134,7 +1139,7 @@ impl BackendService for MockTreeAndStreamBackend {
         let requested = req.into_inner();
         match &self.mode {
             ReadTreeMockMode::MismatchedTreeId => Ok(Response::new(ReadTreeResponse {
-                tree_id: vec![0x99; cc_common::TREE_ID_LENGTH],
+                tree_id: vec![0x99; jj_server_common::TREE_ID_LENGTH],
                 entries: Vec::new(),
                 next_page_token: String::new(),
             })),
@@ -1225,7 +1230,7 @@ fn spawn_mock_tree_server(svc: Arc<MockTreeAndStreamBackend>) -> String {
 
 #[test]
 fn test_read_tree_rejects_mismatched_tree_id_empty_page_and_entry_cap() {
-    let target_tree_id = TreeId::from_bytes(&[0x42; cc_common::TREE_ID_LENGTH]);
+    let target_tree_id = TreeId::from_bytes(&[0x42; jj_server_common::TREE_ID_LENGTH]);
 
     // Mismatched non-empty `resp.tree_id`.
     let mismatch_svc = Arc::new(MockTreeAndStreamBackend {
@@ -1235,7 +1240,7 @@ fn test_read_tree_rejects_mismatched_tree_id_empty_page_and_entry_cap() {
     });
     let mismatch_url = spawn_mock_tree_server(mismatch_svc);
     let dir1 = tempfile::tempdir().unwrap();
-    let b1 = CommitCloudBackend::init_in_project(
+    let b1 = JjServerBackend::init_in_project(
         dir1.path(),
         &mismatch_url,
         None,
@@ -1259,7 +1264,7 @@ fn test_read_tree_rejects_mismatched_tree_id_empty_page_and_entry_cap() {
     });
     let empty_page_url = spawn_mock_tree_server(empty_page_svc);
     let dir2 = tempfile::tempdir().unwrap();
-    let b2 = CommitCloudBackend::init_in_project(
+    let b2 = JjServerBackend::init_in_project(
         dir2.path(),
         &empty_page_url,
         None,
@@ -1276,12 +1281,12 @@ fn test_read_tree_rejects_mismatched_tree_id_empty_page_and_entry_cap() {
     );
 
     // Accumulated entry count cap (`> MAX_TREE_ENTRIES`).
-    let sample_entry = cc_common::backend::TreeEntry {
+    let sample_entry = jj_server_common::backend::TreeEntry {
         name: "a".to_string(),
-        value: Some(cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::File(
-                cc_common::backend::File {
-                    id: vec![0xab; cc_common::FILE_ID_LENGTH],
+        value: Some(jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::File(
+                jj_server_common::backend::File {
+                    id: vec![0xab; jj_server_common::FILE_ID_LENGTH],
                     executable: false,
                     copy_id: Vec::new(),
                     size_bytes: None,
@@ -1298,7 +1303,7 @@ fn test_read_tree_rejects_mismatched_tree_id_empty_page_and_entry_cap() {
     });
     let cap_url = spawn_mock_tree_server(Arc::clone(&cap_svc));
     let dir3 = tempfile::tempdir().unwrap();
-    let b3 = CommitCloudBackend::init_in_project(
+    let b3 = JjServerBackend::init_in_project(
         dir3.path(),
         &cap_url,
         None,
@@ -1329,7 +1334,7 @@ fn test_write_file_lazy_stream_handles_empty_exact_and_multi_chunk_payloads() {
     });
     let url = spawn_mock_tree_server(Arc::clone(&svc));
     let dir = tempfile::tempdir().unwrap();
-    let backend = CommitCloudBackend::init_in_project(
+    let backend = JjServerBackend::init_in_project(
         dir.path(),
         &url,
         None,
@@ -1352,7 +1357,7 @@ fn test_write_file_lazy_stream_handles_empty_exact_and_multi_chunk_payloads() {
         );
 
         // Exact 64 KiB boundary sends 1 frame with no trailing empty chunk.
-        let exact_len = cc_common::FILE_STREAM_CHUNK_SIZE;
+        let exact_len = jj_server_common::FILE_STREAM_CHUNK_SIZE;
         let mut exact = futures::io::Cursor::new(vec![0x5a; exact_len]);
         backend
             .write_file(RepoPath::root(), &mut exact)
@@ -1364,7 +1369,7 @@ fn test_write_file_lazy_stream_handles_empty_exact_and_multi_chunk_payloads() {
         );
 
         // Multi-chunk file streams 64 KiB + 64 KiB + 7 bytes lazily.
-        let multi_len = 2 * cc_common::FILE_STREAM_CHUNK_SIZE + 7;
+        let multi_len = 2 * jj_server_common::FILE_STREAM_CHUNK_SIZE + 7;
         let mut multi = futures::io::Cursor::new(vec![0x33; multi_len]);
         backend
             .write_file(RepoPath::root(), &mut multi)
@@ -1376,9 +1381,13 @@ fn test_write_file_lazy_stream_handles_empty_exact_and_multi_chunk_payloads() {
                 (
                     "proj-stream".to_string(),
                     Some(multi_len as u64),
-                    cc_common::FILE_STREAM_CHUNK_SIZE
+                    jj_server_common::FILE_STREAM_CHUNK_SIZE
                 ),
-                (String::new(), None, cc_common::FILE_STREAM_CHUNK_SIZE),
+                (
+                    String::new(),
+                    None,
+                    jj_server_common::FILE_STREAM_CHUNK_SIZE
+                ),
                 (String::new(), None, 7),
             ]
         );
@@ -1387,17 +1396,17 @@ fn test_write_file_lazy_stream_handles_empty_exact_and_multi_chunk_payloads() {
 
 #[test]
 fn commit_from_proto_strips_unverified_secure_sig() {
-    let proto = cc_common::backend::Commit {
-        commit_id: vec![1u8; cc_common::COMMIT_ID_LENGTH],
-        change_id: vec![2u8; cc_common::CHANGE_ID_LENGTH],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+    let proto = jj_server_common::backend::Commit {
+        commit_id: vec![1u8; jj_server_common::COMMIT_ID_LENGTH],
+        change_id: vec![2u8; jj_server_common::CHANGE_ID_LENGTH],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "signed".to_string(),
         author: None,
         committer: None,
         predecessors: Vec::new(),
         conflict_labels: Vec::new(),
-        secure_sig: Some(cc_common::backend::SecureSig {
+        secure_sig: Some(jj_server_common::backend::SecureSig {
             data: b"forged unsigned payload".to_vec(),
             sig: b"-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n".to_vec(),
         }),
@@ -1413,11 +1422,11 @@ fn commit_from_proto_strips_unverified_secure_sig() {
 
 #[test]
 fn commit_from_proto_rejects_malformed_inputs_without_panicking() {
-    let base = cc_common::backend::Commit {
-        commit_id: vec![1u8; cc_common::COMMIT_ID_LENGTH],
-        change_id: vec![2u8; cc_common::CHANGE_ID_LENGTH],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+    let base = jj_server_common::backend::Commit {
+        commit_id: vec![1u8; jj_server_common::COMMIT_ID_LENGTH],
+        change_id: vec![2u8; jj_server_common::CHANGE_ID_LENGTH],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "valid".to_string(),
         author: None,
         committer: None,
@@ -1436,15 +1445,15 @@ fn commit_from_proto_rejects_malformed_inputs_without_panicking() {
     let mut even_trees = base.clone();
     even_trees
         .root_tree_id
-        .push(cc_common::EMPTY_TREE_ID_BYTES.to_vec());
+        .push(jj_server_common::EMPTY_TREE_ID_BYTES.to_vec());
     assert!(commit_from_proto(even_trees).is_err());
 
     let mut bad_tree_len = base.clone();
-    bad_tree_len.root_tree_id = vec![vec![0u8; cc_common::TREE_ID_LENGTH - 1]];
+    bad_tree_len.root_tree_id = vec![vec![0u8; jj_server_common::TREE_ID_LENGTH - 1]];
     assert!(commit_from_proto(bad_tree_len).is_err());
 
     let mut bad_change_len = base.clone();
-    bad_change_len.change_id = vec![0u8; cc_common::CHANGE_ID_LENGTH - 1];
+    bad_change_len.change_id = vec![0u8; jj_server_common::CHANGE_ID_LENGTH - 1];
     assert!(commit_from_proto(bad_change_len).is_err());
 
     let mut bad_parent_len = base.clone();
@@ -1457,9 +1466,9 @@ fn commit_from_proto_rejects_malformed_inputs_without_panicking() {
 
     let mut even_labels = base.clone();
     even_labels.root_tree_id = vec![
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
     ];
     even_labels.conflict_labels = vec!["a".to_string(), "b".to_string()];
     assert!(commit_from_proto(even_labels).is_err());
@@ -1470,18 +1479,18 @@ fn commit_from_proto_rejects_malformed_inputs_without_panicking() {
 
     let mut newline_label = base.clone();
     newline_label.root_tree_id = vec![
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
     ];
     newline_label.conflict_labels = vec!["a\nb".to_string(), String::new(), "c".to_string()];
     assert!(commit_from_proto(newline_label).is_err());
 
     let mut legacy_empty_labels = base;
     legacy_empty_labels.root_tree_id = vec![
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-        cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
     ];
     legacy_empty_labels.conflict_labels = vec![String::new(); 3];
     let decoded = commit_from_proto(legacy_empty_labels).expect("all-empty labels normalize");
@@ -1490,12 +1499,12 @@ fn commit_from_proto_rejects_malformed_inputs_without_panicking() {
 
 #[test]
 fn tree_entry_from_proto_rejects_bad_lengths_and_non_empty_copy_id() {
-    let bad_file = cc_common::backend::TreeEntry {
+    let bad_file = jj_server_common::backend::TreeEntry {
         name: "a.txt".to_string(),
-        value: Some(cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::File(
-                cc_common::backend::File {
-                    id: vec![1u8; cc_common::FILE_ID_LENGTH - 1],
+        value: Some(jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::File(
+                jj_server_common::backend::File {
+                    id: vec![1u8; jj_server_common::FILE_ID_LENGTH - 1],
                     executable: false,
                     copy_id: Vec::new(),
                     size_bytes: None,
@@ -1505,12 +1514,12 @@ fn tree_entry_from_proto_rejects_bad_lengths_and_non_empty_copy_id() {
     };
     assert!(tree_entry_from_proto(bad_file).is_err());
 
-    let non_empty_copy = cc_common::backend::TreeEntry {
+    let non_empty_copy = jj_server_common::backend::TreeEntry {
         name: "b.txt".to_string(),
-        value: Some(cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::File(
-                cc_common::backend::File {
-                    id: vec![2u8; cc_common::FILE_ID_LENGTH],
+        value: Some(jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::File(
+                jj_server_common::backend::File {
+                    id: vec![2u8; jj_server_common::FILE_ID_LENGTH],
                     executable: false,
                     copy_id: vec![9u8; 16],
                     size_bytes: None,
@@ -1523,12 +1532,12 @@ fn tree_entry_from_proto_rejects_bad_lengths_and_non_empty_copy_id() {
         .to_string();
     assert!(err.contains("copy_id"), "unexpected error: {err}");
 
-    let valid_file = cc_common::backend::TreeEntry {
+    let valid_file = jj_server_common::backend::TreeEntry {
         name: "ok.txt".to_string(),
-        value: Some(cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::File(
-                cc_common::backend::File {
-                    id: vec![3u8; cc_common::FILE_ID_LENGTH],
+        value: Some(jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::File(
+                jj_server_common::backend::File {
+                    id: vec![3u8; jj_server_common::FILE_ID_LENGTH],
                     executable: true,
                     copy_id: Vec::new(),
                     size_bytes: Some(42),
@@ -1541,7 +1550,7 @@ fn tree_entry_from_proto_rejects_bad_lengths_and_non_empty_copy_id() {
     assert_eq!(
         val,
         jj_lib::backend::TreeValue::File {
-            id: FileId::from_bytes(&[3u8; cc_common::FILE_ID_LENGTH]),
+            id: FileId::from_bytes(&[3u8; jj_server_common::FILE_ID_LENGTH]),
             executable: true,
             copy_id: CopyId::placeholder(),
         }
@@ -1551,19 +1560,21 @@ fn tree_entry_from_proto_rejects_bad_lengths_and_non_empty_copy_id() {
 #[test]
 fn commit_to_proto_normalizes_unlabeled_conflict_labels_to_empty() {
     let mut commit = jj_lib::backend::Commit {
-        parents: vec![CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES)],
+        parents: vec![CommitId::from_bytes(
+            &jj_server_common::ROOT_COMMIT_ID_BYTES,
+        )],
         predecessors: Vec::new(),
         root_tree: jj_lib::merge::Merge::from_vec(vec![
-            TreeId::from_bytes(&[1u8; cc_common::TREE_ID_LENGTH]),
-            TreeId::from_bytes(&[2u8; cc_common::TREE_ID_LENGTH]),
-            TreeId::from_bytes(&[3u8; cc_common::TREE_ID_LENGTH]),
+            TreeId::from_bytes(&[1u8; jj_server_common::TREE_ID_LENGTH]),
+            TreeId::from_bytes(&[2u8; jj_server_common::TREE_ID_LENGTH]),
+            TreeId::from_bytes(&[3u8; jj_server_common::TREE_ID_LENGTH]),
         ]),
         conflict_labels: jj_lib::merge::Merge::from_vec(vec![
             String::new(),
             String::new(),
             String::new(),
         ]),
-        change_id: ChangeId::from_bytes(&[4u8; cc_common::CHANGE_ID_LENGTH]),
+        change_id: ChangeId::from_bytes(&[4u8; jj_server_common::CHANGE_ID_LENGTH]),
         description: "unlabeled conflict".to_string(),
         author: jj_lib::backend::Signature {
             name: "Test".to_string(),
@@ -1620,8 +1631,8 @@ fn test_read_file_mid_stream_not_found_maps_to_object_not_found() {
         }
         async fn delete_repository(
             &self,
-            _: Request<cc_common::backend::DeleteRepositoryRequest>,
-        ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+            _: Request<jj_server_common::backend::DeleteRepositoryRequest>,
+        ) -> Result<Response<jj_server_common::backend::DeleteRepositoryResponse>, Status> {
             unimpl()
         }
         async fn read_commit(
@@ -1721,7 +1732,7 @@ fn test_read_file_mid_stream_not_found_maps_to_object_not_found() {
     .unwrap();
 
     let dir = tempfile::tempdir().unwrap();
-    let backend = CommitCloudBackend::init_in_project(
+    let backend = JjServerBackend::init_in_project(
         dir.path(),
         &url,
         None,
@@ -1730,7 +1741,7 @@ fn test_read_file_mid_stream_not_found_maps_to_object_not_found() {
         true,
     )
     .unwrap();
-    let missing_id = FileId::from_bytes(&[0xab; cc_common::FILE_ID_LENGTH]);
+    let missing_id = FileId::from_bytes(&[0xab; jj_server_common::FILE_ID_LENGTH]);
     let err = futures::executor::block_on(backend.read_file(RepoPath::root(), &missing_id))
         .err()
         .expect("mid-stream NOT_FOUND must fail");
@@ -1748,7 +1759,7 @@ struct IntegrityMockBackend {
     file_chunks: Vec<Vec<u8>>,
     file_chunks_yielded: Arc<AtomicUsize>,
     symlink_target: String,
-    tree_entries: Vec<cc_common::backend::TreeEntry>,
+    tree_entries: Vec<jj_server_common::backend::TreeEntry>,
 }
 
 #[tonic::async_trait]
@@ -1771,8 +1782,8 @@ impl BackendService for IntegrityMockBackend {
     }
     async fn delete_repository(
         &self,
-        _: Request<cc_common::backend::DeleteRepositoryRequest>,
-    ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+        _: Request<jj_server_common::backend::DeleteRepositoryRequest>,
+    ) -> Result<Response<jj_server_common::backend::DeleteRepositoryResponse>, Status> {
         unimpl()
     }
     async fn read_commit(
@@ -1895,7 +1906,7 @@ fn test_read_file_rejects_oversized_stream_and_digest_mismatch() {
         symlink_target: String::new(),
         tree_entries: Vec::new(),
     });
-    let backend = CommitCloudBackend::from_config(CommitCloudConfig {
+    let backend = JjServerBackend::from_config(JjServerConfig {
         server_url: url,
         repo_id: "repo-file-check".to_string(),
         project_id: Some("proj-file-check".to_string()),
@@ -1903,7 +1914,7 @@ fn test_read_file_rejects_oversized_stream_and_digest_mismatch() {
 
     let payload = b"0123456789abcdefghij";
     let valid_id = FileId::from_bytes(&git_blob_sha1(payload));
-    let wrong_id = FileId::from_bytes(&[0xde; cc_common::FILE_ID_LENGTH]);
+    let wrong_id = FileId::from_bytes(&[0xde; jj_server_common::FILE_ID_LENGTH]);
 
     futures::executor::block_on(async {
         // Oversized stream rejected before buffering past limit.
@@ -1968,7 +1979,7 @@ fn test_write_file_rejects_oversized_input_before_rpc() {
     })
     .unwrap();
 
-    let backend = CommitCloudBackend::from_config(CommitCloudConfig {
+    let backend = JjServerBackend::from_config(JjServerConfig {
         server_url: url,
         repo_id: "repo-write-cap".to_string(),
         project_id: Some("proj-write-cap".to_string()),
@@ -1991,12 +2002,12 @@ fn test_write_file_rejects_oversized_input_before_rpc() {
 
         // Multi-chunk input exceeding max_bytes stops before buffering past the cap.
         let mut oversized_multi =
-            futures::io::Cursor::new(vec![b'y'; cc_common::FILE_STREAM_CHUNK_SIZE + 1]);
+            futures::io::Cursor::new(vec![b'y'; jj_server_common::FILE_STREAM_CHUNK_SIZE + 1]);
         let multi_err = backend
             .write_file_streaming_with_max_bytes(
                 RepoPath::root(),
                 &mut oversized_multi,
-                cc_common::FILE_STREAM_CHUNK_SIZE,
+                jj_server_common::FILE_STREAM_CHUNK_SIZE,
             )
             .await
             .expect_err("multi-chunk upload exceeding max_bytes must fail");
@@ -2032,13 +2043,13 @@ fn test_read_symlink_rejects_digest_mismatch_and_embedded_nul() {
         symlink_target: valid_target.to_string(),
         tree_entries: Vec::new(),
     });
-    let valid_backend = CommitCloudBackend::from_config(CommitCloudConfig {
+    let valid_backend = JjServerBackend::from_config(JjServerConfig {
         server_url: valid_url,
         repo_id: "repo-sym".to_string(),
         project_id: Some("proj-sym".to_string()),
     });
     let valid_id = SymlinkId::from_bytes(&git_blob_sha1(valid_target.as_bytes()));
-    let wrong_id = SymlinkId::from_bytes(&[0xef; cc_common::SYMLINK_ID_LENGTH]);
+    let wrong_id = SymlinkId::from_bytes(&[0xef; jj_server_common::SYMLINK_ID_LENGTH]);
 
     futures::executor::block_on(async {
         assert_eq!(
@@ -2068,7 +2079,7 @@ fn test_read_symlink_rejects_digest_mismatch_and_embedded_nul() {
         symlink_target: nul_target.to_string(),
         tree_entries: Vec::new(),
     });
-    let nul_backend = CommitCloudBackend::from_config(CommitCloudConfig {
+    let nul_backend = JjServerBackend::from_config(JjServerConfig {
         server_url: nul_url,
         repo_id: "repo-sym-nul".to_string(),
         project_id: Some("proj-sym-nul".to_string()),
@@ -2090,25 +2101,25 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
     // Include directory `foo` alongside file `foo-bar`: in Git tree sort order, `foo-bar`
     // (`'-' = 0x2d`) sorts BEFORE `foo/` (`'/' = 0x2f`), whereas `RepoPathComponent` byte
     // order sorts `foo` BEFORE `foo-bar`.
-    let dir_oid = [0x11u8; cc_common::TREE_ID_LENGTH];
-    let file_oid = [0x22u8; cc_common::FILE_ID_LENGTH];
-    let exec_oid = [0x33u8; cc_common::FILE_ID_LENGTH];
-    let link_oid = [0x44u8; cc_common::SYMLINK_ID_LENGTH];
+    let dir_oid = [0x11u8; jj_server_common::TREE_ID_LENGTH];
+    let file_oid = [0x22u8; jj_server_common::FILE_ID_LENGTH];
+    let exec_oid = [0x33u8; jj_server_common::FILE_ID_LENGTH];
+    let link_oid = [0x44u8; jj_server_common::SYMLINK_ID_LENGTH];
 
     let proto_entries = vec![
-        cc_common::backend::TreeEntry {
+        jj_server_common::backend::TreeEntry {
             name: "foo".to_string(),
-            value: Some(cc_common::backend::TreeValue {
-                value: Some(cc_common::backend::tree_value::Value::TreeId(
+            value: Some(jj_server_common::backend::TreeValue {
+                value: Some(jj_server_common::backend::tree_value::Value::TreeId(
                     dir_oid.to_vec(),
                 )),
             }),
         },
-        cc_common::backend::TreeEntry {
+        jj_server_common::backend::TreeEntry {
             name: "foo-bar".to_string(),
-            value: Some(cc_common::backend::TreeValue {
-                value: Some(cc_common::backend::tree_value::Value::File(
-                    cc_common::backend::File {
+            value: Some(jj_server_common::backend::TreeValue {
+                value: Some(jj_server_common::backend::tree_value::Value::File(
+                    jj_server_common::backend::File {
                         id: file_oid.to_vec(),
                         executable: false,
                         copy_id: Vec::new(),
@@ -2117,11 +2128,11 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
                 )),
             }),
         },
-        cc_common::backend::TreeEntry {
+        jj_server_common::backend::TreeEntry {
             name: "run.sh".to_string(),
-            value: Some(cc_common::backend::TreeValue {
-                value: Some(cc_common::backend::tree_value::Value::File(
-                    cc_common::backend::File {
+            value: Some(jj_server_common::backend::TreeValue {
+                value: Some(jj_server_common::backend::tree_value::Value::File(
+                    jj_server_common::backend::File {
                         id: exec_oid.to_vec(),
                         executable: true,
                         copy_id: Vec::new(),
@@ -2130,10 +2141,10 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
                 )),
             }),
         },
-        cc_common::backend::TreeEntry {
+        jj_server_common::backend::TreeEntry {
             name: "sym".to_string(),
-            value: Some(cc_common::backend::TreeValue {
-                value: Some(cc_common::backend::tree_value::Value::SymlinkId(
+            value: Some(jj_server_common::backend::TreeValue {
+                value: Some(jj_server_common::backend::tree_value::Value::SymlinkId(
                     link_oid.to_vec(),
                 )),
             }),
@@ -2156,7 +2167,7 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
     hasher.update(format!("tree {}\0", raw_tree.len()).as_bytes());
     hasher.update(&raw_tree);
     let expected_tree_id = TreeId::from_bytes(&hasher.finalize());
-    let wrong_tree_id = TreeId::from_bytes(&[0xaa; cc_common::TREE_ID_LENGTH]);
+    let wrong_tree_id = TreeId::from_bytes(&[0xaa; jj_server_common::TREE_ID_LENGTH]);
 
     let url = spawn_integrity_mock_backend(IntegrityMockBackend {
         file_chunks: Vec::new(),
@@ -2164,7 +2175,7 @@ fn test_read_tree_verifies_canonical_git_tree_digest_and_preserves_jj_order() {
         symlink_target: String::new(),
         tree_entries: proto_entries,
     });
-    let backend = CommitCloudBackend::from_config(CommitCloudConfig {
+    let backend = JjServerBackend::from_config(JjServerConfig {
         server_url: url,
         repo_id: "repo-tree-check".to_string(),
         project_id: Some("proj-tree-check".to_string()),
@@ -2226,8 +2237,8 @@ fn test_file_and_symlink_rpcs_populate_canonical_path() {
         }
         async fn delete_repository(
             &self,
-            _: Request<cc_common::backend::DeleteRepositoryRequest>,
-        ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+            _: Request<jj_server_common::backend::DeleteRepositoryRequest>,
+        ) -> Result<Response<jj_server_common::backend::DeleteRepositoryResponse>, Status> {
             unimpl()
         }
         async fn read_commit(
@@ -2382,7 +2393,7 @@ fn test_file_and_symlink_rpcs_populate_canonical_path() {
     })
     .unwrap();
 
-    let backend = CommitCloudBackend::from_config(CommitCloudConfig {
+    let backend = JjServerBackend::from_config(JjServerConfig {
         server_url: url,
         repo_id: "repo-paths".to_string(),
         project_id: Some("proj-paths".to_string()),
@@ -2394,7 +2405,7 @@ fn test_file_and_symlink_rpcs_populate_canonical_path() {
 
     futures::executor::block_on(async {
         // Multi-chunk streaming upload: first chunk carries path, subsequent chunks send "".
-        let big_payload = vec![b'x'; cc_common::FILE_STREAM_CHUNK_SIZE + 17];
+        let big_payload = vec![b'x'; jj_server_common::FILE_STREAM_CHUNK_SIZE + 17];
         let mut cursor = futures::io::Cursor::new(big_payload.clone());
         let streamed_id = backend
             .write_file(streamed_path, &mut cursor)
@@ -2460,28 +2471,31 @@ fn optional_repo_path_hint_preserves_valid_and_omits_invalid_paths() {
         );
     }
 
-    let exact_ascii = "a".repeat(cc_common::MAX_REPO_PATH_BYTES);
-    assert_eq!(exact_ascii.len(), cc_common::MAX_REPO_PATH_BYTES);
+    let exact_ascii = "a".repeat(jj_server_common::MAX_REPO_PATH_BYTES);
+    assert_eq!(exact_ascii.len(), jj_server_common::MAX_REPO_PATH_BYTES);
     assert_eq!(
         optional_repo_path_hint(RepoPath::from_internal_string(&exact_ascii).unwrap()),
         exact_ascii
     );
 
-    let exact_utf8 = "é".repeat(cc_common::MAX_REPO_PATH_BYTES / 2);
-    assert_eq!(exact_utf8.len(), cc_common::MAX_REPO_PATH_BYTES);
+    let exact_utf8 = "é".repeat(jj_server_common::MAX_REPO_PATH_BYTES / 2);
+    assert_eq!(exact_utf8.len(), jj_server_common::MAX_REPO_PATH_BYTES);
     assert_eq!(
         optional_repo_path_hint(RepoPath::from_internal_string(&exact_utf8).unwrap()),
         exact_utf8
     );
 
-    let oversized_ascii = "a".repeat(cc_common::MAX_REPO_PATH_BYTES + 1);
+    let oversized_ascii = "a".repeat(jj_server_common::MAX_REPO_PATH_BYTES + 1);
     assert_eq!(
         optional_repo_path_hint(RepoPath::from_internal_string(&oversized_ascii).unwrap()),
         ""
     );
 
-    let oversized_utf8 = format!("{}a", "é".repeat(cc_common::MAX_REPO_PATH_BYTES / 2));
-    assert_eq!(oversized_utf8.len(), cc_common::MAX_REPO_PATH_BYTES + 1);
+    let oversized_utf8 = format!("{}a", "é".repeat(jj_server_common::MAX_REPO_PATH_BYTES / 2));
+    assert_eq!(
+        oversized_utf8.len(),
+        jj_server_common::MAX_REPO_PATH_BYTES + 1
+    );
     assert_eq!(
         optional_repo_path_hint(RepoPath::from_internal_string(&oversized_utf8).unwrap()),
         ""
@@ -2522,7 +2536,7 @@ fn test_backend_rpcs_omit_oversized_advisory_path_hint() {
     }
 
     fn check_optional_path(path: &str) -> Result<(), Status> {
-        cc_common::validate_optional_repo_path(path).map_err(Status::invalid_argument)
+        jj_server_common::validate_optional_repo_path(path).map_err(Status::invalid_argument)
     }
 
     struct ValidatingPathBackend {
@@ -2532,7 +2546,7 @@ fn test_backend_rpcs_omit_oversized_advisory_path_hint() {
         symlinks: Arc<std::sync::Mutex<std::collections::HashMap<Vec<u8>, String>>>,
         trees: Arc<
             std::sync::Mutex<
-                std::collections::HashMap<Vec<u8>, Vec<cc_common::backend::TreeEntry>>,
+                std::collections::HashMap<Vec<u8>, Vec<jj_server_common::backend::TreeEntry>>,
             >,
         >,
     }
@@ -2739,7 +2753,7 @@ fn test_backend_rpcs_omit_oversized_advisory_path_hint() {
     })
     .unwrap();
 
-    let backend = CommitCloudBackend::from_config(CommitCloudConfig {
+    let backend = JjServerBackend::from_config(JjServerConfig {
         server_url: url,
         repo_id: "repo-paths".to_string(),
         project_id: Some("proj-paths".to_string()),
@@ -2747,7 +2761,7 @@ fn test_backend_rpcs_omit_oversized_advisory_path_hint() {
 
     let valid_tree_path = RepoPath::from_internal_string("src/sub").unwrap();
     let deep_oversized_str = format!("{}/leaf.txt", vec!["segment"; 520].join("/"));
-    assert!(deep_oversized_str.len() > cc_common::MAX_REPO_PATH_BYTES);
+    assert!(deep_oversized_str.len() > jj_server_common::MAX_REPO_PATH_BYTES);
     let oversized_path = RepoPath::from_internal_string(&deep_oversized_str).unwrap();
     let dotdot_path = RepoPath::from_internal_string("a/../b").unwrap();
 

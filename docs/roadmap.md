@@ -1,11 +1,11 @@
 # Roadmap
 
-jj-commit-cloud is under active development. The matrix below tracks what runs on main today, what is in progress, and what is planned. Status reflects current code and design documents without target dates.
+JJ Server is under active development. The matrix below tracks what runs on main today, what is in progress, and what is planned. Status reflects current code and design documents without target dates.
 
 Status labels:
 
 * **Available:** Implemented on main today.
-* **In progress:** Changes currently being prepared or reviewed.
+* **In progress:** Changes being prepared or reviewed.
 * **Planned:** Designed or directional work not yet implemented.
 
 ## Feature Matrix
@@ -17,15 +17,15 @@ Status labels:
 | [PostgreSQL write-path performance](#postgresql-write-path-performance) | In progress | Prepared statements, single-statement writes, and a shared project advisory lock during repository registration |
 | [Synchronous request batching](#synchronous-request-batching) | In progress | Batched WriteFiles and BatchWrite RPCs between the CLI, daemon, and server |
 | [Storage lifecycle, quotas, and large-scale tree formats](#storage-lifecycle-quotas-and-large-scale-tree-formats) | Planned | Pre-allocation quotas, soft delete, reachability GC, obliteration, tree deltas, and chunked trees |
-| [Unified jj CLI and mountless direct mode](#unified-jj-cli-and-mountless-direct-mode) | Available | Custom jj binary with `jj cc` commands and direct HTTP/2 gRPC access without FUSE or a daemon |
+| [Unified jj CLI and mountless direct mode](#unified-jj-cli-and-mountless-direct-mode) | Available | Custom jj binary with `jj server` commands and direct HTTP/2 gRPC access without FUSE or a daemon |
 | [Local caching daemon](#local-caching-daemon) | Available | Per-user L1 memory and L2 disk read cache with background LRU eviction and caller isolation |
 | [Asynchronous daemon writes and push invalidations](#asynchronous-daemon-writes-and-push-invalidations) | Planned | Durable write outbox with background flushing and server-pushed operation-head invalidations |
-| [Server-side workspace actions API](#server-side-workspace-actions-api) | In progress | High-level cloudjj.v1 Workspaces and Admin services, ReadTree and ReadBlob, and commit-scoped read tokens |
-| [Standalone thin client](#standalone-thin-client) | In progress | Lightweight jj-cc-thin binary backed by server-side workspace actions |
+| [Server-side workspace actions API](#server-side-workspace-actions-api) | In progress | High-level jj_server.v1 Workspaces and Admin services, ReadTree and ReadBlob, and commit-scoped read tokens |
+| [Standalone thin client](#standalone-thin-client) | In progress | Lightweight jj-server-thin binary backed by server-side workspace actions |
 | [Virtual filesystems (jj-vfs)](#virtual-filesystems-jj-vfs) | Planned | Companion Linux FUSE virtual working copies with shared local blob caching |
 | [Edge blob caching](#edge-blob-caching) | Planned | HTTP edge caching for immutable blobs, distributed caches, and signed resumable uploads |
 | [Agent-safe CLI profile](#agent-safe-cli-profile) | Planned | Opt-in CLI profile with isolated config, disabled pagers and editors, and bounded output |
-| [Git import and export](#git-import-and-export) | Available | Lossless `jj cc import-git` and read-only `jj cc export-git` with SHA-1 parity |
+| [Git import and export](#git-import-and-export) | Available | Lossless `jj server import-git` and read-only `jj server export-git` with SHA-1 parity |
 | [Continuous Git bridge and SHA-256](#continuous-git-bridge-and-sha-256) | Planned | Continuous background Git sync, mirror export, and SHA-256 external-ID mapping |
 | [Authentication, provenance, and project isolation](#authentication-provenance-and-project-isolation) | Available | Bearer, OIDC JWKS, and Kubernetes TokenReview auth, first-writer provenance, and per-project blob isolation |
 | [Fine-grained ACLs, audit logs, and approval gates](#fine-grained-acls-audit-logs-and-approval-gates) | Planned | Non-versioned repository ACLs, path restrictions, scoped revision-pinned tokens, audit logs, and server policy gates |
@@ -36,11 +36,11 @@ Status labels:
 
 ### Multi-backend metadata and blob storage
 
-A single jj-cc-server binary compiles every storage driver with no Cargo feature flags and chooses drivers at runtime. Metadata runs on in-memory maps, WAL-mode SQLite, PostgreSQL 17 under explicit READ COMMITTED row locking, or native GoogleSQL [Cloud Spanner](https://cloud.google.com/spanner) (including Spanner Omni). File contents live in memory, on local disk, in S3-compatible object storage (such as Amazon S3, MinIO, or Cloudflare R2), or in [Cloud Storage](https://cloud.google.com/storage), with optional cross-region origin fallback when blob replication lags. Persistent blob drivers support native byte-range reads and bounded streaming upload spills. See [System Design](design.md) and [Data Model](data-model.md).
+A single jj-server binary compiles every storage driver with no Cargo feature flags and chooses drivers at runtime. Metadata runs on in-memory maps, WAL-mode SQLite, PostgreSQL 17 under explicit READ COMMITTED row locking, or native GoogleSQL [Cloud Spanner](https://cloud.google.com/spanner) (including Spanner Omni). File contents live in memory, on local disk, in S3-compatible object storage (such as Amazon S3, MinIO, or Cloudflare R2), or in [Cloud Storage](https://cloud.google.com/storage), with optional cross-region origin fallback when blob replication lags. Persistent blob drivers support native byte-range reads and bounded streaming upload spills. See [System Design](design.md) and [Data Model](data-model.md).
 
 ### Projects, repositories, and lock-free reconciliation
 
-Storage separates projects, repositories, and workspaces so one deployment can host unrelated codebases alongside shared pools of commits, trees, symlinks, and files. Concurrent writers append operation heads additively without client-side or repository-wide write locks, and jj-cc-server converges sibling heads in stateless compare-and-swap reconciliation using jj's 3-way view merge. Workspaces sync their checked-out commit, conflicted trees, and sparse patterns to the server, repository deletion removes repository state without touching shared project objects, and large fleets can disable project-wide commit sync when isolating repositories. See [Design Decisions](decisions/README.md).
+Storage separates projects, repositories, and workspaces so one deployment can host unrelated codebases alongside shared pools of commits, trees, symlinks, and files. Concurrent writers append operation heads without client-side or repository-wide write locks, and jj-server converges sibling heads in stateless compare-and-swap reconciliation using jj's 3-way view merge. Workspaces sync their checked-out commit, conflicted trees, and sparse patterns to the server, repository deletion removes repository state without touching shared project objects, and large fleets can disable project-wide commit sync when isolating repositories. See [Design Decisions](decisions/README.md).
 
 ### PostgreSQL write-path performance
 
@@ -48,35 +48,35 @@ Work on the PostgreSQL metadata store will replace ad-hoc queries on hot write p
 
 ### Synchronous request batching
 
-New WriteFiles and BatchWrite RPCs will connect the CLI, the local caching daemon, and jj-cc-server. Packing multiple small object writes into bounded batches will cut per-object network roundtrips during working-copy snapshots and imports while preserving write-before-publish ordering and per-batch byte caps.
+New WriteFiles and BatchWrite RPCs will connect the CLI, the local caching daemon, and jj-server. Packing multiple small object writes into bounded batches will cut per-object network roundtrips during working-copy snapshots and imports while preserving write-before-publish ordering and per-batch byte caps.
 
 ### Storage lifecycle, quotas, and large-scale tree formats
 
-Future storage work covers pre-allocation quotas, soft-delete holds before cleanup, reachability-based garbage collection, selective obliteration through physical blob indirection without rewriting immutable hashes, and moving views to project scope. Read and query scaling adds bounded ancestry lists, per-commit modified-path indexes, and opt-in bounded-staleness reads on immutable objects. For wide directories and large binaries, Commit Cloud's length-agile object keys and commit external-ID map prepare for one-hop pending-tree deltas, chunked or prolly-tree directory nodes, and content-defined chunking gated on telemetry.
+Future storage work covers pre-allocation quotas, soft-delete holds before cleanup, reachability-based garbage collection, selective obliteration through physical blob indirection without rewriting immutable hashes, and moving views to project scope. Read and query scaling adds bounded ancestry lists, per-commit modified-path indexes, and opt-in bounded-staleness reads on immutable objects. For wide directories and large binaries, JJ Server's length-agile object keys and commit external-ID map prepare for one-hop pending-tree deltas, chunked or prolly-tree directory nodes, and content-defined chunking gated on telemetry.
 
 ### Unified jj CLI and mountless direct mode
 
-The custom jj binary links unmodified upstream jj libraries through upstream storage and working-copy factories and adds the `jj cc` subcommand family (`jj cc init`, `jj cc clone`, `jj cc workspace`, `jj cc daemon`, `jj cc import-git`, `jj cc export-git`) while keeping ordinary local Git repositories working unchanged. Direct daemonless HTTP/2 gRPC mode is the default, allowing containers and hardened sandboxes without FUSE privileges or background daemons to hydrate and snapshot working copies against jj-cc-server.
+The custom jj binary links unmodified upstream jj libraries through upstream storage and working-copy factories and adds the `jj server` subcommand family (`jj server init`, `jj server clone`, `jj server workspace`, `jj server daemon`, `jj server import-git`, `jj server export-git`) while keeping ordinary local Git repositories working unchanged. Direct daemonless HTTP/2 gRPC mode is the default, allowing containers and hardened sandboxes without FUSE privileges or background daemons to hydrate and snapshot working copies against jj-server.
 
 ### Local caching daemon
 
-The optional per-user jj-cc-daemon caches immutable commits, trees, symlinks, files, views, and operations over a Unix domain socket on Linux and macOS, or authenticated loopback TCP on Windows. It pairs a byte-bounded L1 in-memory LRU with an optional L2 content-addressed disk cache under owner-only permissions, runs background LRU eviction under a disk quota, supports RAM-only mode, coalesces concurrent cold unary reads, and isolates cache entries by upstream server, scope, and verified caller identity.
+The optional per-user jj-server-daemon caches immutable commits, trees, symlinks, files, views, and operations over a Unix domain socket on Linux and macOS, or authenticated loopback TCP on Windows. It pairs a byte-bounded L1 in-memory LRU with an optional L2 content-addressed disk cache under owner-only permissions, runs background LRU eviction under a disk quota, supports RAM-only mode, coalesces concurrent cold unary reads, and isolates cache entries by upstream server, scope, and verified caller identity.
 
 ### Asynchronous daemon writes and push invalidations
 
-Today jj-cc-daemon forwards all writes synchronously to jj-cc-server. Once measured WAN write latency justifies the added complexity, a durable on-disk write outbox will flush objects in topological order in the background, enforce per-repository flush barriers before remote actions or exports, and fail closed on permanent errors. Server-pushed operation-head invalidations will keep warm caches current across machines.
+Today jj-server-daemon forwards writes inline, waiting for jj-server before returning. Once measured WAN write latency justifies the added complexity, a durable on-disk write outbox will flush objects in topological order in the background, enforce per-repository flush barriers before remote actions or exports, and fail closed on permanent errors. Server-pushed operation-head invalidations will keep warm caches current across machines.
 
 ### Server-side workspace actions API
 
-A new high-level cloudjj.v1 gRPC surface (Workspaces and Admin services) will add ReadTree and ReadBlob endpoints, commit-scoped read tokens, and per-project service-account allowlists. Running mutations and tree reads inside jj-cc-server will let cloud IDEs, automation, and thin clients inspect files and perform workspace operations without materializing a local checkout.
+A new high-level jj_server.v1 gRPC surface (Workspaces and Admin services) will add ReadTree and ReadBlob endpoints, commit-scoped read tokens, and per-project service-account allowlists. Running mutations and tree reads inside jj-server will let hosted IDEs, automation, and thin clients inspect files and perform workspace operations without materializing a local checkout.
 
 ### Standalone thin client
 
-The jj-cc-thin binary will provide a standalone thin client built on the server-side workspace actions API. It will serve lightweight environments that need access to cloud-hosted repositories and workspaces without shipping the full jj binary or keeping a local working copy.
+The jj-server-thin binary will provide a standalone thin client built on the server-side workspace actions API. It will serve lightweight environments that need access to remote repositories and workspaces without shipping the full jj binary or keeping a local working copy.
 
 ### Virtual filesystems (jj-vfs)
 
-The companion project [jj-vfs](https://github.com/jj-vcs/jj-vfs) is building on-demand virtual checkouts backed by Commit Cloud so large trees mount without downloading untouched files. On Linux, the planned FUSE transport uses the low-level inode API with background write flushing and can share a single-owner L2 blob cache with jj-cc-daemon. See the jj-vfs repository for platform support and virtual filesystem details.
+The companion project [jj-vfs](https://github.com/jj-vcs/jj-vfs) is building on-demand virtual checkouts backed by JJ Server so large trees mount without downloading untouched files. On Linux, the planned FUSE transport uses the low-level inode API with background write flushing and can share a single-owner L2 blob cache with jj-server-daemon. See the jj-vfs repository for platform support and virtual filesystem details.
 
 ### Edge blob caching
 
@@ -88,15 +88,15 @@ An opt-in agent-safe CLI profile (enabled by alias, flag, or environment variabl
 
 ### Git import and export
 
-`jj cc import-git` imports local or bare Git repositories in topological order, preserving 20-byte Git SHA-1 hashes, raw commit headers, symlinks, submodule gitlinks, and branch bookmarks. `jj cc export-git` runs read-only against repository heads and reconstructs a standard Git repository that passes `git fsck --full`.
+`jj server import-git` imports local or bare Git repositories in topological order, preserving 20-byte Git SHA-1 hashes, raw commit headers, symlinks, submodule gitlinks, and branch bookmarks. `jj server export-git` runs read-only against repository heads and reconstructs a standard Git repository that passes `git fsck --full`.
 
 ### Continuous Git bridge and SHA-256
 
-Background Git indexers and mirror sync will keep Commit Cloud synchronized with external Git hosts in near-real time rather than relying on manual CLI imports and exports. Commit Cloud's length-agile storage keys and commit external-ID map also prepare for Git SHA-256 support alongside derived Git hash mapping on export.
+Background Git indexers and mirror sync will synchronize JJ Server with external Git hosts in near-real time, replacing manual CLI imports and exports. JJ Server's length-agile storage keys and commit external-ID map also prepare for Git SHA-256 support alongside derived Git hash mapping on export.
 
 ### Authentication, provenance, and project isolation
 
-jj-cc-server supports constant-time static Bearer token rotation, async OIDC JWKS validation, and Kubernetes TokenReview with an optional ServiceAccount allowlist, plus optional actor-repository suffix enforcement. On commit writes, the server strips client-supplied provenance keys and stamps verified first-writer identity into commit external IDs without altering canonical Git hashes. Every object read verifies project ownership ahead of caching so unrelated projects never share visibility even when file bytes deduplicate in object storage.
+jj-server supports constant-time static Bearer token rotation, async OIDC JWKS validation, and Kubernetes TokenReview with an optional ServiceAccount allowlist, plus optional actor-repository suffix enforcement. On commit writes, the server strips client-supplied provenance keys and stamps verified first-writer identity into commit external IDs without altering canonical Git hashes. Every object read verifies project ownership ahead of caching so unrelated projects never share visibility even when file bytes deduplicate in object storage.
 
 ### Fine-grained ACLs, audit logs, and approval gates
 
@@ -108,4 +108,4 @@ The repository ships a multi-target Dockerfile (including a self-contained try c
 
 ### Companion services and agent context
 
-Core crates stay focused on version control storage and operations. Decoupled companion services will connect to Commit Cloud over read-only gRPC and keep their own state in separate databases, covering code review (pointing stable review IDs at immutable commit IDs in separate typed tables), build and web console services, and an optional context metadata plane (jj-meta) linking commits, changes, and operations to agent prompts, reasoning traces, and verification results without altering commit hashes.
+Core crates stay focused on version control storage and operations. Decoupled companion services will connect to JJ Server over read-only gRPC and keep their own state in separate databases, covering code review (pointing stable review IDs at immutable commit IDs in separate typed tables), build and web console services, and an optional context metadata plane (jj-meta) linking commits, changes, and operations to agent prompts, reasoning traces, and verification results without altering commit hashes.

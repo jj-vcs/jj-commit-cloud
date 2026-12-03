@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Commit protobuf encoding, canonical Git commit serialization, and signature
-//! verification for [`super::CommitCloudBackend`].
+//! verification for [`super::JjServerBackend`].
 //!
 //! # Authority and Crash-Safety Ordering
 //! `apply_commit_signing` formats the canonical unsigned Git commit payload before
@@ -31,18 +31,18 @@ use jj_lib::object_id::ObjectId;
 
 const EMPTY_STRING_PLACEHOLDER: &str = "JJ_EMPTY_STRING";
 
-fn signature_to_proto(sig: &Signature) -> cc_common::backend::Signature {
-    cc_common::backend::Signature {
+fn signature_to_proto(sig: &Signature) -> jj_server_common::backend::Signature {
+    jj_server_common::backend::Signature {
         name: sig.name.clone(),
         email: sig.email.clone(),
-        timestamp: Some(cc_common::backend::Timestamp {
+        timestamp: Some(jj_server_common::backend::Timestamp {
             millis_since_epoch: sig.timestamp.timestamp.0,
             tz_offset: sig.timestamp.tz_offset,
         }),
     }
 }
 
-fn signature_from_proto(proto: cc_common::backend::Signature) -> Signature {
+fn signature_from_proto(proto: jj_server_common::backend::Signature) -> Signature {
     let ts = proto.timestamp.unwrap_or_default();
     Signature {
         name: proto.name,
@@ -54,8 +54,8 @@ fn signature_from_proto(proto: cc_common::backend::Signature) -> Signature {
     }
 }
 
-pub fn commit_to_proto(commit: &Commit) -> cc_common::backend::Commit {
-    cc_common::backend::Commit {
+pub fn commit_to_proto(commit: &Commit) -> jj_server_common::backend::Commit {
+    jj_server_common::backend::Commit {
         commit_id: vec![],
         change_id: commit.change_id.to_bytes().to_vec(),
         parent_commit_ids: commit
@@ -84,7 +84,7 @@ pub fn commit_to_proto(commit: &Commit) -> cc_common::backend::Commit {
         secure_sig: commit
             .secure_sig
             .as_ref()
-            .map(|s| cc_common::backend::SecureSig {
+            .map(|s| jj_server_common::backend::SecureSig {
                 data: s.data.clone(),
                 sig: s.sig.clone(),
             }),
@@ -94,11 +94,11 @@ pub fn commit_to_proto(commit: &Commit) -> cc_common::backend::Commit {
 }
 
 pub(super) fn sha1_object_id(bytes: &[u8], field: &str) -> BackendResult<gix::hash::ObjectId> {
-    if bytes.len() != cc_common::COMMIT_ID_LENGTH {
+    if bytes.len() != jj_server_common::COMMIT_ID_LENGTH {
         return Err(BackendError::Other(
             format!(
                 "{field} must be {} bytes (got {} bytes)",
-                cc_common::COMMIT_ID_LENGTH,
+                jj_server_common::COMMIT_ID_LENGTH,
                 bytes.len()
             )
             .into(),
@@ -109,7 +109,7 @@ pub(super) fn sha1_object_id(bytes: &[u8], field: &str) -> BackendResult<gix::ha
 }
 
 pub(crate) fn canonical_git_commit_bytes(
-    proto: &cc_common::backend::Commit,
+    proto: &jj_server_common::backend::Commit,
     sig_override: Option<&[u8]>,
     include_change_id: bool,
 ) -> BackendResult<Vec<u8>> {
@@ -129,7 +129,7 @@ pub(crate) fn canonical_git_commit_bytes(
 
     let mut parents = Vec::with_capacity(proto.parent_commit_ids.len());
     for id in &proto.parent_commit_ids {
-        if id.as_slice() == cc_common::ROOT_COMMIT_ID_BYTES {
+        if id.as_slice() == jj_server_common::ROOT_COMMIT_ID_BYTES {
             continue;
         }
         parents.push(sha1_object_id(id.as_slice(), "parent_commit_ids")?);
@@ -188,7 +188,7 @@ pub(crate) fn canonical_git_commit_bytes(
     }
 
     let sig_to_git =
-        |s: Option<&cc_common::backend::Signature>| -> BackendResult<gix::actor::Signature> {
+        |s: Option<&jj_server_common::backend::Signature>| -> BackendResult<gix::actor::Signature> {
             let (name, email) = match s {
                 Some(sig) => (
                     if sig.name.is_empty() {
@@ -244,7 +244,7 @@ pub(crate) fn canonical_git_commit_bytes(
 }
 
 fn raw_signature_matches(
-    sig: Option<&cc_common::backend::Signature>,
+    sig: Option<&jj_server_common::backend::Signature>,
     raw: gix::actor::SignatureRef<'_>,
 ) -> bool {
     let text_matches = |structured: &str, raw: &gix::bstr::BStr| {
@@ -265,7 +265,7 @@ fn raw_signature_matches(
 }
 
 fn verify_raw_git_commit_matches_proto(
-    proto_commit: &cc_common::backend::Commit,
+    proto_commit: &jj_server_common::backend::Commit,
     parsed: &gix::objs::CommitRef<'_>,
     expected_id: &CommitId,
 ) -> BackendResult<()> {
@@ -274,7 +274,7 @@ fn verify_raw_git_commit_matches_proto(
             .root_tree_id
             .first()
             .map(Vec::as_slice)
-            .unwrap_or(&cc_common::EMPTY_TREE_ID_BYTES);
+            .unwrap_or(&jj_server_common::EMPTY_TREE_ID_BYTES);
         if parsed.tree().as_bytes() != expected_first_tree {
             return Err(BackendError::Other(
                 "ReadCommit raw_git_commit tree header does not match commit.root_tree_id".into(),
@@ -286,7 +286,7 @@ fn verify_raw_git_commit_matches_proto(
         .parent_commit_ids
         .iter()
         .map(Vec::as_slice)
-        .filter(|id| *id != cc_common::ROOT_COMMIT_ID_BYTES)
+        .filter(|id| *id != jj_server_common::ROOT_COMMIT_ID_BYTES)
         .collect();
     let raw_parents: Vec<gix::hash::ObjectId> = parsed.parents().collect();
     if raw_parents.len() != structured_parents.len()
@@ -326,7 +326,7 @@ fn verify_raw_git_commit_matches_proto(
         .extra_headers()
         .find("change-id")
         .and_then(jj_lib::hex_util::decode_reverse_hex)
-        .filter(|id| id.len() == cc_common::CHANGE_ID_LENGTH)
+        .filter(|id| id.len() == jj_server_common::CHANGE_ID_LENGTH)
         .unwrap_or_else(|| {
             jj_lib::git_backend::synthetic_change_id_from_git_commit_id(expected_id)
                 .as_bytes()
@@ -344,7 +344,7 @@ fn verify_raw_git_commit_matches_proto(
                 .split(|b| *b == b' ')
                 .map(|hex| {
                     jj_lib::hex_util::decode_hex(hex)
-                        .filter(|id| id.len() == cc_common::TREE_ID_LENGTH)
+                        .filter(|id| id.len() == jj_server_common::TREE_ID_LENGTH)
                 })
                 .collect::<Option<Vec<_>>>()
                 .filter(|ids| ids.len() > 1 && ids.len() % 2 == 1)
@@ -443,18 +443,18 @@ pub fn apply_commit_signing(
 fn validate_external_ids(
     external_ids: &std::collections::HashMap<String, Vec<u8>>,
 ) -> BackendResult<()> {
-    cc_common::validate_external_ids(external_ids)
+    jj_server_common::validate_external_ids(external_ids)
         .map_err(|msg| BackendError::Other(format!("ReadCommit {msg}").into()))
 }
 
 fn validate_commit_proto_structure(
-    proto_commit: &mut cc_common::backend::Commit,
+    proto_commit: &mut jj_server_common::backend::Commit,
 ) -> BackendResult<()> {
-    if proto_commit.change_id.len() != cc_common::CHANGE_ID_LENGTH {
+    if proto_commit.change_id.len() != jj_server_common::CHANGE_ID_LENGTH {
         return Err(BackendError::Other(
             format!(
                 "ReadCommit change_id must be {} bytes (got {} bytes)",
-                cc_common::CHANGE_ID_LENGTH,
+                jj_server_common::CHANGE_ID_LENGTH,
                 proto_commit.change_id.len()
             )
             .into(),
@@ -468,11 +468,11 @@ fn validate_commit_proto_structure(
         ));
     }
     for tid in &proto_commit.root_tree_id {
-        if tid.len() != cc_common::TREE_ID_LENGTH {
+        if tid.len() != jj_server_common::TREE_ID_LENGTH {
             return Err(BackendError::Other(
                 format!(
                     "ReadCommit root_tree_id entry must be {} bytes (got {} bytes)",
-                    cc_common::TREE_ID_LENGTH,
+                    jj_server_common::TREE_ID_LENGTH,
                     tid.len()
                 )
                 .into(),
@@ -502,11 +502,11 @@ fn validate_commit_proto_structure(
         proto_commit.conflict_labels.clear();
     }
     for pid in &proto_commit.parent_commit_ids {
-        if pid.len() != cc_common::COMMIT_ID_LENGTH {
+        if pid.len() != jj_server_common::COMMIT_ID_LENGTH {
             return Err(BackendError::Other(
                 format!(
                     "ReadCommit parent_commit_id must be {} bytes (got {} bytes)",
-                    cc_common::COMMIT_ID_LENGTH,
+                    jj_server_common::COMMIT_ID_LENGTH,
                     pid.len()
                 )
                 .into(),
@@ -514,11 +514,11 @@ fn validate_commit_proto_structure(
         }
     }
     for pred in &proto_commit.predecessors {
-        if pred.len() != cc_common::COMMIT_ID_LENGTH {
+        if pred.len() != jj_server_common::COMMIT_ID_LENGTH {
             return Err(BackendError::Other(
                 format!(
                     "ReadCommit predecessor must be {} bytes (got {} bytes)",
-                    cc_common::COMMIT_ID_LENGTH,
+                    jj_server_common::COMMIT_ID_LENGTH,
                     pred.len()
                 )
                 .into(),
@@ -530,7 +530,7 @@ fn validate_commit_proto_structure(
 
 pub(super) fn verified_commit_from_proto(
     expected_id: &CommitId,
-    mut proto_commit: cc_common::backend::Commit,
+    mut proto_commit: jj_server_common::backend::Commit,
 ) -> BackendResult<Commit> {
     if !proto_commit.commit_id.is_empty()
         && proto_commit.commit_id.as_slice() != expected_id.as_bytes()
@@ -545,7 +545,7 @@ pub(super) fn verified_commit_from_proto(
         ));
     }
     validate_commit_proto_structure(&mut proto_commit)?;
-    let is_root = expected_id.as_bytes() == cc_common::ROOT_COMMIT_ID_BYTES;
+    let is_root = expected_id.as_bytes() == jj_server_common::ROOT_COMMIT_ID_BYTES;
     if !is_root && proto_commit.parent_commit_ids.is_empty() {
         return Err(BackendError::Other(
             "ReadCommit non-root commit must have at least one parent".into(),
@@ -554,7 +554,7 @@ pub(super) fn verified_commit_from_proto(
     let has_root_parent = proto_commit
         .parent_commit_ids
         .iter()
-        .any(|pid| pid.as_slice() == cc_common::ROOT_COMMIT_ID_BYTES);
+        .any(|pid| pid.as_slice() == jj_server_common::ROOT_COMMIT_ID_BYTES);
     if has_root_parent && proto_commit.parent_commit_ids.len() > 1 {
         return Err(BackendError::Other(
             "ReadCommit ROOT_COMMIT_ID may only appear as the sole parent".into(),
@@ -685,7 +685,9 @@ pub(super) fn verified_commit_from_proto(
 /// Always clears `secure_sig` because `SecureSig.data` is not verified against canonical
 /// commit bytes here; callers that expose commit signatures must go through
 /// `verified_commit_from_proto`.
-pub fn commit_from_proto(mut proto_commit: cc_common::backend::Commit) -> BackendResult<Commit> {
+pub fn commit_from_proto(
+    mut proto_commit: jj_server_common::backend::Commit,
+) -> BackendResult<Commit> {
     validate_commit_proto_structure(&mut proto_commit)?;
     let author = signature_from_proto(proto_commit.author.unwrap_or_default());
     let committer = signature_from_proto(proto_commit.committer.unwrap_or_default());

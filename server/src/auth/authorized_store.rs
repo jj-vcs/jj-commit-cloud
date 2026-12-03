@@ -36,9 +36,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cc_common::backend::{Commit, TreeEntry};
-use cc_common::op_store::{Operation, ReconcileOpHeadsResponse, View};
-use cc_common::workspace::WorkspaceState;
+use jj_server_common::backend::{Commit, TreeEntry};
+use jj_server_common::op_store::{Operation, ReconcileOpHeadsResponse, View};
+use jj_server_common::workspace::WorkspaceState;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tonic::Status;
 use tracing::info;

@@ -37,7 +37,7 @@ async fn test_shared_project_deduplicates_commits_and_syncs_index_while_isolatin
     // Agent A creates a repository in project `monorepo-alpha`.
     jj_cmd(&server, db_dir.path())
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -53,7 +53,7 @@ async fn test_shared_project_deduplicates_commits_and_syncs_index_while_isolatin
     // project.
     jj_cmd(&server, db_dir.path())
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -68,7 +68,7 @@ async fn test_shared_project_deduplicates_commits_and_syncs_index_while_isolatin
     // A third workspace creates a repository in a separate `isolated-beta` project.
     jj_cmd(&server, db_dir.path())
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -97,7 +97,7 @@ async fn test_shared_project_deduplicates_commits_and_syncs_index_while_isolatin
     let commit_a = String::from_utf8(commit_a_out).unwrap().trim().to_string();
 
     // Agent B's default view (`jj log`) remains clean and independent (only its own working copy),
-    // yet `CommitCloudIndexStore` automatically indexes `commit_a` from the shared project pool so
+    // yet `JjServerIndexStore` automatically indexes `commit_a` from the shared project pool so
     // Agent B can inspect or branch directly off `commit_a` by commit ID.
     let b_default_log = jj_cmd(&server, &agent_b_dir)
         .args(["log", "--no-graph", "-T", "description"])
@@ -139,7 +139,7 @@ async fn test_opt_out_project_sync_skips_sibling_commits_and_resolves_explicit_c
 
     jj_cmd(&server, db_dir.path())
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -188,11 +188,11 @@ async fn test_opt_out_project_sync_skips_sibling_commits_and_resolves_explicit_c
     .to_string();
     let sibling_prefix = &sibling_cid[..12];
 
-    // Actor 1 initializes with `JJ_CC_SYNC_PROJECT_COMMITS=0` (no `--index-commit`).
+    // Actor 1 initializes with `JJ_SERVER_SYNC_PROJECT_COMMITS=0` (no `--index-commit`).
     jj_cmd(&server, db_dir.path())
-        .env("JJ_CC_SYNC_PROJECT_COMMITS", "0")
+        .env("JJ_SERVER_SYNC_PROJECT_COMMITS", "0")
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -207,7 +207,7 @@ async fn test_opt_out_project_sync_skips_sibling_commits_and_resolves_explicit_c
     // Sibling commit is NOT synced eagerly into the index when project sync is disabled
     // (12-hex prefix would resolve any indexed commit, even hidden ones).
     jj_cmd(&server, &actor_lazy_dir)
-        .env("JJ_CC_SYNC_PROJECT_COMMITS", "0")
+        .env("JJ_SERVER_SYNC_PROJECT_COMMITS", "0")
         .args(["log", "-r", sibling_prefix])
         .assert()
         .failure()
@@ -215,7 +215,7 @@ async fn test_opt_out_project_sync_skips_sibling_commits_and_resolves_explicit_c
 
     // Yet `jj new <base_cid>` lazily fetches and indexes full 40-hex `base_cid` on demand.
     jj_cmd(&server, &actor_lazy_dir)
-        .env("JJ_CC_SYNC_PROJECT_COMMITS", "0")
+        .env("JJ_SERVER_SYNC_PROJECT_COMMITS", "0")
         .args(["new", &base_cid, "-m", "actor work"])
         .assert()
         .success();
@@ -224,12 +224,12 @@ async fn test_opt_out_project_sync_skips_sibling_commits_and_resolves_explicit_c
         "fleet baseline\n"
     );
 
-    // Actor 2 initializes with `commit-cloud.sync-project-commits=false` and explicit `--index-commit`.
+    // Actor 2 initializes with `jj-server.sync-project-commits=false` and explicit `--index-commit`.
     jj_cmd(&server, db_dir.path())
         .args([
             "--config",
-            "commit-cloud.sync-project-commits=false",
-            "cc",
+            "jj-server.sync-project-commits=false",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -246,7 +246,7 @@ async fn test_opt_out_project_sync_skips_sibling_commits_and_resolves_explicit_c
     jj_cmd(&server, &actor_flag_dir)
         .args([
             "--config",
-            "commit-cloud.sync-project-commits=false",
+            "jj-server.sync-project-commits=false",
             "log",
             "--no-graph",
             "-r",
@@ -258,11 +258,11 @@ async fn test_opt_out_project_sync_skips_sibling_commits_and_resolves_explicit_c
         .success()
         .stdout(predicates::str::contains("unrelated sibling"));
 
-    // Failed `jj cc init` / `jj cc clone` cleans up partial `.jj` so retrying the same path works.
+    // Failed `jj server init` / `jj server clone` cleans up partial `.jj` so retrying the same path works.
     let retry_dir = db_dir.path().join("retry_ws");
     jj_cmd(&server, db_dir.path())
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             server.url(),
@@ -278,7 +278,7 @@ async fn test_opt_out_project_sync_skips_sibling_commits_and_resolves_explicit_c
 
     jj_cmd(&server, db_dir.path())
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -295,7 +295,7 @@ async fn test_opt_out_project_sync_skips_sibling_commits_and_resolves_explicit_c
 
     jj_cmd(&server, db_dir.path())
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),

@@ -15,7 +15,7 @@
 use std::fs;
 
 #[tokio::test]
-async fn test_cc_clone_checks_out_latest_and_historical_revisions() {
+async fn test_server_clone_checks_out_latest_and_historical_revisions() {
     let ws_a = testutils::TestWorkspace::init().await;
     let config_toml =
         fs::read_to_string(ws_a.repo_path().join(".jj/repo/store/config.toml")).unwrap();
@@ -49,7 +49,7 @@ async fn test_cc_clone_checks_out_latest_and_historical_revisions() {
         .assert()
         .success();
 
-    // Default `jj cc clone` materializes the latest head (v2) immediately on disk.
+    // Default `jj server clone` materializes the latest head (v2) immediately on disk.
     let clone_parent = tempfile::tempdir().unwrap();
     let clone_latest = clone_parent.path().join("clone-latest");
     ws_a.server()
@@ -57,7 +57,7 @@ async fn test_cc_clone_checks_out_latest_and_historical_revisions() {
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             ws_a.server_url(),
@@ -76,14 +76,14 @@ async fn test_cc_clone_checks_out_latest_and_historical_revisions() {
         two_mib.len()
     );
 
-    // `jj cc clone -r <v1>` checks out historical revision v1 directly on clone.
+    // `jj server clone -r <v1>` checks out historical revision v1 directly on clone.
     let clone_v1 = clone_parent.path().join("clone-v1");
     ws_a.server()
         .jj_cmd()
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             ws_a.server_url(),
@@ -101,7 +101,7 @@ async fn test_cc_clone_checks_out_latest_and_historical_revisions() {
     );
     assert!(!clone_v1.join("bundle.bin").exists());
 
-    // `jj cc clone -r nonexistent_rev` fails without panicking, removes the
+    // `jj server clone -r nonexistent_rev` fails without panicking, removes the
     // destination directory, and forgets the temporary workspace from the shared view.
     let clone_bad = clone_parent.path().join("clone-bad");
     let bad_out = ws_a
@@ -110,7 +110,7 @@ async fn test_cc_clone_checks_out_latest_and_historical_revisions() {
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             ws_a.server_url(),
@@ -148,7 +148,7 @@ async fn test_cc_clone_checks_out_latest_and_historical_revisions() {
 }
 
 #[tokio::test]
-async fn test_cc_clone_rejects_colliding_workspace_name_and_verifies_project_id() {
+async fn test_server_clone_rejects_colliding_workspace_name_and_verifies_project_id() {
     let ws_a = testutils::TestWorkspace::init().await;
     let config_toml =
         fs::read_to_string(ws_a.repo_path().join(".jj/repo/store/config.toml")).unwrap();
@@ -184,7 +184,7 @@ async fn test_cc_clone_rejects_colliding_workspace_name_and_verifies_project_id(
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             ws_a.server_url(),
@@ -225,7 +225,13 @@ async fn test_cc_clone_rejects_colliding_workspace_name_and_verifies_project_id(
     );
     let status_out = String::from_utf8(
         ws_a.jj_cmd()
-            .args(["cc", "workspace", "status", "--workspace-name", "default"])
+            .args([
+                "server",
+                "workspace",
+                "status",
+                "--workspace-name",
+                "default",
+            ])
             .assert()
             .success()
             .get_output()
@@ -245,7 +251,7 @@ async fn test_cc_clone_rejects_colliding_workspace_name_and_verifies_project_id(
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             ws_a.server_url(),
@@ -265,7 +271,7 @@ async fn test_cc_clone_rejects_colliding_workspace_name_and_verifies_project_id(
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             ws_a.server_url(),
@@ -311,7 +317,7 @@ async fn test_concurrent_clone_with_bad_revision_does_not_remove_sibling_workspa
             .env("JJ_USER", "CI Runner")
             .env("JJ_EMAIL", "ci@example.com")
             .args([
-                "cc",
+                "server",
                 "clone",
                 "--server",
                 ws_a.server_url(),
@@ -327,7 +333,7 @@ async fn test_concurrent_clone_with_bad_revision_does_not_remove_sibling_workspa
             .env("JJ_USER", "CI Runner")
             .env("JJ_EMAIL", "ci@example.com")
             .args([
-                "cc",
+                "server",
                 "clone",
                 "--server",
                 ws_a.server_url(),
@@ -400,12 +406,12 @@ async fn test_concurrent_clone_with_bad_revision_does_not_remove_sibling_workspa
             .current_dir(&good_dest)
             .env("JJ_USER", "CI Runner")
             .env("JJ_EMAIL", "ci@example.com")
-            .args(["cc", "workspace", "status"])
+            .args(["server", "workspace", "status"])
             .output()
             .unwrap();
         assert!(
             ws_status.status.success(),
-            "round {round}: `jj cc workspace status` failed: {}",
+            "round {round}: `jj server workspace status` failed: {}",
             String::from_utf8_lossy(&ws_status.stderr)
         );
         let ws_status_stdout = String::from_utf8_lossy(&ws_status.stdout);

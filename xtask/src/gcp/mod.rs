@@ -17,7 +17,7 @@
 //! # Authority and Crash-Safety Ordering
 //! `gcloud_resource_exists` and `kubectl_resource_exists` treat only explicit not-found errors as
 //! absent and propagate IAM, RBAC, or network failures. `up gke` checks pre-existing clusters for
-//! `deployment/jj-cc-server` and `secret/jj-cc-server-auth` before mutating cluster state.
+//! `deployment/jj-server` and `secret/jj-server-auth` before mutating cluster state.
 //! Ownership flags (`*_created` and `gcs_buckets_created`) are persisted via `save_state` before
 //! invoking slow `gcloud ... create` commands so interrupted runs remain purgeable. `down` stops
 //! compute and retains a storage-only state record whenever created cloud storage remains
@@ -25,7 +25,7 @@
 //! database); redeploys carry ownership forward and refuse to drop storage.
 //!
 //! # Cross-Process and RPC Boundaries
-//! GKE generates a bearer token piped via stdin into Kubernetes `Secret` `jj-cc-server-auth` in
+//! GKE generates a bearer token piped via stdin into Kubernetes `Secret` `jj-server-auth` in
 //! `--namespace default` and reaches `ClusterIP` via loopback `kubectl port-forward`; GCE stores
 //! its bearer token in Secret Manager (never in instance metadata), launches Container-Optimized
 //! OS VMs whose startup script fetches the token at boot into a `0600` env file, and connects over
@@ -49,15 +49,15 @@ pub use teardown::down_gcp;
 use crate::state::{BoxError, EnvState, ManagedResources};
 
 /// Command-line marker of the `kubectl port-forward` that reaches a GKE deployment.
-const GKE_PORT_FORWARD_MARKER: &str = "port-forward service/jj-cc-server";
+const GKE_PORT_FORWARD_MARKER: &str = "port-forward service/jj-server";
 
 /// Kubernetes Deployment name declared in `deploy/k8s/gcp/gke.yaml`.
-const GKE_DEPLOYMENT_NAME: &str = "jj-cc-server";
+const GKE_DEPLOYMENT_NAME: &str = "jj-server";
 
-/// Kubernetes Secret mounted at `/etc/jj-cc/auth/tokens` by `deploy/k8s/gcp/gke.yaml`.
-const GKE_AUTH_SECRET_NAME: &str = "jj-cc-server-auth";
+/// Kubernetes Secret mounted at `/etc/jj-server/auth/tokens` by `deploy/k8s/gcp/gke.yaml`.
+const GKE_AUTH_SECRET_NAME: &str = "jj-server-auth";
 
-/// Kubernetes namespace matching the Workload Identity binding `default/jj-cc-server-ksa`.
+/// Kubernetes namespace matching the Workload Identity binding `default/jj-server-ksa`.
 const GKE_NAMESPACE: &str = "default";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +105,7 @@ pub fn env_resource_name(base: &str, env_name: &str) -> String {
 }
 
 /// Rejects env names that cannot appear in GCP resource names. The tightest limit is the
-/// 30-character Spanner database ID `commit-cloud-<env>`.
+/// 30-character Spanner database ID `jj-server-<env>`.
 fn validate_gcp_env_name(env_name: &str) -> Result<(), BoxError> {
     let valid = (1..=17).contains(&env_name.len())
         && env_name.starts_with(|c: char| c.is_ascii_lowercase())

@@ -28,10 +28,10 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use cc_common::backend::{
+use futures::{Stream, StreamExt};
+use jj_server_common::backend::{
     ReadFileRequest, ReadFileResponse, WriteFileChunk, WriteFileRequest, WriteFileResponse,
 };
-use futures::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
 use super::{
@@ -394,11 +394,11 @@ impl DaemonProxy {
         validate_optional_path(&first_chunk.path)?;
         let declared_total_size = first_chunk.total_size;
         if let Some(exp_id) = &first_chunk.expected_file_id
-            && exp_id.len() != cc_common::FILE_ID_LENGTH
+            && exp_id.len() != jj_server_common::FILE_ID_LENGTH
         {
             return Err(Status::invalid_argument(format!(
                 "WriteFileChunk expected_file_id must be {} bytes",
-                cc_common::FILE_ID_LENGTH
+                jj_server_common::FILE_ID_LENGTH
             )));
         }
         let project_id = first_chunk.project_id.clone();

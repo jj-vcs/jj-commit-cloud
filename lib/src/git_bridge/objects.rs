@@ -25,10 +25,10 @@
 //! Conflicted `jj` commits encode extra trees and labels in `jj:trees` and
 //! `jj:conflict-labels` headers and decode `change-id` via reverse-hex encoding.
 
-use cc_common::backend::{Commit, SecureSig, Signature, Timestamp};
-use cc_common::{CHANGE_ID_LENGTH, COMMIT_ID_LENGTH, ROOT_COMMIT_ID_BYTES, TREE_ID_LENGTH};
 use gix::prelude::Write as _;
 use jj_lib::hex_util::decode_reverse_hex;
+use jj_server_common::backend::{Commit, SecureSig, Signature, Timestamp};
+use jj_server_common::{CHANGE_ID_LENGTH, COMMIT_ID_LENGTH, ROOT_COMMIT_ID_BYTES, TREE_ID_LENGTH};
 
 use super::EMPTY_STRING_PLACEHOLDER;
 
@@ -337,7 +337,7 @@ fn raw_signature_matches(sig: Option<&Signature>, raw: gix::actor::SignatureRef<
 
 /// Validates structural commit fields (`commit_id`, `change_id`, `root_tree_id`,
 /// `conflict_labels`, `parent_commit_ids`, `secure_sig`) before walking parents, fetching trees,
-/// or serializing a Commit Cloud commit into Git.
+/// or serializing a JJ Server commit into Git.
 pub(super) fn validate_export_commit_structure(
     expected_id: &[u8],
     commit: &Commit,
@@ -736,7 +736,7 @@ pub(super) fn serialize_proto_commit_to_git(
     }
 
     let sig_override = commit.secure_sig.as_ref().map(|s| s.sig.as_slice());
-    crate::cc_backend::codec::canonical_git_commit_bytes(commit, sig_override, include_change_id)
+    crate::backend::codec::canonical_git_commit_bytes(commit, sig_override, include_change_id)
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
 }
 

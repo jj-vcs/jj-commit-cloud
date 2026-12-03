@@ -1,10 +1,10 @@
-# Running jj-cc-server on Google Cloud
+# Running jj-server on Google Cloud
 
 ## Summary
 
-On Google Cloud, jj-cc-server keeps repository metadata in [Cloud Spanner](https://cloud.google.com/spanner) and file contents in [Cloud Storage](https://cloud.google.com/storage). The server itself runs on Cloud Run, on a Compute Engine VM, or on GKE. `cargo xtask up` creates the database, the bucket, the container image, and the compute target in one command, and `cargo xtask down` tears the deployment down.
+On Google Cloud, jj-server keeps repository metadata in [Cloud Spanner](https://cloud.google.com/spanner) and file contents in [Cloud Storage](https://cloud.google.com/storage). The server itself runs on Cloud Run, on a Compute Engine VM, or on GKE. `cargo xtask up` creates the database, the bucket, the container image, and the compute target in one command, and `cargo xtask down` tears the deployment down.
 
-To set up Cloud Spanner by hand and see the expected output of every step, follow [Running the Server on Cloud Spanner](spanner.md).
+To set up Cloud Spanner by hand and see the expected output of every step, follow [Running jj-server on Cloud Spanner](spanner.md).
 
 ## Before You Start
 

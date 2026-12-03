@@ -17,7 +17,7 @@
 //! # Authority and Crash-Safety Ordering
 //! `write_view` persists a repository `View` snapshot before `write_operation` persists
 //! the `Operation` referencing that `ViewId`. Neither mutation becomes active until
-//! `CommitCloudOpHeadsStore::update_op_heads` advances the repository's operation heads.
+//! `JjServerOpHeadsStore::update_op_heads` advances the repository's operation heads.
 //!
 //! # Concurrency and Merge Invariants
 //! Views and operations are immutable and content-addressed by 16-byte truncated SHA-1
@@ -38,7 +38,6 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use cc_common::op_store::*;
 use jj_lib::backend::{CommitId, MillisSinceEpoch, Timestamp};
 use jj_lib::object_id::{HexPrefix, ObjectId, PrefixResolution};
 use jj_lib::op_store::{
@@ -46,15 +45,16 @@ use jj_lib::op_store::{
     RemoteRef, RemoteRefState, RemoteView, TimestampRange, View, ViewId,
 };
 use jj_lib::ref_name::{RefNameBuf, RemoteNameBuf, WorkspaceNameBuf};
+use jj_server_common::op_store::*;
 
-use crate::util::{CommitCloudConfig, run_on_tokio};
+use crate::util::{JjServerConfig, run_on_tokio};
 
 fn parse_commit_id(bytes: &[u8], field: &str) -> OpStoreResult<CommitId> {
-    if bytes.len() != cc_common::COMMIT_ID_LENGTH {
+    if bytes.len() != jj_server_common::COMMIT_ID_LENGTH {
         return Err(OpStoreError::Other(
             format!(
                 "{field} must be {} bytes (got {} bytes)",
-                cc_common::COMMIT_ID_LENGTH,
+                jj_server_common::COMMIT_ID_LENGTH,
                 bytes.len()
             )
             .into(),
@@ -64,11 +64,11 @@ fn parse_commit_id(bytes: &[u8], field: &str) -> OpStoreResult<CommitId> {
 }
 
 fn parse_operation_id(bytes: &[u8], field: &str) -> OpStoreResult<OperationId> {
-    if bytes.len() != cc_common::OPERATION_ID_LENGTH {
+    if bytes.len() != jj_server_common::OPERATION_ID_LENGTH {
         return Err(OpStoreError::Other(
             format!(
                 "{field} must be {} bytes (got {} bytes)",
-                cc_common::OPERATION_ID_LENGTH,
+                jj_server_common::OPERATION_ID_LENGTH,
                 bytes.len()
             )
             .into(),
@@ -78,11 +78,11 @@ fn parse_operation_id(bytes: &[u8], field: &str) -> OpStoreResult<OperationId> {
 }
 
 fn parse_view_id(bytes: &[u8], field: &str) -> OpStoreResult<ViewId> {
-    if bytes.len() != cc_common::VIEW_ID_LENGTH {
+    if bytes.len() != jj_server_common::VIEW_ID_LENGTH {
         return Err(OpStoreError::Other(
             format!(
                 "{field} must be {} bytes (got {} bytes)",
-                cc_common::VIEW_ID_LENGTH,
+                jj_server_common::VIEW_ID_LENGTH,
                 bytes.len()
             )
             .into(),
@@ -98,23 +98,25 @@ fn map_op_store_err(err: Box<dyn std::error::Error + Send + Sync>) -> OpStoreErr
     }
 }
 
-fn ref_target_to_proto(target: &RefTarget) -> cc_common::op_store::RefTarget {
+fn ref_target_to_proto(target: &RefTarget) -> jj_server_common::op_store::RefTarget {
     let removes = target
         .present_removes()
-        .map(|id| cc_common::op_store::RefTargetTerm {
+        .map(|id| jj_server_common::op_store::RefTargetTerm {
             commit_id: id.as_bytes().to_vec(),
         })
         .collect();
     let adds = target
         .present_adds()
-        .map(|id| cc_common::op_store::RefTargetTerm {
+        .map(|id| jj_server_common::op_store::RefTargetTerm {
             commit_id: id.as_bytes().to_vec(),
         })
         .collect();
-    cc_common::op_store::RefTarget { removes, adds }
+    jj_server_common::op_store::RefTarget { removes, adds }
 }
 
-pub fn ref_target_from_proto(target: &cc_common::op_store::RefTarget) -> OpStoreResult<RefTarget> {
+pub fn ref_target_from_proto(
+    target: &jj_server_common::op_store::RefTarget,
+) -> OpStoreResult<RefTarget> {
     let removed_ids = target
         .removes
         .iter()
@@ -128,8 +130,8 @@ pub fn ref_target_from_proto(target: &cc_common::op_store::RefTarget) -> OpStore
     Ok(RefTarget::from_legacy_form(removed_ids, added_ids))
 }
 
-pub fn operation_to_proto(op: &Operation) -> cc_common::op_store::Operation {
-    let metadata = cc_common::op_store::OperationMetadata {
+pub fn operation_to_proto(op: &Operation) -> jj_server_common::op_store::Operation {
+    let metadata = jj_server_common::op_store::OperationMetadata {
         start_time_millis: op.metadata.time.start.timestamp.0,
         end_time_millis: op.metadata.time.end.timestamp.0,
         description: op.metadata.description.clone(),
@@ -151,7 +153,7 @@ pub fn operation_to_proto(op: &Operation) -> cc_common::op_store::Operation {
     let commit_predecessors = match &op.commit_predecessors {
         Some(map) => map
             .iter()
-            .map(|(k, v)| cc_common::op_store::CommitPredecessors {
+            .map(|(k, v)| jj_server_common::op_store::CommitPredecessors {
                 commit_id: k.as_bytes().to_vec(),
                 predecessor_ids: v.iter().map(|id| id.as_bytes().to_vec()).collect(),
             })
@@ -159,7 +161,7 @@ pub fn operation_to_proto(op: &Operation) -> cc_common::op_store::Operation {
         None => vec![],
     };
 
-    cc_common::op_store::Operation {
+    jj_server_common::op_store::Operation {
         view_id: op.view_id.as_bytes().to_vec(),
         parents: op.parents.iter().map(|p| p.as_bytes().to_vec()).collect(),
         metadata: Some(metadata),
@@ -168,14 +170,16 @@ pub fn operation_to_proto(op: &Operation) -> cc_common::op_store::Operation {
     }
 }
 
-pub fn operation_from_proto(mut op: cc_common::op_store::Operation) -> OpStoreResult<Operation> {
+pub fn operation_from_proto(
+    mut op: jj_server_common::op_store::Operation,
+) -> OpStoreResult<Operation> {
     let view_id = parse_view_id(&op.view_id, "Operation.view_id")?;
     let parents = op
         .parents
         .iter()
         .map(|p| parse_operation_id(p, "Operation.parents"))
         .collect::<OpStoreResult<Vec<_>>>()?;
-    if parents.is_empty() && view_id.as_bytes() != cc_common::ROOT_VIEW_ID_BYTES {
+    if parents.is_empty() && view_id.as_bytes() != jj_server_common::ROOT_VIEW_ID_BYTES {
         return Err(OpStoreError::Other(
             "non-root Operation.parents must not be empty".into(),
         ));
@@ -188,7 +192,7 @@ pub fn operation_from_proto(mut op: cc_common::op_store::Operation) -> OpStoreRe
                 "Operation.parents must not contain duplicate parent IDs".into(),
             ));
         }
-        if p.as_bytes() == cc_common::ROOT_OPERATION_ID_BYTES {
+        if p.as_bytes() == jj_server_common::ROOT_OPERATION_ID_BYTES {
             has_root_parent = true;
         }
     }
@@ -257,15 +261,15 @@ pub fn operation_from_proto(mut op: cc_common::op_store::Operation) -> OpStoreRe
 
 fn verified_operation_from_proto(
     id: &OperationId,
-    op: cc_common::op_store::Operation,
+    op: jj_server_common::op_store::Operation,
 ) -> OpStoreResult<Operation> {
-    if id.as_bytes() == cc_common::ROOT_OPERATION_ID_BYTES {
+    if id.as_bytes() == jj_server_common::ROOT_OPERATION_ID_BYTES {
         if !op.parents.is_empty() {
             return Err(OpStoreError::Other(
                 "ReadOperation root operation must not have parents".into(),
             ));
         }
-        if op.view_id.as_slice() != cc_common::ROOT_VIEW_ID_BYTES {
+        if op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES {
             return Err(OpStoreError::Other(
                 format!(
                     "ReadOperation root operation view_id {} must equal ROOT_VIEW_ID",
@@ -287,11 +291,11 @@ fn verified_operation_from_proto(
 }
 
 fn validate_commit_id_len(id: &CommitId, field: &str) -> OpStoreResult<()> {
-    if id.as_bytes().len() != cc_common::COMMIT_ID_LENGTH {
+    if id.as_bytes().len() != jj_server_common::COMMIT_ID_LENGTH {
         return Err(OpStoreError::Other(
             format!(
                 "{field} must be {} bytes (got {} bytes)",
-                cc_common::COMMIT_ID_LENGTH,
+                jj_server_common::COMMIT_ID_LENGTH,
                 id.as_bytes().len()
             )
             .into(),
@@ -310,11 +314,11 @@ fn validate_ref_target_commit_ids(target: &RefTarget, field: &str) -> OpStoreRes
     Ok(())
 }
 
-pub fn view_to_proto(view: &View) -> OpStoreResult<cc_common::op_store::View> {
+pub fn view_to_proto(view: &View) -> OpStoreResult<jj_server_common::op_store::View> {
     if !view.local_tags.is_empty() {
         return Err(OpStoreError::Other(
             format!(
-                "local_tags ({} entries) are not yet supported in Commit Cloud M1 View proto",
+                "local_tags ({} entries) are not yet supported in JJ Server M1 View proto",
                 view.local_tags.len()
             )
             .into(),
@@ -323,7 +327,7 @@ pub fn view_to_proto(view: &View) -> OpStoreResult<cc_common::op_store::View> {
     if !view.git_refs.is_empty() {
         return Err(OpStoreError::Other(
             format!(
-                "git_refs ({} entries) are not yet supported in Commit Cloud M1 View proto",
+                "git_refs ({} entries) are not yet supported in JJ Server M1 View proto",
                 view.git_refs.len()
             )
             .into(),
@@ -332,7 +336,7 @@ pub fn view_to_proto(view: &View) -> OpStoreResult<cc_common::op_store::View> {
     if !view.git_heads.is_empty() {
         return Err(OpStoreError::Other(
             format!(
-                "git_heads ({} entries) are not yet supported in Commit Cloud M1 View proto",
+                "git_heads ({} entries) are not yet supported in JJ Server M1 View proto",
                 view.git_heads.len()
             )
             .into(),
@@ -386,7 +390,7 @@ pub fn view_to_proto(view: &View) -> OpStoreResult<cc_common::op_store::View> {
         if remote_name.as_str().contains('@') {
             return Err(OpStoreError::Other(
                 format!(
-                    "remote name '{}' contains '@', which is not supported in Commit Cloud M1 View remote_bookmarks encoding",
+                    "remote name '{}' contains '@', which is not supported in JJ Server M1 View remote_bookmarks encoding",
                     remote_name.as_str()
                 )
                 .into(),
@@ -395,7 +399,7 @@ pub fn view_to_proto(view: &View) -> OpStoreResult<cc_common::op_store::View> {
         if !remote_view.tags.is_empty() {
             return Err(OpStoreError::Other(
                 format!(
-                    "remote tags on remote '{}' ({} entries) are not yet supported in Commit Cloud M1 View proto",
+                    "remote tags on remote '{}' ({} entries) are not yet supported in JJ Server M1 View proto",
                     remote_name.as_str(),
                     remote_view.tags.len()
                 )
@@ -427,7 +431,7 @@ pub fn view_to_proto(view: &View) -> OpStoreResult<cc_common::op_store::View> {
             let key = format!("{}@{}", bookmark_name.as_str(), remote_name.as_str());
             remote_bookmarks.insert(
                 key,
-                cc_common::op_store::RemoteRef {
+                jj_server_common::op_store::RemoteRef {
                     target: Some(ref_target_to_proto(&remote_ref.target)),
                     is_tracked,
                 },
@@ -435,7 +439,7 @@ pub fn view_to_proto(view: &View) -> OpStoreResult<cc_common::op_store::View> {
         }
     }
 
-    Ok(cc_common::op_store::View {
+    Ok(jj_server_common::op_store::View {
         head_ids,
         wc_commit_ids,
         local_bookmarks,
@@ -443,7 +447,7 @@ pub fn view_to_proto(view: &View) -> OpStoreResult<cc_common::op_store::View> {
     })
 }
 
-pub fn view_from_proto(view: cc_common::op_store::View) -> OpStoreResult<View> {
+pub fn view_from_proto(view: jj_server_common::op_store::View) -> OpStoreResult<View> {
     if view.head_ids.is_empty() {
         return Err(OpStoreError::Other(
             "View.head_ids must not be empty".into(),
@@ -546,33 +550,33 @@ pub fn view_from_proto(view: cc_common::op_store::View) -> OpStoreResult<View> {
 }
 
 #[derive(Debug)]
-pub struct CommitCloudOpStore {
+pub struct JjServerOpStore {
     server_url: String,
     repo_id: String,
     root_operation_id: OperationId,
 }
 
-impl CommitCloudOpStore {
+impl JjServerOpStore {
     pub fn name() -> &'static str {
-        "commit_cloud"
+        "jj_server"
     }
 
     pub fn new(repo_id: String, server_url: String) -> Self {
         Self {
             server_url,
             repo_id,
-            root_operation_id: OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES),
+            root_operation_id: OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES),
         }
     }
 
     pub fn load(store_path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let config = CommitCloudConfig::load_from_store(store_path)?;
+        let config = JjServerConfig::load_from_store(store_path)?;
         Ok(Self::new(config.repo_id, config.server_url))
     }
 }
 
 #[async_trait]
-impl OpStore for CommitCloudOpStore {
+impl OpStore for JjServerOpStore {
     fn name(&self) -> &str {
         Self::name()
     }
@@ -718,7 +722,7 @@ impl OpStore for CommitCloudOpStore {
         let hex_prefix = prefix.hex().to_string();
         // A prefix longer than an operation ID, such as a 64-byte ID from jj's default op
         // store, matches no operation.
-        if hex_prefix.len() > 2 * cc_common::OPERATION_ID_LENGTH {
+        if hex_prefix.len() > 2 * jj_server_common::OPERATION_ID_LENGTH {
             return Ok(PrefixResolution::NoMatch);
         }
 
@@ -737,7 +741,7 @@ impl OpStore for CommitCloudOpStore {
             match status {
                 PrefixResolutionStatus::PrefixResolutionNoMatch => Ok(PrefixResolution::NoMatch),
                 PrefixResolutionStatus::PrefixResolutionSingleMatch => {
-                    if response.matched_operation_id.len() != cc_common::OPERATION_ID_LENGTH {
+                    if response.matched_operation_id.len() != jj_server_common::OPERATION_ID_LENGTH {
                         return Err(format!(
                             "server returned invalid matched_operation_id length {}",
                             response.matched_operation_id.len()

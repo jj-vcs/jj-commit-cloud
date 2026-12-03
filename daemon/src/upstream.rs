@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Persistent upstream HTTP/2 channel pool and metadata header forwarding for jj-cc-daemon.
+//! Persistent upstream HTTP/2 channel pool and metadata header forwarding for jj-server-daemon.
 //!
 //! # Authority and Crash-Safety Ordering
 //! `UpstreamPool` holds stateless HTTP/2 transport channels keyed by normalized upstream
-//! `server_url` strings; all persistent state authority remains on jj-cc-server and
+//! `server_url` strings; all persistent state authority remains on jj-server and
 //! [`crate::cache::TwoTierCache`].
 //!
 //! # Concurrency and Merge Invariants
@@ -25,8 +25,8 @@
 //! and coalesces concurrent cold connects per origin via singleflight.
 //!
 //! # Cross-Process and RPC Boundaries
-//! Inbound calls from cc-lib or jj-vfs pass `x-jj-cc-upstream` metadata so a single
-//! per-user daemon routes across multiple local and cloud Commit Cloud endpoints while
+//! Inbound calls from jj-server-lib or jj-vfs pass `x-jj-server-upstream` metadata so a single
+//! per-user daemon routes across multiple local and remote JJ Server endpoints while
 //! forwarding each request's own `authorization` Bearer header (and `grpc-timeout` deadline
 //! on non-coalesced RPCs). The daemon holds no credentials of its own.
 
@@ -45,9 +45,9 @@ use tonic::{Request, Status};
 
 use crate::cache::clone_status;
 
-/// Request metadata header set by `cc-lib` when routing through a shared per-user daemon
+/// Request metadata header set by `jj-server-lib` when routing through a shared per-user daemon
 /// so one local daemon can proxy multiple workspaces targeting distinct `server_url`s.
-pub const UPSTREAM_HEADER: &str = "x-jj-cc-upstream";
+pub const UPSTREAM_HEADER: &str = "x-jj-server-upstream";
 
 /// Standard gRPC over HTTP/2 deadline metadata header.
 pub const GRPC_TIMEOUT_HEADER: &str = "grpc-timeout";
@@ -315,7 +315,7 @@ impl UpstreamPool {
             })
             .ok_or_else(|| {
                 Status::invalid_argument(
-                    "missing target server URL (no x-jj-cc-upstream metadata and no default upstream configured)",
+                    "missing target server URL (no x-jj-server-upstream metadata and no default upstream configured)",
                 )
             })?;
 
@@ -542,18 +542,18 @@ mod tests {
     fn allowlist_restricts_upstreams_and_normalizes_origins() {
         let pool = UpstreamPool::with_allowlist(
             None,
-            ["https://CommitCloud.Example.com:8443/, http://127.0.0.1:8080"],
+            ["https://Jj-Server.Example.com:8443/, http://127.0.0.1:8080"],
         )
         .unwrap();
 
         let mut ok_meta = MetadataMap::new();
         ok_meta.insert(
             UPSTREAM_HEADER,
-            "https://commitcloud.example.com:8443/".parse().unwrap(),
+            "https://jj-server.example.com:8443/".parse().unwrap(),
         );
         assert_eq!(
             pool.resolve_target_url(&ok_meta).unwrap(),
-            "https://commitcloud.example.com:8443"
+            "https://jj-server.example.com:8443"
         );
 
         let mut denied_meta = MetadataMap::new();

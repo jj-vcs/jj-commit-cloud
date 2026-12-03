@@ -480,45 +480,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cc-common"
-version = "0.1.0"
-dependencies = [
- "libc",
- "prost 0.13.5",
- "protoc-bin-vendored",
- "tempfile",
- "tonic 0.12.3",
- "tonic-build",
-]
-
-[[package]]
-name = "cc-lib"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "cc-common",
- "futures 0.3.32",
- "gix 0.85.0",
- "hex",
- "hyper-util",
- "jj-lib",
- "libc",
- "rustls",
- "serde",
- "serde_json",
- "sha1",
- "tempfile",
- "tokio",
- "toml 0.8.23",
- "tonic 0.12.3",
- "tonic-health",
- "tower 0.4.13",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -640,12 +601,12 @@ name = "cli"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
- "cc-common",
- "cc-lib",
  "clap",
  "hex",
  "jj-cli",
  "jj-lib",
+ "jj-server-common",
+ "jj-server-lib",
  "predicates",
  "serde",
  "serde_json",
@@ -4134,87 +4095,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jj-commit-cloud-daemon"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "cc-common",
- "clap",
- "futures 0.3.32",
- "getrandom 0.2.17",
- "hex",
- "libc",
- "lru 0.16.4",
- "prost 0.13.5",
- "rustls",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tonic 0.12.3",
- "tonic-health",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "jj-commit-cloud-server"
-version = "0.1.0"
-dependencies = [
- "assert_cmd",
- "async-trait",
- "aws-lc-rs",
- "axum",
- "base64 0.22.1",
- "bytes",
- "cc-common",
- "cc-lib",
- "clap",
- "deadpool-postgres",
- "futures 0.3.32",
- "gix 0.85.0",
- "google-cloud-auth",
- "google-cloud-gax",
- "google-cloud-spanner",
- "google-cloud-storage",
- "hex",
- "hmac",
- "http",
- "http-body",
- "jj-lib",
- "jsonwebtoken",
- "lru 0.16.4",
- "pollster 0.4.0",
- "predicates",
- "prost 0.13.5",
- "rand 0.8.6",
- "reqwest",
- "rusqlite",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "subtle",
- "tempfile",
- "testutils",
- "thiserror 2.0.18",
- "tokio",
- "tokio-postgres",
- "tokio-postgres-rustls",
- "tokio-stream",
- "tonic 0.12.3",
- "tonic-health",
- "tower 0.4.13",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
-]
-
-[[package]]
 name = "jj-core"
 version = "0.47.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4390,6 +4270,126 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "winreg",
+]
+
+[[package]]
+name = "jj-server"
+version = "0.1.0"
+dependencies = [
+ "assert_cmd",
+ "async-trait",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "deadpool-postgres",
+ "futures 0.3.32",
+ "gix 0.85.0",
+ "google-cloud-auth",
+ "google-cloud-gax",
+ "google-cloud-spanner",
+ "google-cloud-storage",
+ "hex",
+ "hmac",
+ "http",
+ "http-body",
+ "jj-lib",
+ "jj-server-common",
+ "jj-server-lib",
+ "jsonwebtoken",
+ "lru 0.16.4",
+ "pollster 0.4.0",
+ "predicates",
+ "prost 0.13.5",
+ "rand 0.8.6",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "subtle",
+ "tempfile",
+ "testutils",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "tokio-stream",
+ "tonic 0.12.3",
+ "tonic-health",
+ "tower 0.4.13",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "jj-server-common"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "prost 0.13.5",
+ "protoc-bin-vendored",
+ "tempfile",
+ "tonic 0.12.3",
+ "tonic-build",
+]
+
+[[package]]
+name = "jj-server-daemon"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "futures 0.3.32",
+ "getrandom 0.2.17",
+ "hex",
+ "jj-server-common",
+ "libc",
+ "lru 0.16.4",
+ "prost 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tonic 0.12.3",
+ "tonic-health",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "jj-server-lib"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures 0.3.32",
+ "gix 0.85.0",
+ "hex",
+ "hyper-util",
+ "jj-lib",
+ "jj-server-common",
+ "libc",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "tonic 0.12.3",
+ "tonic-health",
+ "tower 0.4.13",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

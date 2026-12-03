@@ -25,14 +25,14 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use cc_common::workspace::WorkspaceState;
 use deadpool_postgres::{HookError, PoolError};
+use jj_server_common::workspace::WorkspaceState;
 use sha2::{Digest as _, Sha256};
 use tokio_postgres::error::SqlState;
 
 use crate::store::{BlobRecord, StoreError, StoreResult};
 
-const NAMESPACE_LOCK_DOMAIN: &[u8] = b"jj-commit-cloud:namespace:";
+const NAMESPACE_LOCK_DOMAIN: &[u8] = b"jj-server:namespace:";
 
 pub(super) fn namespace_lock_key(id: &str) -> i64 {
     let mut hasher = Sha256::new();

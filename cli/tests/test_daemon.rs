@@ -16,18 +16,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
-use cc_lib::daemon_client::read_daemon_stats;
-use cc_lib::util::CommitCloudConfig;
+use jj_server_lib::daemon_client::read_daemon_stats;
+use jj_server_lib::util::JjServerConfig;
 
 fn jj_daemon_cmd(cwd: &Path, xdg: &Path, daemon_dir: &Path, cache_dir: &Path) -> Command {
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("jj");
     cmd.current_dir(cwd)
         .env("XDG_CONFIG_HOME", xdg)
-        .env("JJ_CC_DAEMON_DIR", daemon_dir)
-        .env("JJ_CC_CACHE_DIR", cache_dir)
-        .env("JJ_CC_DAEMON_CONFIG", xdg.join("daemon.toml"))
-        .env("JJ_CC_DAEMON_BIN", testutils::daemon_binary_path())
-        .env("JJ_CC_DAEMON_IDLE_SECS", "30")
+        .env("JJ_SERVER_DAEMON_DIR", daemon_dir)
+        .env("JJ_SERVER_CACHE_DIR", cache_dir)
+        .env("JJ_SERVER_DAEMON_CONFIG", xdg.join("daemon.toml"))
+        .env("JJ_SERVER_DAEMON_BIN", testutils::daemon_binary_path())
+        .env("JJ_SERVER_DAEMON_IDLE_SECS", "30")
         .env("JJ_USER", "Daemon Tester")
         .env("JJ_EMAIL", "daemon@example.com");
     cmd
@@ -55,7 +55,7 @@ impl Drop for DaemonStopGuard {
     fn drop(&mut self) {
         if self.daemon_dir.join("daemon.json").exists() {
             let _ = jj_daemon_cmd(&self.cwd, &self.xdg, &self.daemon_dir, &self.cache_dir)
-                .args(["cc", "daemon", "stop"])
+                .args(["server", "daemon", "stop"])
                 .ok();
         }
     }
@@ -73,15 +73,15 @@ async fn test_daemon_autospawn_two_tier_cache_exceeds_80_percent_warm_hit_rate_a
     let server = testutils::spawn_sqlite_server(&dir.path().join("daemon_test.db")).await;
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "enable"])
+        .args(["server", "daemon", "enable"])
         .assert()
         .success();
 
-    // Initializing ws1 auto-spawns `jj-cc-daemon` on demand.
+    // Initializing ws1 auto-spawns `jj-server-daemon` on demand.
     let ws1 = dir.path().join("ws1");
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -91,11 +91,11 @@ async fn test_daemon_autospawn_two_tier_cache_exceeds_80_percent_warm_hit_rate_a
         .success();
     assert!(
         daemon_dir.join("daemon.json").is_file(),
-        "jj-cc-daemon should auto-spawn and write daemon.json"
+        "jj-server-daemon should auto-spawn and write daemon.json"
     );
     assert!(
         daemon_dir.join("daemon.log").is_file(),
-        "auto-spawned jj-cc-daemon should redirect logs to daemon.log"
+        "auto-spawned jj-server-daemon should redirect logs to daemon.log"
     );
 
     fs::create_dir_all(ws1.join("src")).unwrap();
@@ -109,13 +109,13 @@ async fn test_daemon_autospawn_two_tier_cache_exceeds_80_percent_warm_hit_rate_a
         .assert()
         .success();
 
-    let cfg = CommitCloudConfig::load_from_store(&ws1).unwrap();
+    let cfg = JjServerConfig::load_from_store(&ws1).unwrap();
 
     // Clone ws2 on the same host and run repeated reads to warm the daemon cache.
     let ws2 = dir.path().join("ws2");
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             server.url(),
@@ -143,7 +143,7 @@ async fn test_daemon_autospawn_two_tier_cache_exceeds_80_percent_warm_hit_rate_a
 
     let status_out = String::from_utf8(
         jj_daemon_cmd(&ws2, &xdg, &daemon_dir, &cache_dir)
-            .args(["cc", "daemon", "status"])
+            .args(["server", "daemon", "status"])
             .assert()
             .success()
             .get_output()
@@ -156,7 +156,7 @@ async fn test_daemon_autospawn_two_tier_cache_exceeds_80_percent_warm_hit_rate_a
     // Stopping the daemon flushes final stats; restarting it starts with a cold L1 RAM
     // cache over the surviving L2 disk CAS so subsequent reads exercise L2 hits.
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "stop"])
+        .args(["server", "daemon", "stop"])
         .assert()
         .success();
     assert!(!daemon_dir.join("daemon.json").exists());
@@ -169,7 +169,7 @@ async fn test_daemon_autospawn_two_tier_cache_exceeds_80_percent_warm_hit_rate_a
     );
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "start", "--idle-timeout-secs", "30"])
+        .args(["server", "daemon", "start", "--idle-timeout-secs", "30"])
         .assert()
         .success();
     jj_daemon_cmd(&ws2, &xdg, &daemon_dir, &cache_dir)
@@ -178,7 +178,7 @@ async fn test_daemon_autospawn_two_tier_cache_exceeds_80_percent_warm_hit_rate_a
         .success();
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "stop"])
+        .args(["server", "daemon", "stop"])
         .assert()
         .success();
 
@@ -202,14 +202,14 @@ async fn test_daemon_preserves_repo_path_component_sort_order_and_isolates_unrel
     let server = testutils::spawn_sqlite_server(&dir.path().join("daemon_sort_iso.db")).await;
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "enable"])
+        .args(["server", "daemon", "enable"])
         .assert()
         .success();
 
     let ws_a = dir.path().join("ws_a");
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -248,12 +248,12 @@ async fn test_daemon_preserves_repo_path_component_sort_order_and_isolates_unrel
         .assert()
         .success();
 
-    // Regression: an unrelated project (`proj-beta`) sharing the same local `jj-cc-daemon`
+    // Regression: an unrelated project (`proj-beta`) sharing the same local `jj-server-daemon`
     // must NOT be able to read `proj-alpha`'s cached file blobs.
     let ws_b = dir.path().join("ws_b");
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -265,8 +265,8 @@ async fn test_daemon_preserves_repo_path_component_sort_order_and_isolates_unrel
         .assert()
         .success();
 
-    let cfg_a = CommitCloudConfig::load_from_store(&ws_a).unwrap();
-    let cfg_b = CommitCloudConfig::load_from_store(&ws_b).unwrap();
+    let cfg_a = JjServerConfig::load_from_store(&ws_a).unwrap();
+    let cfg_b = JjServerConfig::load_from_store(&ws_b).unwrap();
     let commit_hex = String::from_utf8(
         jj_daemon_cmd(&ws_a, &xdg, &daemon_dir, &cache_dir)
             .args(["log", "--no-graph", "-r", "@-", "-T", "commit_id"])
@@ -281,20 +281,20 @@ async fn test_daemon_preserves_repo_path_component_sort_order_and_isolates_unrel
     .to_string();
     let commit_bytes = hex::decode(commit_hex).unwrap();
 
-    let (_, channel) = cc_lib::daemon_client::connect_existing_daemon(&daemon_dir)
+    let (_, channel) = jj_server_lib::daemon_client::connect_existing_daemon(&daemon_dir)
         .await
         .unwrap()
         .expect("daemon should be listening");
 
     let mut daemon_backend =
-        cc_common::backend::backend_service_client::BackendServiceClient::new(channel);
-    let mut read_commit_req = tonic::Request::new(cc_common::backend::ReadCommitRequest {
+        jj_server_common::backend::backend_service_client::BackendServiceClient::new(channel);
+    let mut read_commit_req = tonic::Request::new(jj_server_common::backend::ReadCommitRequest {
         project_id: cfg_a.effective_project_id().to_string(),
         commit_id: commit_bytes,
     });
     read_commit_req
         .metadata_mut()
-        .insert("x-jj-cc-upstream", server.url().parse().unwrap());
+        .insert("x-jj-server-upstream", server.url().parse().unwrap());
     let root_tree_id = daemon_backend
         .read_commit(read_commit_req)
         .await
@@ -305,7 +305,7 @@ async fn test_daemon_preserves_repo_path_component_sort_order_and_isolates_unrel
         .root_tree_id[0]
         .clone();
 
-    let mut read_root_req = tonic::Request::new(cc_common::backend::ReadTreeRequest {
+    let mut read_root_req = tonic::Request::new(jj_server_common::backend::ReadTreeRequest {
         project_id: cfg_a.effective_project_id().to_string(),
         path: String::new(),
         tree_id: root_tree_id,
@@ -314,7 +314,7 @@ async fn test_daemon_preserves_repo_path_component_sort_order_and_isolates_unrel
     });
     read_root_req
         .metadata_mut()
-        .insert("x-jj-cc-upstream", server.url().parse().unwrap());
+        .insert("x-jj-server-upstream", server.url().parse().unwrap());
     let root_entries = daemon_backend
         .read_tree(read_root_req)
         .await
@@ -326,12 +326,12 @@ async fn test_daemon_preserves_repo_path_component_sort_order_and_isolates_unrel
         .find(|e| e.name == "src")
         .and_then(|e| e.value.as_ref())
         .and_then(|v| match v.value.as_ref() {
-            Some(cc_common::backend::tree_value::Value::TreeId(id)) => Some(id.clone()),
+            Some(jj_server_common::backend::tree_value::Value::TreeId(id)) => Some(id.clone()),
             _ => None,
         })
         .expect("src tree entry");
 
-    let mut read_src_req = tonic::Request::new(cc_common::backend::ReadTreeRequest {
+    let mut read_src_req = tonic::Request::new(jj_server_common::backend::ReadTreeRequest {
         project_id: cfg_a.effective_project_id().to_string(),
         path: "src".to_string(),
         tree_id: src_tree_id,
@@ -340,7 +340,7 @@ async fn test_daemon_preserves_repo_path_component_sort_order_and_isolates_unrel
     });
     read_src_req
         .metadata_mut()
-        .insert("x-jj-cc-upstream", server.url().parse().unwrap());
+        .insert("x-jj-server-upstream", server.url().parse().unwrap());
     let src_entries = daemon_backend
         .read_tree(read_src_req)
         .await
@@ -355,7 +355,7 @@ async fn test_daemon_preserves_repo_path_component_sort_order_and_isolates_unrel
         .find(|e| e.name == "foo.rs")
         .and_then(|e| e.value.as_ref())
         .and_then(|v| match v.value.as_ref() {
-            Some(cc_common::backend::tree_value::Value::File(f)) => Some(f.clone()),
+            Some(jj_server_common::backend::tree_value::Value::File(f)) => Some(f.clone()),
             _ => None,
         })
         .expect("foo.rs file entry");
@@ -366,7 +366,7 @@ async fn test_daemon_preserves_repo_path_component_sort_order_and_isolates_unrel
 
     // Probe `foo_rs_file.id` through the daemon using `cfg_b`'s project (`proj-beta`): must be
     // NOT_FOUND.
-    let mut unauthorized_read = tonic::Request::new(cc_common::backend::ReadFileRequest {
+    let mut unauthorized_read = tonic::Request::new(jj_server_common::backend::ReadFileRequest {
         project_id: cfg_b.effective_project_id().to_string(),
         file_id: foo_rs_file.id,
         offset: 0,
@@ -375,7 +375,7 @@ async fn test_daemon_preserves_repo_path_component_sort_order_and_isolates_unrel
     });
     unauthorized_read
         .metadata_mut()
-        .insert("x-jj-cc-upstream", server.url().parse().unwrap());
+        .insert("x-jj-server-upstream", server.url().parse().unwrap());
     let err = daemon_backend
         .read_file(unauthorized_read)
         .await
@@ -383,7 +383,7 @@ async fn test_daemon_preserves_repo_path_component_sort_order_and_isolates_unrel
     assert_eq!(err.code(), tonic::Code::NotFound);
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "stop"])
+        .args(["server", "daemon", "stop"])
         .assert()
         .success();
 }
@@ -396,13 +396,13 @@ async fn test_daemon_stop_does_not_signal_unrelated_process_from_stale_daemon_js
     let daemon_dir = dir.path().join("daemon_state");
     let cache_dir = dir.path().join("daemon_cache");
     fs::create_dir_all(&xdg).unwrap();
-    cc_lib::daemon_client::ensure_private_state_dir(&daemon_dir).unwrap();
+    jj_server_lib::daemon_client::ensure_private_state_dir(&daemon_dir).unwrap();
 
     let mut innocent = std::process::Command::new("sleep")
         .arg("60")
         .spawn()
         .unwrap();
-    let stale_info = cc_lib::daemon_client::DaemonRuntimeInfo {
+    let stale_info = jj_server_lib::daemon_client::DaemonRuntimeInfo {
         pid: innocent.id(),
         socket_path: Some(daemon_dir.join("daemon.sock").display().to_string()),
         tcp_addr: None,
@@ -411,19 +411,19 @@ async fn test_daemon_stop_does_not_signal_unrelated_process_from_stale_daemon_js
         default_upstream: None,
         started_unix_secs: 1,
         secret: None,
-        wire_version: cc_common::DAEMON_WIRE_VERSION,
+        wire_version: jj_server_common::DAEMON_WIRE_VERSION,
     };
     let stale_json = serde_json::to_string(&stale_info).unwrap();
     fs::write(daemon_dir.join("daemon.json"), stale_json).unwrap();
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "stop"])
+        .args(["server", "daemon", "stop"])
         .assert()
         .success();
 
     assert!(
         innocent.try_wait().unwrap().is_none(),
-        "jj cc daemon stop must never kill a recycled PID when the daemon socket is dead"
+        "jj server daemon stop must never kill a recycled PID when the daemon socket is dead"
     );
     let _ = innocent.kill();
     let _ = innocent.wait();
@@ -449,13 +449,19 @@ async fn test_daemon_falls_back_to_direct_connection_when_state_dir_mode_is_unsa
     let server = testutils::spawn_sqlite_server(&dir.path().join("daemon_fallback.db")).await;
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "enable"])
+        .args(["server", "daemon", "enable"])
         .assert()
         .success();
 
     let ws = dir.path().join("ws");
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "init", "--server", server.url(), ws.to_str().unwrap()])
+        .args([
+            "server",
+            "init",
+            "--server",
+            server.url(),
+            ws.to_str().unwrap(),
+        ])
         .assert()
         .success();
     assert!(
@@ -474,20 +480,20 @@ async fn test_daemon_rejects_non_loopback_listen_and_authenticates_tcp_with_secr
     let _daemon_guard = DaemonStopGuard::new(dir.path(), &xdg, &daemon_dir, &cache_dir);
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "start", "--listen", "0.0.0.0:0"])
+        .args(["server", "daemon", "start", "--listen", "0.0.0.0:0"])
         .assert()
         .failure();
 
     let server = testutils::spawn_sqlite_server(&dir.path().join("daemon_tcp.db")).await;
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "enable"])
+        .args(["server", "daemon", "enable"])
         .assert()
         .success();
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
         .args([
-            "cc",
+            "server",
             "daemon",
             "start",
             "--listen",
@@ -498,7 +504,8 @@ async fn test_daemon_rejects_non_loopback_listen_and_authenticates_tcp_with_secr
         .assert()
         .success();
 
-    let info = cc_lib::daemon_client::read_daemon_runtime_info(&daemon_dir).expect("daemon.json");
+    let info =
+        jj_server_lib::daemon_client::read_daemon_runtime_info(&daemon_dir).expect("daemon.json");
     let secret = info.secret.as_deref().expect("secret");
     assert!(!secret.is_empty());
     let tcp_url = info.tcp_addr.clone().expect("tcp_addr");
@@ -510,23 +517,25 @@ async fn test_daemon_rejects_non_loopback_listen_and_authenticates_tcp_with_secr
         .await
         .unwrap();
     let mut unauth_client =
-        cc_common::backend::backend_service_client::BackendServiceClient::new(unauth_ch);
+        jj_server_common::backend::backend_service_client::BackendServiceClient::new(unauth_ch);
     let unauth_err = unauth_client
-        .read_tree(tonic::Request::new(cc_common::backend::ReadTreeRequest {
-            project_id: "r".to_string(),
-            path: String::new(),
-            tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-            page_size: 0,
-            page_token: String::new(),
-        }))
+        .read_tree(tonic::Request::new(
+            jj_server_common::backend::ReadTreeRequest {
+                project_id: "r".to_string(),
+                path: String::new(),
+                tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                page_size: 0,
+                page_token: String::new(),
+            },
+        ))
         .await
         .unwrap_err();
     assert_eq!(unauth_err.code(), tonic::Code::Unauthenticated);
 
-    // Force `cc-lib` onto the TCP path by clearing `socket_path` in `daemon.json`; `cc-lib` must
-    // attach `x-jj-cc-daemon-secret` automatically.
+    // Force `jj-server-lib` onto the TCP path by clearing `socket_path` in `daemon.json`; `jj-server-lib` must
+    // attach `x-jj-server-daemon-secret` automatically.
     let raw_json = fs::read_to_string(daemon_dir.join("daemon.json")).unwrap();
-    let tcp_only_info = cc_lib::daemon_client::DaemonRuntimeInfo {
+    let tcp_only_info = jj_server_lib::daemon_client::DaemonRuntimeInfo {
         socket_path: None,
         ..info
     };
@@ -535,7 +544,13 @@ async fn test_daemon_rejects_non_loopback_listen_and_authenticates_tcp_with_secr
 
     let ws = dir.path().join("ws_tcp");
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "init", "--server", server.url(), ws.to_str().unwrap()])
+        .args([
+            "server",
+            "init",
+            "--server",
+            server.url(),
+            ws.to_str().unwrap(),
+        ])
         .assert()
         .success();
     fs::write(ws.join("hello.txt"), "tcp secret ok\n").unwrap();
@@ -546,7 +561,7 @@ async fn test_daemon_rejects_non_loopback_listen_and_authenticates_tcp_with_secr
 
     fs::write(daemon_dir.join("daemon.json"), raw_json).unwrap();
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "stop"])
+        .args(["server", "daemon", "stop"])
         .assert()
         .success();
 }
@@ -560,7 +575,7 @@ fn test_daemon_rejects_legacy_flag_combined_with_subcommand() {
     fs::create_dir_all(&xdg).unwrap();
 
     let out = jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "--enable", "stop"])
+        .args(["server", "daemon", "--enable", "stop"])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -588,8 +603,8 @@ async fn test_daemon_stop_preserves_discovery_files_when_daemon_is_sigstopped() 
                     .args(["-CONT", &self.pid.to_string()])
                     .status();
             }
-            if cc_lib::daemon_client::check_pid_matches_daemon(self.pid)
-                == cc_lib::daemon_client::PidMatch::ConfirmedDaemon
+            if jj_server_lib::daemon_client::check_pid_matches_daemon(self.pid)
+                == jj_server_lib::daemon_client::PidMatch::ConfirmedDaemon
             {
                 let _ = std::process::Command::new("kill")
                     .args(["-TERM", &self.pid.to_string()])
@@ -606,11 +621,12 @@ async fn test_daemon_stop_preserves_discovery_files_when_daemon_is_sigstopped() 
     let _daemon_guard = DaemonStopGuard::new(dir.path(), &xdg, &daemon_dir, &cache_dir);
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "start", "--idle-timeout-secs", "30"])
+        .args(["server", "daemon", "start", "--idle-timeout-secs", "30"])
         .assert()
         .success();
 
-    let info = cc_lib::daemon_client::read_daemon_runtime_info(&daemon_dir).expect("daemon.json");
+    let info =
+        jj_server_lib::daemon_client::read_daemon_runtime_info(&daemon_dir).expect("daemon.json");
     let pid = info.pid;
     let sock_path = PathBuf::from(info.socket_path.as_deref().expect("socket_path"));
     assert!(daemon_dir.join("daemon.json").is_file());
@@ -626,12 +642,12 @@ async fn test_daemon_stop_preserves_discovery_files_when_daemon_is_sigstopped() 
     assert!(stop_status.success(), "kill -STOP failed: {stop_status}");
 
     let out = jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "stop"])
+        .args(["server", "daemon", "stop"])
         .output()
-        .expect("run jj cc daemon stop against SIGSTOPped daemon");
+        .expect("run jj server daemon stop against SIGSTOPped daemon");
     assert!(
         !out.status.success(),
-        "jj cc daemon stop must fail when a live SIGSTOPped daemon does not exit"
+        "jj server daemon stop must fail when a live SIGSTOPped daemon does not exit"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -656,8 +672,8 @@ async fn test_daemon_stop_preserves_discovery_files_when_daemon_is_sigstopped() 
     stop_guard.stopped = false;
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while cc_lib::daemon_client::check_pid_matches_daemon(pid)
-        == cc_lib::daemon_client::PidMatch::ConfirmedDaemon
+    while jj_server_lib::daemon_client::check_pid_matches_daemon(pid)
+        == jj_server_lib::daemon_client::PidMatch::ConfirmedDaemon
     {
         assert!(
             Instant::now() < deadline,
@@ -666,10 +682,10 @@ async fn test_daemon_stop_preserves_discovery_files_when_daemon_is_sigstopped() 
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    // Subsequent `jj cc daemon stop` succeeds (either already cleaned on graceful exit or cleans
+    // Subsequent `jj server daemon stop` succeeds (either already cleaned on graceful exit or cleans
     // any remaining stale files).
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "stop"])
+        .args(["server", "daemon", "stop"])
         .assert()
         .success();
     assert!(!daemon_dir.join("daemon.json").exists());
@@ -690,8 +706,8 @@ async fn test_daemon_clear_cache_refuses_when_daemon_is_sigstopped() {
                     .args(["-CONT", &self.pid.to_string()])
                     .status();
             }
-            if cc_lib::daemon_client::check_pid_matches_daemon(self.pid)
-                == cc_lib::daemon_client::PidMatch::ConfirmedDaemon
+            if jj_server_lib::daemon_client::check_pid_matches_daemon(self.pid)
+                == jj_server_lib::daemon_client::PidMatch::ConfirmedDaemon
             {
                 let _ = std::process::Command::new("kill")
                     .args(["-TERM", &self.pid.to_string()])
@@ -708,11 +724,12 @@ async fn test_daemon_clear_cache_refuses_when_daemon_is_sigstopped() {
     let _daemon_guard = DaemonStopGuard::new(dir.path(), &xdg, &daemon_dir, &cache_dir);
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "start", "--idle-timeout-secs", "30"])
+        .args(["server", "daemon", "start", "--idle-timeout-secs", "30"])
         .assert()
         .success();
 
-    let info = cc_lib::daemon_client::read_daemon_runtime_info(&daemon_dir).expect("daemon.json");
+    let info =
+        jj_server_lib::daemon_client::read_daemon_runtime_info(&daemon_dir).expect("daemon.json");
     let pid = info.pid;
     let objects_dir = cache_dir.join("objects");
     fs::create_dir_all(&objects_dir).unwrap();
@@ -728,12 +745,12 @@ async fn test_daemon_clear_cache_refuses_when_daemon_is_sigstopped() {
     assert!(stop_status.success(), "kill -STOP failed: {stop_status}");
 
     let out = jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "clear-cache"])
+        .args(["server", "daemon", "clear-cache"])
         .output()
-        .expect("run jj cc daemon clear-cache against SIGSTOPped daemon");
+        .expect("run jj server daemon clear-cache against SIGSTOPped daemon");
     assert!(
         !out.status.success(),
-        "jj cc daemon clear-cache must fail while a live SIGSTOPped daemon exists"
+        "jj server daemon clear-cache must fail while a live SIGSTOPped daemon exists"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -754,12 +771,12 @@ async fn test_daemon_clear_cache_refuses_when_daemon_is_sigstopped() {
     stop_guard.stopped = false;
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "stop"])
+        .args(["server", "daemon", "stop"])
         .assert()
         .success();
 
     jj_daemon_cmd(dir.path(), &xdg, &daemon_dir, &cache_dir)
-        .args(["cc", "daemon", "clear-cache"])
+        .args(["server", "daemon", "clear-cache"])
         .assert()
         .success();
     assert!(

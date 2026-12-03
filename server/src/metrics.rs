@@ -23,7 +23,7 @@
 //! active workspace tracking uses a bounded key set so memory stays O(1) under load.
 //!
 //! # Cross-Process and RPC Boundaries
-//! [`MetricsLayer`] measures authenticated gRPC calls on the three Commit Cloud services
+//! [`MetricsLayer`] measures authenticated gRPC calls on the three JJ Server services
 //! (`BackendService`, `OpStoreService`, `WorkspaceService`), excluding `/grpc.health.v1.Health/*`
 //! probes, unknown paths, and `UNAUTHENTICATED` rejections (`grpc-status: 16`).
 //! For server-streaming RPCs (such as `ReadFile`), recorded duration reflects time-to-headers.
@@ -55,9 +55,9 @@ const LATENCY_WINDOW_CAPACITY: usize = 4_096;
 const MAX_TRACKED_WORKSPACES: usize = 100_000;
 const GRPC_STATUS_UNAUTHENTICATED: &[u8] = b"16";
 const RECORDED_GRPC_SERVICE_PREFIXES: [&str; 3] = [
-    "/commit_cloud.backend.BackendService/",
-    "/commit_cloud.op_store.OpStoreService/",
-    "/commit_cloud.workspace.WorkspaceService/",
+    "/jj_server.backend.BackendService/",
+    "/jj_server.op_store.OpStoreService/",
+    "/jj_server.workspace.WorkspaceService/",
 ];
 
 const HISTOGRAM_BOUNDS_SECS: [f64; 12] = [
@@ -74,11 +74,11 @@ const HISTOGRAM_BUCKET_COUNT: usize = HISTOGRAM_BOUNDS_SECS.len() + 1;
 /// - `active_workspaces`: best-effort count of distinct workspaces observed by this server
 ///   instance since startup (not a global database count across replicas or restarts).
 /// - `cas_mirror_dropped_total`: reserved compatibility field exported alongside
-///   `cloudjj_cas_mirror_dropped_total` in `/metrics`; remains `0` until async CAS mirror drop
+///   `jj_server_cas_mirror_dropped_total` in `/metrics`; remains `0` until async CAS mirror drop
 ///   tracking is wired.
 /// - `db_tx_retries_total`: cumulative metadata database transaction retries for
 ///   Spanner and PostgreSQL metadata stores (SQLite relies on `PRAGMA busy_timeout`
-///   internally and reports `0`); exported as `cloudjj_sql_tx_retries_total` in
+///   internally and reports `0`); exported as `jj_server_sql_tx_retries_total` in
 ///   Prometheus for dashboard/scraper compatibility.
 /// - `reconcile_kill_switch_bypass_total`: subset of `reconcile_client_fallback_total` caused by
 ///   per-repository `Bypass` mode (so `reconcile_op_heads_total` remains
@@ -550,12 +550,12 @@ impl ServerMetrics {
 
     /// Renders metrics in Prometheus 0.0.4 text exposition format.
     ///
-    /// Metric names retain `cloudjj_cas_mirror_dropped_total` (reserved compatibility counter,
+    /// Metric names retain `jj_server_cas_mirror_dropped_total` (reserved compatibility counter,
     /// currently `0` until async CAS mirror drop tracking is wired) and
-    /// `cloudjj_sql_tx_retries_total` (retained for dashboard/scraper compatibility;
+    /// `jj_server_sql_tx_retries_total` (retained for dashboard/scraper compatibility;
     /// counts Spanner and PostgreSQL metadata transaction retries, while SQLite relies on
     /// `PRAGMA busy_timeout` internally and reports `0`). Streaming RPC durations in
-    /// `cloudjj_rpc_duration_seconds` measure time-to-response-headers.
+    /// `jj_server_rpc_duration_seconds` measure time-to-response-headers.
     pub fn render_prometheus(&self) -> String {
         let total_commits = self.inner.total_commits.load(Ordering::Relaxed).max(0);
         let active_workspaces = self.inner.active_workspaces.load(Ordering::Relaxed);
@@ -588,210 +588,213 @@ impl ServerMetrics {
         let mut out = String::with_capacity(3072);
         let _ = writeln!(
             out,
-            "# HELP cloudjj_commits_total Total number of commits written via WriteCommit."
+            "# HELP jj_server_commits_total Total number of commits written via WriteCommit."
         );
-        let _ = writeln!(out, "# TYPE cloudjj_commits_total counter");
-        let _ = writeln!(out, "cloudjj_commits_total {total_commits}");
+        let _ = writeln!(out, "# TYPE jj_server_commits_total counter");
+        let _ = writeln!(out, "jj_server_commits_total {total_commits}");
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_active_workspaces Best-effort count of active workspaces observed by this server instance since startup."
+            "# HELP jj_server_active_workspaces Best-effort count of active workspaces observed by this server instance since startup."
         );
-        let _ = writeln!(out, "# TYPE cloudjj_active_workspaces gauge");
-        let _ = writeln!(out, "cloudjj_active_workspaces {active_workspaces}");
+        let _ = writeln!(out, "# TYPE jj_server_active_workspaces gauge");
+        let _ = writeln!(out, "jj_server_active_workspaces {active_workspaces}");
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_cas_mirror_dropped_total Reserved counter for dropped async CAS mirror operations (currently always 0)."
+            "# HELP jj_server_cas_mirror_dropped_total Reserved counter for dropped async CAS mirror operations (currently always 0)."
         );
-        let _ = writeln!(out, "# TYPE cloudjj_cas_mirror_dropped_total counter");
-        let _ = writeln!(out, "cloudjj_cas_mirror_dropped_total {cas_mirror_dropped}");
+        let _ = writeln!(out, "# TYPE jj_server_cas_mirror_dropped_total counter");
+        let _ = writeln!(
+            out,
+            "jj_server_cas_mirror_dropped_total {cas_mirror_dropped}"
+        );
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_rpc_duration_seconds Authenticated Commit Cloud gRPC request latency in seconds (time-to-headers for streaming RPCs; excludes health probes, unknown paths, and UNAUTHENTICATED rejections)."
+            "# HELP jj_server_rpc_duration_seconds Authenticated JJ Server gRPC request latency in seconds (time-to-headers for streaming RPCs; excludes health probes, unknown paths, and UNAUTHENTICATED rejections)."
         );
-        let _ = writeln!(out, "# TYPE cloudjj_rpc_duration_seconds histogram");
+        let _ = writeln!(out, "# TYPE jj_server_rpc_duration_seconds histogram");
         let mut cumulative = 0u64;
         for (idx, label) in HISTOGRAM_BOUND_LABELS.iter().enumerate() {
             cumulative = cumulative.saturating_add(raw_buckets[idx]);
             let _ = writeln!(
                 out,
-                "cloudjj_rpc_duration_seconds_bucket{{le=\"{label}\"}} {cumulative}"
+                "jj_server_rpc_duration_seconds_bucket{{le=\"{label}\"}} {cumulative}"
             );
         }
         cumulative = cumulative.saturating_add(raw_buckets[HISTOGRAM_BOUNDS_SECS.len()]);
         let _ = writeln!(
             out,
-            "cloudjj_rpc_duration_seconds_bucket{{le=\"+Inf\"}} {cumulative}"
+            "jj_server_rpc_duration_seconds_bucket{{le=\"+Inf\"}} {cumulative}"
         );
-        let _ = writeln!(out, "cloudjj_rpc_duration_seconds_sum {sum_secs:.6}");
-        let _ = writeln!(out, "cloudjj_rpc_duration_seconds_count {cumulative}");
+        let _ = writeln!(out, "jj_server_rpc_duration_seconds_sum {sum_secs:.6}");
+        let _ = writeln!(out, "jj_server_rpc_duration_seconds_count {cumulative}");
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_sql_tx_retries_total Total number of Spanner and PostgreSQL metadata transaction retries (SQLite relies on PRAGMA busy_timeout internally and reports 0; metric name retained for dashboard compatibility)."
+            "# HELP jj_server_sql_tx_retries_total Total number of Spanner and PostgreSQL metadata transaction retries (SQLite relies on PRAGMA busy_timeout internally and reports 0; metric name retained for dashboard compatibility)."
         );
-        let _ = writeln!(out, "# TYPE cloudjj_sql_tx_retries_total counter");
-        let _ = writeln!(out, "cloudjj_sql_tx_retries_total {db_tx_retries}");
+        let _ = writeln!(out, "# TYPE jj_server_sql_tx_retries_total counter");
+        let _ = writeln!(out, "jj_server_sql_tx_retries_total {db_tx_retries}");
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_reconcile_op_heads_total Total number of ReconcileOpHeads outcomes."
+            "# HELP jj_server_reconcile_op_heads_total Total number of ReconcileOpHeads outcomes."
         );
-        let _ = writeln!(out, "# TYPE cloudjj_reconcile_op_heads_total counter");
+        let _ = writeln!(out, "# TYPE jj_server_reconcile_op_heads_total counter");
         let _ = writeln!(
             out,
-            "cloudjj_reconcile_op_heads_total{{outcome=\"merged\"}} {reconcile_merged}"
-        );
-        let _ = writeln!(
-            out,
-            "cloudjj_reconcile_op_heads_total{{outcome=\"client_fallback\"}} {reconcile_fallback}"
+            "jj_server_reconcile_op_heads_total{{outcome=\"merged\"}} {reconcile_merged}"
         );
         let _ = writeln!(
             out,
-            "# HELP cloudjj_reconcile_kill_switch_bypass_total Total number of ReconcileOpHeads calls bypassed by the per-repo kill switch (subset of client_fallback)."
+            "jj_server_reconcile_op_heads_total{{outcome=\"client_fallback\"}} {reconcile_fallback}"
         );
         let _ = writeln!(
             out,
-            "# TYPE cloudjj_reconcile_kill_switch_bypass_total counter"
+            "# HELP jj_server_reconcile_kill_switch_bypass_total Total number of ReconcileOpHeads calls bypassed by the per-repo kill switch (subset of client_fallback)."
         );
         let _ = writeln!(
             out,
-            "cloudjj_reconcile_kill_switch_bypass_total {reconcile_kill_switch_bypass}"
+            "# TYPE jj_server_reconcile_kill_switch_bypass_total counter"
         );
         let _ = writeln!(
             out,
-            "# HELP cloudjj_reconcile_kill_switch_quarantine_total Total number of ReconcileOpHeads, UpdateOpHeads, and PublishOperation calls rejected with FAILED_PRECONDITION by the per-repo quarantine kill switch."
+            "jj_server_reconcile_kill_switch_bypass_total {reconcile_kill_switch_bypass}"
         );
         let _ = writeln!(
             out,
-            "# TYPE cloudjj_reconcile_kill_switch_quarantine_total counter"
+            "# HELP jj_server_reconcile_kill_switch_quarantine_total Total number of ReconcileOpHeads, UpdateOpHeads, and PublishOperation calls rejected with FAILED_PRECONDITION by the per-repo quarantine kill switch."
         );
         let _ = writeln!(
             out,
-            "cloudjj_reconcile_kill_switch_quarantine_total {reconcile_kill_switch_quarantine}"
+            "# TYPE jj_server_reconcile_kill_switch_quarantine_total counter"
         );
         let _ = writeln!(
             out,
-            "# HELP cloudjj_reconcile_kill_switch_active_repos Current number of repositories overridden by the per-repo reconciliation kill switch."
+            "jj_server_reconcile_kill_switch_quarantine_total {reconcile_kill_switch_quarantine}"
         );
         let _ = writeln!(
             out,
-            "# TYPE cloudjj_reconcile_kill_switch_active_repos gauge"
+            "# HELP jj_server_reconcile_kill_switch_active_repos Current number of repositories overridden by the per-repo reconciliation kill switch."
         );
         let _ = writeln!(
             out,
-            "cloudjj_reconcile_kill_switch_active_repos{{mode=\"bypass\"}} {kill_switch_bypass_repos}"
+            "# TYPE jj_server_reconcile_kill_switch_active_repos gauge"
         );
         let _ = writeln!(
             out,
-            "cloudjj_reconcile_kill_switch_active_repos{{mode=\"quarantine\"}} {kill_switch_quarantine_repos}"
+            "jj_server_reconcile_kill_switch_active_repos{{mode=\"bypass\"}} {kill_switch_bypass_repos}"
+        );
+        let _ = writeln!(
+            out,
+            "jj_server_reconcile_kill_switch_active_repos{{mode=\"quarantine\"}} {kill_switch_quarantine_repos}"
         );
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_blob_cache_requests_total Total number of cacheable server blob cache lookups."
+            "# HELP jj_server_blob_cache_requests_total Total number of cacheable server blob cache lookups."
         );
-        let _ = writeln!(out, "# TYPE cloudjj_blob_cache_requests_total counter");
+        let _ = writeln!(out, "# TYPE jj_server_blob_cache_requests_total counter");
         let _ = writeln!(
             out,
-            "cloudjj_blob_cache_requests_total{{result=\"hit\"}} {}",
+            "jj_server_blob_cache_requests_total{{result=\"hit\"}} {}",
             repl.cache_hits
         );
         let _ = writeln!(
             out,
-            "cloudjj_blob_cache_requests_total{{result=\"miss\"}} {}",
+            "jj_server_blob_cache_requests_total{{result=\"miss\"}} {}",
             repl.cache_misses
         );
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_blob_local_hits_total Total number of replicated blob reads served from the local blob store."
+            "# HELP jj_server_blob_local_hits_total Total number of replicated blob reads served from the local blob store."
         );
-        let _ = writeln!(out, "# TYPE cloudjj_blob_local_hits_total counter");
-        let _ = writeln!(out, "cloudjj_blob_local_hits_total {}", repl.local_hits);
+        let _ = writeln!(out, "# TYPE jj_server_blob_local_hits_total counter");
+        let _ = writeln!(out, "jj_server_blob_local_hits_total {}", repl.local_hits);
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_blob_local_corruption_total Total number of corrupted or size-mismatched local blob payloads detected during replicated reads."
+            "# HELP jj_server_blob_local_corruption_total Total number of corrupted or size-mismatched local blob payloads detected during replicated reads."
         );
-        let _ = writeln!(out, "# TYPE cloudjj_blob_local_corruption_total counter");
+        let _ = writeln!(out, "# TYPE jj_server_blob_local_corruption_total counter");
         let _ = writeln!(
             out,
-            "cloudjj_blob_local_corruption_total {}",
+            "jj_server_blob_local_corruption_total {}",
             repl.local_corruption
         );
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_blob_origin_fallbacks_total Total number of replicated blob reads served via peer/origin fallback."
+            "# HELP jj_server_blob_origin_fallbacks_total Total number of replicated blob reads served via peer/origin fallback."
         );
-        let _ = writeln!(out, "# TYPE cloudjj_blob_origin_fallbacks_total counter");
+        let _ = writeln!(out, "# TYPE jj_server_blob_origin_fallbacks_total counter");
         let _ = writeln!(
             out,
-            "cloudjj_blob_origin_fallbacks_total {}",
+            "jj_server_blob_origin_fallbacks_total {}",
             repl.origin_fallbacks
         );
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_blob_read_repairs_total Total number of replicated blob read-repair outcomes."
+            "# HELP jj_server_blob_read_repairs_total Total number of replicated blob read-repair outcomes."
         );
-        let _ = writeln!(out, "# TYPE cloudjj_blob_read_repairs_total counter");
+        let _ = writeln!(out, "# TYPE jj_server_blob_read_repairs_total counter");
         let _ = writeln!(
             out,
-            "cloudjj_blob_read_repairs_total{{outcome=\"completed\"}} {}",
+            "jj_server_blob_read_repairs_total{{outcome=\"completed\"}} {}",
             repl.read_repairs_completed
         );
         let _ = writeln!(
             out,
-            "cloudjj_blob_read_repairs_total{{outcome=\"deduplicated\"}} {}",
+            "jj_server_blob_read_repairs_total{{outcome=\"deduplicated\"}} {}",
             repl.read_repairs_deduplicated
         );
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_blob_visibility_lag_retries_total Total number of replication visibility-lag retry sleeps."
+            "# HELP jj_server_blob_visibility_lag_retries_total Total number of replication visibility-lag retry sleeps."
         );
         let _ = writeln!(
             out,
-            "# TYPE cloudjj_blob_visibility_lag_retries_total counter"
+            "# TYPE jj_server_blob_visibility_lag_retries_total counter"
         );
         let _ = writeln!(
             out,
-            "cloudjj_blob_visibility_lag_retries_total {}",
+            "jj_server_blob_visibility_lag_retries_total {}",
             repl.visibility_lag_retries
         );
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_blob_singleflight_coalesced_total Total number of concurrent blob fetches coalesced via singleflight."
+            "# HELP jj_server_blob_singleflight_coalesced_total Total number of concurrent blob fetches coalesced via singleflight."
         );
         let _ = writeln!(
             out,
-            "# TYPE cloudjj_blob_singleflight_coalesced_total counter"
+            "# TYPE jj_server_blob_singleflight_coalesced_total counter"
         );
         let _ = writeln!(
             out,
-            "cloudjj_blob_singleflight_coalesced_total {}",
+            "jj_server_blob_singleflight_coalesced_total {}",
             repl.singleflight_coalesced
         );
 
         let _ = writeln!(
             out,
-            "# HELP cloudjj_panics_total Total number of caught panics in gRPC request handlers."
+            "# HELP jj_server_panics_total Total number of caught panics in gRPC request handlers."
         );
-        let _ = writeln!(out, "# TYPE cloudjj_panics_total counter");
-        let _ = writeln!(out, "cloudjj_panics_total {panics_total}");
+        let _ = writeln!(out, "# TYPE jj_server_panics_total counter");
+        let _ = writeln!(out, "jj_server_panics_total {panics_total}");
 
         out
     }
 }
 
 /// Tower layer that records per-RPC durations into [`ServerMetrics`] only for the
-/// authenticated Commit Cloud services (`/commit_cloud.backend.BackendService/*`,
-/// `/commit_cloud.op_store.OpStoreService/*`, `/commit_cloud.workspace.WorkspaceService/*`),
+/// authenticated JJ Server services (`/jj_server.backend.BackendService/*`,
+/// `/jj_server.op_store.OpStoreService/*`, `/jj_server.workspace.WorkspaceService/*`),
 /// skipping gRPC health check probes, unknown gRPC/HTTP paths that bypass per-service auth,
 /// and `UNAUTHENTICATED` rejections (`grpc-status: 16`) so readiness polling or
 /// unauthenticated request floods cannot skew latency percentiles. For server-streaming RPCs
@@ -1001,10 +1004,10 @@ mod tests {
         assert!((snap.rpc_p95_ms - 95.0).abs() < 1e-6);
 
         let prom = metrics.render_prometheus();
-        assert!(prom.contains("cloudjj_rpc_duration_seconds_count 100\n"));
-        assert!(prom.contains("cloudjj_rpc_duration_seconds_bucket{le=\"+Inf\"} 100\n"));
-        assert!(prom.contains("cloudjj_rpc_duration_seconds_bucket{le=\"0.05\"} 50\n"));
-        assert!(prom.contains("cloudjj_rpc_duration_seconds_bucket{le=\"0.1\"} 100\n"));
+        assert!(prom.contains("jj_server_rpc_duration_seconds_count 100\n"));
+        assert!(prom.contains("jj_server_rpc_duration_seconds_bucket{le=\"+Inf\"} 100\n"));
+        assert!(prom.contains("jj_server_rpc_duration_seconds_bucket{le=\"0.05\"} 50\n"));
+        assert!(prom.contains("jj_server_rpc_duration_seconds_bucket{le=\"0.1\"} 100\n"));
     }
 
     #[test]
@@ -1018,7 +1021,7 @@ mod tests {
             };
         }
         let prom = metrics.render_prometheus();
-        assert!(prom.contains("cloudjj_rpc_duration_seconds_count 1\n"));
+        assert!(prom.contains("jj_server_rpc_duration_seconds_count 1\n"));
     }
 
     #[tokio::test]
@@ -1059,12 +1062,12 @@ mod tests {
             "/",
             "/unknown.Service/Probe",
             "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
-            "/commit_cloud.backend.BackendService/",
-            "/commit_cloud.op_store.OpStoreService/",
-            "/commit_cloud.workspace.WorkspaceService/",
-            "/commit_cloud.backend.BackendService/Unauth",
-            "/commit_cloud.op_store.OpStoreService/Unauth",
-            "/commit_cloud.workspace.WorkspaceService/Unauth",
+            "/jj_server.backend.BackendService/",
+            "/jj_server.op_store.OpStoreService/",
+            "/jj_server.workspace.WorkspaceService/",
+            "/jj_server.backend.BackendService/Unauth",
+            "/jj_server.op_store.OpStoreService/Unauth",
+            "/jj_server.workspace.WorkspaceService/Unauth",
         ] {
             let req = http::Request::builder().uri(uri).body(()).unwrap();
             svc.call(req).await.unwrap();
@@ -1072,14 +1075,14 @@ mod tests {
         assert!(
             metrics
                 .render_prometheus()
-                .contains("cloudjj_rpc_duration_seconds_count 0\n"),
+                .contains("jj_server_rpc_duration_seconds_count 0\n"),
             "health probes, unknown paths, and UNAUTHENTICATED responses must not be recorded"
         );
 
         for uri in [
-            "/commit_cloud.backend.BackendService/Ok",
-            "/commit_cloud.op_store.OpStoreService/NotFound",
-            "/commit_cloud.workspace.WorkspaceService/Ok",
+            "/jj_server.backend.BackendService/Ok",
+            "/jj_server.op_store.OpStoreService/NotFound",
+            "/jj_server.workspace.WorkspaceService/Ok",
         ] {
             let req = http::Request::builder().uri(uri).body(()).unwrap();
             svc.call(req).await.unwrap();
@@ -1087,8 +1090,8 @@ mod tests {
         assert!(
             metrics
                 .render_prometheus()
-                .contains("cloudjj_rpc_duration_seconds_count 3\n"),
-            "authenticated Commit Cloud service responses must be recorded"
+                .contains("jj_server_rpc_duration_seconds_count 3\n"),
+            "authenticated JJ Server service responses must be recorded"
         );
     }
 
@@ -1131,21 +1134,21 @@ mod tests {
 
         let prom = metrics.render_prometheus();
         for expected in [
-            "cloudjj_blob_cache_requests_total{result=\"hit\"} 11\n",
-            "cloudjj_blob_cache_requests_total{result=\"miss\"} 3\n",
-            "cloudjj_blob_local_hits_total 7\n",
-            "cloudjj_blob_local_corruption_total 2\n",
-            "cloudjj_blob_origin_fallbacks_total 5\n",
-            "cloudjj_blob_read_repairs_total{outcome=\"completed\"} 4\n",
-            "cloudjj_blob_read_repairs_total{outcome=\"deduplicated\"} 6\n",
-            "cloudjj_blob_visibility_lag_retries_total 8\n",
-            "cloudjj_blob_singleflight_coalesced_total 9\n",
+            "jj_server_blob_cache_requests_total{result=\"hit\"} 11\n",
+            "jj_server_blob_cache_requests_total{result=\"miss\"} 3\n",
+            "jj_server_blob_local_hits_total 7\n",
+            "jj_server_blob_local_corruption_total 2\n",
+            "jj_server_blob_origin_fallbacks_total 5\n",
+            "jj_server_blob_read_repairs_total{outcome=\"completed\"} 4\n",
+            "jj_server_blob_read_repairs_total{outcome=\"deduplicated\"} 6\n",
+            "jj_server_blob_visibility_lag_retries_total 8\n",
+            "jj_server_blob_singleflight_coalesced_total 9\n",
         ] {
             assert!(prom.contains(expected), "missing {expected:?} in:\n{prom}");
         }
         assert!(
             prom.contains(
-                "# HELP cloudjj_sql_tx_retries_total Total number of Spanner and PostgreSQL metadata transaction retries (SQLite relies on PRAGMA busy_timeout internally and reports 0; metric name retained for dashboard compatibility).\n"
+                "# HELP jj_server_sql_tx_retries_total Total number of Spanner and PostgreSQL metadata transaction retries (SQLite relies on PRAGMA busy_timeout internally and reports 0; metric name retained for dashboard compatibility).\n"
             ),
             "unexpected db_tx_retries HELP text in:\n{prom}"
         );
@@ -1183,13 +1186,15 @@ mod tests {
         assert_eq!(snap.reconcile_kill_switch_quarantine_repos, 1);
 
         let prom = metrics.render_prometheus();
-        assert!(prom.contains("cloudjj_reconcile_op_heads_total{outcome=\"merged\"} 0\n"));
-        assert!(prom.contains("cloudjj_reconcile_op_heads_total{outcome=\"client_fallback\"} 2\n"));
-        assert!(prom.contains("cloudjj_reconcile_kill_switch_bypass_total 1\n"));
-        assert!(prom.contains("cloudjj_reconcile_kill_switch_quarantine_total 2\n"));
-        assert!(prom.contains("cloudjj_reconcile_kill_switch_active_repos{mode=\"bypass\"} 2\n"));
+        assert!(prom.contains("jj_server_reconcile_op_heads_total{outcome=\"merged\"} 0\n"));
         assert!(
-            prom.contains("cloudjj_reconcile_kill_switch_active_repos{mode=\"quarantine\"} 1\n")
+            prom.contains("jj_server_reconcile_op_heads_total{outcome=\"client_fallback\"} 2\n")
+        );
+        assert!(prom.contains("jj_server_reconcile_kill_switch_bypass_total 1\n"));
+        assert!(prom.contains("jj_server_reconcile_kill_switch_quarantine_total 2\n"));
+        assert!(prom.contains("jj_server_reconcile_kill_switch_active_repos{mode=\"bypass\"} 2\n"));
+        assert!(
+            prom.contains("jj_server_reconcile_kill_switch_active_repos{mode=\"quarantine\"} 1\n")
         );
         assert!(
             !prom.contains("\n\n"),
@@ -1207,11 +1212,11 @@ mod tests {
         let updated_prom = metrics.render_prometheus();
         assert!(
             updated_prom
-                .contains("cloudjj_reconcile_kill_switch_active_repos{mode=\"bypass\"} 0\n")
+                .contains("jj_server_reconcile_kill_switch_active_repos{mode=\"bypass\"} 0\n")
         );
         assert!(
             updated_prom
-                .contains("cloudjj_reconcile_kill_switch_active_repos{mode=\"quarantine\"} 2\n")
+                .contains("jj_server_reconcile_kill_switch_active_repos{mode=\"quarantine\"} 2\n")
         );
 
         // Legacy `/statz` JSON without the kill-switch fields deserializes cleanly via serde(default).
@@ -1242,7 +1247,7 @@ mod tests {
         assert!(
             metrics
                 .render_prometheus()
-                .contains("cloudjj_panics_total 0\n")
+                .contains("jj_server_panics_total 0\n")
         );
 
         metrics.record_panic();
@@ -1251,7 +1256,7 @@ mod tests {
         assert!(
             metrics
                 .render_prometheus()
-                .contains("cloudjj_panics_total 2\n")
+                .contains("jj_server_panics_total 2\n")
         );
     }
 }

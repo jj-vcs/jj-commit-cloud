@@ -14,7 +14,7 @@
 
 syntax = "proto3";
 
-package commit_cloud.op_store;
+package jj_server.op_store;
 
 // Operation log, repository view, and operation-head coordination service
 // backing `jj_lib::op_store::OpStore` and

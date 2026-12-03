@@ -82,7 +82,7 @@ async fn test_cli_workflow_against_spanner_emulator_backend() {
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             ws_a.server_url(),

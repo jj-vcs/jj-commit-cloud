@@ -18,19 +18,19 @@
 //! # Authority and Crash-Safety Ordering
 //! Write RPCs for strictly content-addressed payloads (`WriteFile`, `WriteFileStream`,
 //! `WriteSymlink`, `WriteTree`, `WriteView`, `WriteOperation`, and `PublishOperation`) succeed
-//! on jj-cc-server before populating local L1/L2 cache; `WriteCommit` forwards without
+//! on jj-server before populating local L1/L2 cache; `WriteCommit` forwards without
 //! write-through so `ReadCommit` always caches the server's authoritative first-writer commit.
 //!
 //! # Concurrency and Merge Invariants
 //! Shared CAS objects (`Tree`, `File`, `Symlink`) authorize a [`CacheScope`] only on direct
 //! upstream reads or direct uploads (never transitively from parent commits or trees). Cached
 //! `TreeEntry` lists persist in UTF-8 byte order (`"foo" < "foo.rs"`); mutable head and
-//! workspace RPCs forward straight through to jj-cc-server.
+//! workspace RPCs forward straight through to jj-server.
 //!
 //! # Cross-Process and RPC Boundaries
-//! Outbound clients match `cc_common::MAX_GRPC_MESSAGE_BYTES` (`64 MiB`). Every RPC enforces
-//! `x-jj-cc-daemon-wire-version`. Authenticated callers resolve through a RAM-only `<= 30s`
-//! positive map (`SHA256(auth) -> x-jj-cc-caller-key` from upstream response metadata only,
+//! Outbound clients match `jj_server_common::MAX_GRPC_MESSAGE_BYTES` (`64 MiB`). Every RPC enforces
+//! `x-jj-server-daemon-wire-version`. Authenticated callers resolve through a RAM-only `<= 30s`
+//! positive map (`SHA256(auth) -> x-jj-server-caller-key` from upstream response metadata only,
 //! falling back to auth fingerprints and evicting on `UNAUTHENTICATED`). `ReadFile` and
 //! `WriteFileStream` stream with `<= 4 MiB` RAM, spilling to staging up to `max_l2_object_bytes`.
 
@@ -40,8 +40,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cc_common::MAX_GRPC_MESSAGE_BYTES;
-use cc_common::backend::backend_service_client::BackendServiceClient;
+use jj_server_common::MAX_GRPC_MESSAGE_BYTES;
+use jj_server_common::backend::backend_service_client::BackendServiceClient;
 use lru::LruCache;
 use tonic::Status;
 use tonic::metadata::MetadataMap;
@@ -61,7 +61,7 @@ mod op_store;
 mod tests;
 mod workspace;
 
-/// Maximum entries returned in a single paginated `ReadTree` slice, matching `jj-cc-server`.
+/// Maximum entries returned in a single paginated `ReadTree` slice, matching `jj-server`.
 const MAX_TREE_PAGE_SIZE: usize = 20_000;
 
 /// Maximum total entries buffered when assembling a paginated cold `ReadTree` response.
@@ -99,9 +99,9 @@ type VerifiedCallerKey = (String, [u8; 32]);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CallerIsolation {
-    /// Server-verified 64-char lowercase hex SHA-256 caller key from `x-jj-cc-caller-key`.
+    /// Server-verified 64-char lowercase hex SHA-256 caller key from `x-jj-server-caller-key`.
     Verified(String),
-    /// Upstream server did not emit `x-jj-cc-caller-key` (static Bearer auth or older server);
+    /// Upstream server did not emit `x-jj-server-caller-key` (static Bearer auth or older server);
     /// fall back to keying the scope by the normalized `Authorization`-header fingerprint.
     RawAuthFallback,
 }
@@ -190,15 +190,17 @@ pub(super) enum ResolvedScope {
 }
 
 fn parse_upstream_caller_headers(meta: &MetadataMap) -> ParsedCallerHeaders<'_> {
-    let mut keys = meta.get_all(cc_common::CALLER_KEY_HEADER).iter();
-    let mut ttls = meta.get_all(cc_common::CALLER_TTL_SECS_HEADER).iter();
+    let mut keys = meta.get_all(jj_server_common::CALLER_KEY_HEADER).iter();
+    let mut ttls = meta
+        .get_all(jj_server_common::CALLER_TTL_SECS_HEADER)
+        .iter();
     match (keys.next(), keys.next(), ttls.next(), ttls.next()) {
         (None, _, None, _) => ParsedCallerHeaders::Absent,
         (Some(key_val), None, Some(ttl_val), None) => {
             let (Ok(key_str), Ok(ttl_str)) = (key_val.to_str(), ttl_val.to_str()) else {
                 return ParsedCallerHeaders::Invalid;
             };
-            if !cc_common::is_valid_caller_key_hex(key_str)
+            if !jj_server_common::is_valid_caller_key_hex(key_str)
                 || ttl_str.is_empty()
                 || !ttl_str.bytes().all(|b| b.is_ascii_digit())
             {
@@ -209,7 +211,7 @@ fn parse_upstream_caller_headers(meta: &MetadataMap) -> ParsedCallerHeaders<'_> 
             };
             ParsedCallerHeaders::Verified {
                 key_hex: key_str,
-                ttl_secs: ttl_secs.min(cc_common::MAX_CALLER_IDENTITY_TTL_SECS),
+                ttl_secs: ttl_secs.min(jj_server_common::MAX_CALLER_IDENTITY_TTL_SECS),
             }
         }
         _ => ParsedCallerHeaders::Invalid,
@@ -301,7 +303,7 @@ fn write_stats_file(path: &Path, stats: &CacheStatsSnapshot) {
 }
 
 fn validate_optional_path(path: &str) -> Result<(), Status> {
-    cc_common::validate_optional_repo_path(path).map_err(Status::invalid_argument)
+    jj_server_common::validate_optional_repo_path(path).map_err(Status::invalid_argument)
 }
 
 fn backend_client(channel: Channel) -> BackendServiceClient<Channel> {
@@ -654,7 +656,7 @@ impl DaemonProxy {
                 insert_if_fresh(
                     &mut state,
                     CallerIsolation::RawAuthFallback,
-                    cc_common::MAX_CALLER_IDENTITY_TTL_SECS,
+                    jj_server_common::MAX_CALLER_IDENTITY_TTL_SECS,
                 );
                 CacheScope::new_with_auth(target_url, namespace_id, Some(auth))
             }

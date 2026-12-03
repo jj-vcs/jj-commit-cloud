@@ -15,7 +15,7 @@
 use std::fs;
 
 #[tokio::test]
-async fn test_cc_init_creates_local_workspace() {
+async fn test_server_init_creates_local_workspace() {
     let workspace = testutils::TestWorkspace::init().await;
     let repo_path = workspace.repo_path();
 
@@ -27,11 +27,11 @@ async fn test_cc_init_creates_local_workspace() {
 
     let store_type = fs::read_to_string(jj_store_path.join("type"))
         .expect("The store type file should be readable");
-    assert_eq!(store_type, "commit_cloud");
+    assert_eq!(store_type, "jj_server");
 
     let index_type = fs::read_to_string(repo_path.join(".jj/repo/index/type"))
         .expect("The index type file should be readable");
-    assert_eq!(index_type, "commit_cloud");
+    assert_eq!(index_type, "jj_server");
 
     let config_content = fs::read_to_string(jj_store_path.join("config.toml"))
         .expect("The config.toml file should be readable");
@@ -60,7 +60,7 @@ async fn test_cc_init_creates_local_workspace() {
 }
 
 #[tokio::test]
-async fn test_cc_init_registers_repository() {
+async fn test_server_init_registers_repository() {
     let workspace = testutils::TestWorkspace::init().await;
     let repo_path = workspace.repo_path();
 
@@ -74,34 +74,35 @@ async fn test_cc_init_registers_repository() {
         .and_then(|v| v.as_str())
         .expect("The repo_id field should exist and be a string");
 
-    let mut client = cc_common::backend::backend_service_client::BackendServiceClient::connect(
-        workspace.server_url().to_string(),
-    )
-    .await
-    .expect("gRPC connection to test server should have succeeded");
+    let mut client =
+        jj_server_common::backend::backend_service_client::BackendServiceClient::connect(
+            workspace.server_url().to_string(),
+        )
+        .await
+        .expect("gRPC connection to test server should have succeeded");
 
-    let request = tonic::Request::new(cc_common::backend::ReadCommitRequest {
+    let request = tonic::Request::new(jj_server_common::backend::ReadCommitRequest {
         project_id: repo_id_str.to_string(),
-        commit_id: vec![1u8; cc_common::COMMIT_ID_LENGTH], // Dummy commit ID
+        commit_id: vec![1u8; jj_server_common::COMMIT_ID_LENGTH], // Dummy commit ID
     });
 
     let err = client.read_commit(request).await.unwrap_err();
     assert_eq!(
         err.message(),
-        "commit should have been present in cloud database",
-        "Repository was not registered in the cloud server!"
+        "commit should have been present in commit storage",
+        "Repository was not registered on the server!"
     );
 }
 
 #[tokio::test]
-async fn test_cc_init_fails_on_invalid_server_addr() {
+async fn test_server_init_fails_on_invalid_server_addr() {
     let daemons = testutils::DaemonSandbox::new();
     let mut cmd = daemons.jj_cmd();
 
     cmd.env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             "http://invalid-server-domain-does-not-exist:9999",
@@ -113,7 +114,7 @@ async fn test_cc_init_fails_on_invalid_server_addr() {
 }
 
 #[tokio::test]
-async fn test_cc_init_rejects_colliding_workspace_name_on_attach_and_create() {
+async fn test_server_init_rejects_colliding_workspace_name_on_attach_and_create() {
     let ws_a = testutils::TestWorkspace::init().await;
     let config_content =
         fs::read_to_string(ws_a.repo_path().join(".jj/repo/store/config.toml")).unwrap();
@@ -149,7 +150,7 @@ async fn test_cc_init_rejects_colliding_workspace_name_on_attach_and_create() {
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             ws_a.server_url(),
@@ -179,7 +180,7 @@ async fn test_cc_init_rejects_colliding_workspace_name_on_attach_and_create() {
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             ws_a.server_url(),
@@ -208,7 +209,13 @@ async fn test_cc_init_rejects_colliding_workspace_name_on_attach_and_create() {
     // Existing `default` workspace remains intact in both the shared view and WorkspaceService.
     let status_out = String::from_utf8(
         ws_a.jj_cmd()
-            .args(["cc", "workspace", "status", "--workspace-name", "default"])
+            .args([
+                "server",
+                "workspace",
+                "status",
+                "--workspace-name",
+                "default",
+            ])
             .assert()
             .success()
             .get_output()
@@ -228,7 +235,7 @@ async fn test_cc_init_rejects_colliding_workspace_name_on_attach_and_create() {
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             ws_a.server_url(),
@@ -249,7 +256,7 @@ async fn test_cc_init_rejects_colliding_workspace_name_on_attach_and_create() {
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             ws_a.server_url(),
@@ -264,7 +271,7 @@ async fn test_cc_init_rejects_colliding_workspace_name_on_attach_and_create() {
 }
 
 #[tokio::test]
-async fn test_cc_init_rolls_back_workspace_on_index_commit_failure() {
+async fn test_server_init_rolls_back_workspace_on_index_commit_failure() {
     let ws_a = testutils::TestWorkspace::init().await;
     let config_content =
         fs::read_to_string(ws_a.repo_path().join(".jj/repo/store/config.toml")).unwrap();
@@ -280,7 +287,7 @@ async fn test_cc_init_rolls_back_workspace_on_index_commit_failure() {
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             ws_a.server_url(),
@@ -319,9 +326,9 @@ async fn test_cc_init_rolls_back_workspace_on_index_commit_failure() {
         "failed init workspace must be rolled back from shared view: {ws_list}"
     );
 
-    let cc_ws_list = String::from_utf8(
+    let server_ws_list = String::from_utf8(
         ws_a.jj_cmd()
-            .args(["cc", "workspace", "list"])
+            .args(["server", "workspace", "list"])
             .assert()
             .success()
             .get_output()
@@ -330,13 +337,13 @@ async fn test_cc_init_rolls_back_workspace_on_index_commit_failure() {
     )
     .unwrap();
     assert!(
-        cc_ws_list.contains("default (") && !cc_ws_list.contains("ws-failed-index"),
-        "failed init workspace must be deleted from WorkspaceService: {cc_ws_list}"
+        server_ws_list.contains("default (") && !server_ws_list.contains("ws-failed-index"),
+        "failed init workspace must be deleted from WorkspaceService: {server_ws_list}"
     );
 }
 
 #[tokio::test]
-async fn test_cc_init_failed_existing_repo_does_not_delete_existing_or_racing_workspace() {
+async fn test_server_init_failed_existing_repo_does_not_delete_existing_or_racing_workspace() {
     let ws_a = testutils::TestWorkspace::init().await;
     let config_content =
         fs::read_to_string(ws_a.repo_path().join(".jj/repo/store/config.toml")).unwrap();
@@ -365,7 +372,7 @@ async fn test_cc_init_failed_existing_repo_does_not_delete_existing_or_racing_wo
             .env("JJ_USER", "Init Winner")
             .env("JJ_EMAIL", "winner@example.com")
             .args([
-                "cc",
+                "server",
                 "init",
                 "--server",
                 ws_a.server_url(),
@@ -383,7 +390,7 @@ async fn test_cc_init_failed_existing_repo_does_not_delete_existing_or_racing_wo
             .env("JJ_EMAIL", "loser@example.com");
         if use_existing_dot_jj {
             bad_cmd.args([
-                "cc",
+                "server",
                 "init",
                 "--server",
                 ws_a.server_url(),
@@ -395,7 +402,7 @@ async fn test_cc_init_failed_existing_repo_does_not_delete_existing_or_racing_wo
             ]);
         } else {
             bad_cmd.args([
-                "cc",
+                "server",
                 "init",
                 "--server",
                 ws_a.server_url(),
@@ -473,12 +480,12 @@ async fn test_cc_init_failed_existing_repo_does_not_delete_existing_or_racing_wo
             .current_dir(&good_dest)
             .env("JJ_USER", "Init Winner")
             .env("JJ_EMAIL", "winner@example.com")
-            .args(["cc", "workspace", "status"])
+            .args(["server", "workspace", "status"])
             .output()
             .unwrap();
         assert!(
             ws_status.status.success(),
-            "round {round}: `jj cc workspace status` failed: {}",
+            "round {round}: `jj server workspace status` failed: {}",
             String::from_utf8_lossy(&ws_status.stderr)
         );
         let ws_status_stdout = String::from_utf8_lossy(&ws_status.stdout);
@@ -490,7 +497,7 @@ async fn test_cc_init_failed_existing_repo_does_not_delete_existing_or_racing_wo
 }
 
 #[tokio::test]
-async fn test_cc_init_concurrent_same_destination_preserves_winner_dirs() {
+async fn test_server_init_concurrent_same_destination_preserves_winner_dirs() {
     let ws_a = testutils::TestWorkspace::init().await;
     let config_content =
         fs::read_to_string(ws_a.repo_path().join(".jj/repo/store/config.toml")).unwrap();
@@ -501,7 +508,7 @@ async fn test_cc_init_concurrent_same_destination_preserves_winner_dirs() {
     let xdg = parent.path().join("xdg");
     fs::create_dir_all(&xdg).unwrap();
 
-    // Race two `jj cc init` processes on the exact same destination path: even rounds use a
+    // Race two `jj server init` processes on the exact same destination path: even rounds use a
     // pre-existing empty directory (without `.jj`), odd rounds use a brand-new directory.
     // Exactly one must win `mkdir .jj`, the loser must fail with "already exists", and the
     // loser's cleanup must never delete the winner's `.jj` or destination directory.
@@ -518,7 +525,7 @@ async fn test_cc_init_concurrent_same_destination_preserves_winner_dirs() {
                 .env("JJ_USER", "Race Tester")
                 .env("JJ_EMAIL", "race@example.com")
                 .args([
-                    "cc",
+                    "server",
                     "init",
                     "--server",
                     ws_a.server_url(),

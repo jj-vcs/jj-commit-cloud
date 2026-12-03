@@ -15,7 +15,7 @@
 //! Crash-safe Google Cloud resource teardown for `cargo xtask down`.
 //!
 //! # Authority and Crash-Safety Ordering
-//! Deletes compute resources first and removes each identifier from `.jj-cc/<env>.json` as soon
+//! Deletes compute resources first and removes each identifier from `.jj-server/<env>.json` as soon
 //! as deletion succeeds so partial failures converge on retry. Shared storage (Spanner instance
 //! and database, Cloud Storage buckets, GKE cluster) is removed only with `--purge` and only
 //! when this environment created it; whenever created cloud storage remains, a storage-only

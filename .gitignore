@@ -1,5 +1,5 @@
 /target
-/.jj-cc
+/.jj-server
 /bin
 **/*.rs.bk
 *.pdb

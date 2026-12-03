@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cc_common::backend::Commit as ProtoCommit;
-use cc_common::op_store::{Operation as ProtoOperation, View as ProtoView};
+use jj_server_common::backend::Commit as ProtoCommit;
+use jj_server_common::op_store::{Operation as ProtoOperation, View as ProtoView};
 
 use super::super::{
     ReconcileKillSwitch, ReconcileOutcome, ReconcilePolicyError, ReconcileRepoMode,
@@ -39,7 +39,7 @@ async fn seed_divergent_repo(
     c2_byte: u8,
 ) -> (Vec<u8>, Vec<u8>) {
     store.register_repo(repo_id, None).await.unwrap();
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let c1 = vec![c1_byte; 20];
     let c2 = vec![c2_byte; 20];
     for cid in [&c1, &c2] {
@@ -47,7 +47,11 @@ async fn seed_divergent_repo(
             .put_commit(
                 repo_id,
                 cid,
-                &make_test_proto_commit(cid, cid[0], cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+                &make_test_proto_commit(
+                    cid,
+                    cid[0],
+                    jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                ),
             )
             .await
             .unwrap();
@@ -336,7 +340,7 @@ impl MetadataStore for KillSwitchSpyMetadataStore {
         &self,
         project_id: &str,
         tree_id: &[u8],
-    ) -> StoreResult<Option<Vec<cc_common::backend::TreeEntry>>> {
+    ) -> StoreResult<Option<Vec<jj_server_common::backend::TreeEntry>>> {
         self.record_call();
         self.inner.get_tree(project_id, tree_id).await
     }
@@ -344,7 +348,7 @@ impl MetadataStore for KillSwitchSpyMetadataStore {
         &self,
         project_id: &str,
         tree_id: &[u8],
-        entries: &[cc_common::backend::TreeEntry],
+        entries: &[jj_server_common::backend::TreeEntry],
     ) -> StoreResult<()> {
         self.record_write();
         self.inner.put_tree(project_id, tree_id, entries).await
@@ -623,13 +627,13 @@ impl MetadataStore for KillSwitchSpyMetadataStore {
         &self,
         repo_id: &str,
         workspace_name: &str,
-    ) -> StoreResult<Option<cc_common::workspace::WorkspaceState>> {
+    ) -> StoreResult<Option<jj_server_common::workspace::WorkspaceState>> {
         self.record_call();
         self.inner.get_workspace(repo_id, workspace_name).await
     }
     async fn put_workspace_cas(
         &self,
-        workspace: &cc_common::workspace::WorkspaceState,
+        workspace: &jj_server_common::workspace::WorkspaceState,
         expected_operation_id: Option<&[u8]>,
     ) -> StoreResult<()> {
         self.record_write();
@@ -640,7 +644,7 @@ impl MetadataStore for KillSwitchSpyMetadataStore {
     async fn put_workspace_cas_for_project(
         &self,
         expected_project_id: &str,
-        workspace: &cc_common::workspace::WorkspaceState,
+        workspace: &jj_server_common::workspace::WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
     ) -> StoreResult<()> {
@@ -657,7 +661,7 @@ impl MetadataStore for KillSwitchSpyMetadataStore {
     async fn list_workspaces(
         &self,
         repo_id: &str,
-    ) -> StoreResult<Vec<cc_common::workspace::WorkspaceState>> {
+    ) -> StoreResult<Vec<jj_server_common::workspace::WorkspaceState>> {
         self.record_call();
         self.inner.list_workspaces(repo_id).await
     }
@@ -865,10 +869,10 @@ async fn test_reconcile_kill_switch_bypass_quarantine_sibling_and_dynamic_toggle
     .await
     .unwrap();
     assert!(!conv_resp.client_resolution_required);
-    assert_eq!(conv_resp.op_head, cc_common::ROOT_OPERATION_ID_BYTES);
+    assert_eq!(conv_resp.op_head, jj_server_common::ROOT_OPERATION_ID_BYTES);
     assert_eq!(
         conv_resp.current_op_head_ids,
-        vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()]
+        vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()]
     );
     let snap2 = metrics.snapshot();
     assert_eq!(snap2.reconcile_client_fallback_total, 1);
@@ -927,7 +931,10 @@ async fn test_reconcile_kill_switch_bypass_quarantine_sibling_and_dynamic_toggle
     .await
     .unwrap();
     assert!(!norm_resp.client_resolution_required);
-    assert_eq!(norm_resp.op_head.len(), cc_common::OPERATION_ID_LENGTH);
+    assert_eq!(
+        norm_resp.op_head.len(),
+        jj_server_common::OPERATION_ID_LENGTH
+    );
     assert_eq!(
         store.get_op_heads("repo-normal").await.unwrap(),
         vec![norm_resp.op_head]
@@ -980,7 +987,10 @@ async fn test_reconcile_kill_switch_bypass_quarantine_sibling_and_dynamic_toggle
             .await
             .unwrap();
     assert!(!dyn_merged.client_resolution_required);
-    assert_eq!(dyn_merged.op_head.len(), cc_common::OPERATION_ID_LENGTH);
+    assert_eq!(
+        dyn_merged.op_head.len(),
+        jj_server_common::OPERATION_ID_LENGTH
+    );
     assert_eq!(
         store.get_op_heads("repo-dynamic").await.unwrap(),
         vec![dyn_merged.op_head]
@@ -1520,7 +1530,7 @@ async fn seed_divergent_repo_without_commit_predecessors(
     c2_byte: u8,
 ) -> (Vec<u8>, Vec<u8>) {
     store.register_repo(repo_id, None).await.unwrap();
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let c1 = vec![c1_byte; 20];
     let c2 = vec![c2_byte; 20];
     for cid in [&c1, &c2] {
@@ -1528,7 +1538,11 @@ async fn seed_divergent_repo_without_commit_predecessors(
             .put_commit(
                 repo_id,
                 cid,
-                &make_test_proto_commit(cid, cid[0], cc_common::ROOT_COMMIT_ID_BYTES.to_vec()),
+                &make_test_proto_commit(
+                    cid,
+                    cid[0],
+                    jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                ),
             )
             .await
             .unwrap();

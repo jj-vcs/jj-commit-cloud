@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared gRPC service contracts and object-identifier constants for jj-commit-cloud.
+//! Shared gRPC service contracts and object-identifier constants for jj-server.
 //!
 //! # Authority and Crash-Safety Ordering
 //! Callers writing repository and workspace state over `BackendService`, `OpStoreService`,
@@ -44,17 +44,17 @@ use std::path::PathBuf;
 
 #[allow(clippy::result_large_err)]
 pub mod backend {
-    tonic::include_proto!("commit_cloud.backend");
+    tonic::include_proto!("jj_server.backend");
 }
 
 #[allow(clippy::result_large_err)]
 pub mod op_store {
-    tonic::include_proto!("commit_cloud.op_store");
+    tonic::include_proto!("jj_server.op_store");
 }
 
 #[allow(clippy::result_large_err)]
 pub mod workspace {
-    tonic::include_proto!("commit_cloud.workspace");
+    tonic::include_proto!("jj_server.workspace");
 }
 
 pub mod external_ids;
@@ -74,19 +74,19 @@ pub const FILE_STREAM_CHUNK_SIZE: usize = 64 * 1024;
 pub const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_REPO_PATH_BYTES: usize = 4096;
 
-/// Optional gRPC response metadata header emitted by `jj-cc-server` carrying a 64-char
+/// Optional gRPC response metadata header emitted by `jj-server` carrying a 64-char
 /// lowercase hex SHA-256 digest of the cryptographically verified stable caller identity
 /// (for rotating OIDC / Kubernetes credentials). Daemons must only read this header from
 /// upstream server responses, never from inbound client requests.
-pub const CALLER_KEY_HEADER: &str = "x-jj-cc-caller-key";
+pub const CALLER_KEY_HEADER: &str = "x-jj-server-caller-key";
 
 /// Optional gRPC response metadata header paired with [`CALLER_KEY_HEADER`] specifying the
 /// maximum remaining seconds (`0..=MAX_CALLER_IDENTITY_TTL_SECS`) a caching daemon may retain
 /// the in-memory `token -> caller_key` verification mapping before re-validating upstream.
-pub const CALLER_TTL_SECS_HEADER: &str = "x-jj-cc-caller-ttl-secs";
+pub const CALLER_TTL_SECS_HEADER: &str = "x-jj-server-caller-ttl-secs";
 
-/// Hard upper bound (in seconds) on how long `jj-cc-daemon` may cache a verified
-/// `token -> caller_key` mapping in RAM before re-validating the token with `jj-cc-server`.
+/// Hard upper bound (in seconds) on how long `jj-server-daemon` may cache a verified
+/// `token -> caller_key` mapping in RAM before re-validating the token with `jj-server`.
 pub const MAX_CALLER_IDENTITY_TTL_SECS: u64 = 30;
 
 /// Returns `true` when `value` is a valid 64-character lowercase hexadecimal SHA-256 digest
@@ -138,8 +138,8 @@ pub fn validate_optional_repo_path(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Metadata header sent by `cc-lib` clients to negotiate the CLI/daemon wire protocol version.
-pub const DAEMON_WIRE_VERSION_HEADER: &str = "x-jj-cc-daemon-wire-version";
+/// Metadata header sent by `jj-server-lib` clients to negotiate the CLI/daemon wire protocol version.
+pub const DAEMON_WIRE_VERSION_HEADER: &str = "x-jj-server-daemon-wire-version";
 /// Current CLI-to-daemon wire protocol version.
 pub const DAEMON_WIRE_VERSION: u32 = 1;
 /// ASCII string form of [`DAEMON_WIRE_VERSION`] for gRPC metadata headers.
@@ -192,7 +192,7 @@ pub fn validate_unix_socket_path_len(path: &Path, max_sun_path_bytes: usize) -> 
     if raw_bytes.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Unix domain socket path must not be empty; set JJ_CC_DAEMON_SOCKET or JJ_CC_DAEMON_DIR",
+            "Unix domain socket path must not be empty; set JJ_SERVER_DAEMON_SOCKET or JJ_SERVER_DAEMON_DIR",
         ));
     }
     if raw_bytes.contains(&0) {
@@ -209,7 +209,7 @@ pub fn validate_unix_socket_path_len(path: &Path, max_sun_path_bytes: usize) -> 
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "Unix domain socket path '{}' is {} bytes, which exceeds this platform's limit of {} usable bytes (sun_path buffer {} bytes including NUL terminator); set JJ_CC_DAEMON_SOCKET to a shorter path or use a shorter JJ_CC_DAEMON_DIR / XDG_CACHE_HOME",
+                "Unix domain socket path '{}' is {} bytes, which exceeds this platform's limit of {} usable bytes (sun_path buffer {} bytes including NUL terminator); set JJ_SERVER_DAEMON_SOCKET to a shorter path or use a shorter JJ_SERVER_DAEMON_DIR / XDG_CACHE_HOME",
                 path.display(),
                 raw_bytes.len(),
                 max_usable,
@@ -469,7 +469,10 @@ mod tests {
     #[test]
     fn daemon_wire_version_constants_are_consistent() {
         assert_eq!(DAEMON_WIRE_VERSION.to_string(), DAEMON_WIRE_VERSION_STR);
-        assert_eq!(DAEMON_WIRE_VERSION_HEADER, "x-jj-cc-daemon-wire-version");
+        assert_eq!(
+            DAEMON_WIRE_VERSION_HEADER,
+            "x-jj-server-daemon-wire-version"
+        );
     }
 
     #[cfg(unix)]
@@ -502,8 +505,8 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             let msg = err.to_string();
             assert!(
-                msg.contains("JJ_CC_DAEMON_SOCKET")
-                    && msg.contains("JJ_CC_DAEMON_DIR")
+                msg.contains("JJ_SERVER_DAEMON_SOCKET")
+                    && msg.contains("JJ_SERVER_DAEMON_DIR")
                     && msg.contains("XDG_CACHE_HOME"),
                 "error should give actionable env var guidance: {msg}"
             );
@@ -551,7 +554,7 @@ mod tests {
             .expect_err("canonical path exceeding sun_path must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(
-            err.to_string().contains("JJ_CC_DAEMON_SOCKET"),
+            err.to_string().contains("JJ_SERVER_DAEMON_SOCKET"),
             "unexpected error: {err}"
         );
 

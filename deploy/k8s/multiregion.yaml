@@ -15,13 +15,13 @@
 # Local two-region Spanner + Cloud Storage emulator manifest for Podman
 # (`podman kube play deploy/k8s/multiregion.yaml`, which binds 127.0.0.1:8081 and 127.0.0.1:8082
 # via hostIP/hostPort) or Kubernetes (`kubectl apply -f deploy/k8s/multiregion.yaml`, then
-# `kubectl port-forward svc/jj-cc-multiregion 8081:8081 8082:8082`).
+# `kubectl port-forward svc/jj-server-multiregion 8081:8081 8082:8082`).
 apiVersion: v1
 kind: Pod
 metadata:
-  name: jj-cc-multiregion
+  name: jj-server-multiregion
   labels:
-    app: jj-cc-multiregion
+    app: jj-server-multiregion
     mode: multiregion
 spec:
   restartPolicy: Always
@@ -45,7 +45,7 @@ spec:
       ports:
         - containerPort: 4443
     - name: server-us
-      image: localhost/jj-cc-server:local
+      image: localhost/jj-server:local
       imagePullPolicy: IfNotPresent
       securityContext:
         runAsNonRoot: true
@@ -58,7 +58,7 @@ spec:
       env:
         - name: HOST
           value: "0.0.0.0"
-        - name: JJ_CC_ALLOW_UNAUTHENTICATED
+        - name: JJ_SERVER_ALLOW_UNAUTHENTICATED
           value: "true"
         - name: PORT
           value: "8081"
@@ -69,7 +69,7 @@ spec:
         - name: SPANNER_EMULATOR_REST_HOST
           value: "http://127.0.0.1:9020"
         - name: SPANNER_DATABASE
-          value: "projects/local-project/instances/local-instance/databases/commit-cloud"
+          value: "projects/local-project/instances/local-instance/databases/jj-server"
         - name: SPANNER_AUTO_MIGRATE
           value: "true"
         - name: BLOB_STORE
@@ -103,7 +103,7 @@ spec:
         limits:
           ephemeral-storage: "1280Mi"
     - name: server-eu
-      image: localhost/jj-cc-server:local
+      image: localhost/jj-server:local
       imagePullPolicy: IfNotPresent
       securityContext:
         runAsNonRoot: true
@@ -116,7 +116,7 @@ spec:
       env:
         - name: HOST
           value: "0.0.0.0"
-        - name: JJ_CC_ALLOW_UNAUTHENTICATED
+        - name: JJ_SERVER_ALLOW_UNAUTHENTICATED
           value: "true"
         - name: PORT
           value: "8082"
@@ -127,7 +127,7 @@ spec:
         - name: SPANNER_EMULATOR_REST_HOST
           value: "http://127.0.0.1:9020"
         - name: SPANNER_DATABASE
-          value: "projects/local-project/instances/local-instance/databases/commit-cloud"
+          value: "projects/local-project/instances/local-instance/databases/jj-server"
         - name: SPANNER_AUTO_MIGRATE
           value: "true"
         - name: BLOB_STORE
@@ -171,11 +171,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: jj-cc-multiregion
+  name: jj-server-multiregion
 spec:
   type: ClusterIP
   selector:
-    app: jj-cc-multiregion
+    app: jj-server-multiregion
   ports:
     - name: grpc-us
       port: 8081
