@@ -14,14 +14,14 @@ Status labels:
 | :--- | :--- | :--- |
 | [Multi-backend metadata and blob storage](#multi-backend-metadata-and-blob-storage) | Available | One server binary with SQLite, PostgreSQL, Cloud Spanner, local disk, S3-compatible, and Cloud Storage drivers |
 | [Projects, repositories, and lock-free reconciliation](#projects-repositories-and-lock-free-reconciliation) | Available | Isolated projects, shared commit pools, additive multi-head publishing, and server-side 3-way view merges |
-| [PostgreSQL write-path performance](#postgresql-write-path-performance) | In progress | Prepared statements, single-statement writes, and a shared project advisory lock during repository registration |
-| [Synchronous request batching](#synchronous-request-batching) | In progress | Batched WriteFiles and BatchWrite RPCs between the CLI, daemon, and server |
+| [PostgreSQL write-path performance](#postgresql-write-path-performance) | Available | Prepared statements, single-statement CTE writes, and a shared project advisory lock during repository registration |
+| [Synchronous request batching](#synchronous-request-batching) | Available | Batched WriteFiles and BatchWrite RPCs between the CLI, daemon, and server |
 | [Storage lifecycle, quotas, and large-scale tree formats](#storage-lifecycle-quotas-and-large-scale-tree-formats) | Planned | Pre-allocation quotas, soft delete, reachability GC, obliteration, tree deltas, and chunked trees |
 | [Unified jj CLI and mountless direct mode](#unified-jj-cli-and-mountless-direct-mode) | Available | Custom jj binary with `jj server` commands and direct HTTP/2 gRPC access without FUSE or a daemon |
 | [Local caching daemon](#local-caching-daemon) | Available | Per-user L1 memory and L2 disk read cache with background LRU eviction and caller isolation |
 | [Asynchronous daemon writes and push invalidations](#asynchronous-daemon-writes-and-push-invalidations) | Planned | Durable write outbox with background flushing and server-pushed operation-head invalidations |
-| [Server-side workspace actions API](#server-side-workspace-actions-api) | In progress | High-level jj_server.v1 Workspaces and Admin services, ReadTree and ReadBlob, and commit-scoped read tokens |
-| [Standalone thin client](#standalone-thin-client) | In progress | Lightweight jj-server-thin binary backed by server-side workspace actions |
+| [Server-side workspace actions API](#server-side-workspace-actions-api) | Available | High-level jj_server.v1 Workspaces and Admin services, stateless inline changes, ReadTree and ReadBlob, and commit-scoped read tokens |
+| [Standalone thin client](#standalone-thin-client) | Available | Lightweight jj-server-thin binary backed by server-side workspace actions |
 | [Virtual filesystems (jj-vfs)](#virtual-filesystems-jj-vfs) | Planned | Companion Linux FUSE virtual working copies with shared local blob caching |
 | [Edge blob caching](#edge-blob-caching) | Planned | HTTP edge caching for immutable blobs, distributed caches, and signed resumable uploads |
 | [Agent-safe CLI profile](#agent-safe-cli-profile) | Planned | Opt-in CLI profile with isolated config, disabled pagers and editors, and bounded output |
@@ -44,11 +44,11 @@ Storage separates projects, repositories, and workspaces so one deployment can h
 
 ### PostgreSQL write-path performance
 
-Work on the PostgreSQL metadata store will replace ad-hoc queries on hot write paths with prepared statements, collapse multi-roundtrip mutations into single-statement writes where safe, and change the project advisory lock taken during repository registration from exclusive to shared to reduce contention. These changes will keep the existing READ COMMITTED concurrency model and schema invariants intact.
+The PostgreSQL metadata store caches prepared statements per connection, collapses single-batch writes into single prepared CTE statements, uses `= ANY` for batch lookups, skips redundant `SET LOCAL statement_timeout` roundtrips near the session default, and takes a shared project advisory lock during repository registration to reduce contention. These optimizations keep the existing READ COMMITTED concurrency model and schema invariants intact.
 
 ### Synchronous request batching
 
-New WriteFiles and BatchWrite RPCs will connect the CLI, the local caching daemon, and jj-server. Packing multiple small object writes into bounded batches will cut per-object network roundtrips during working-copy snapshots and imports while preserving write-before-publish ordering and per-batch byte caps.
+WriteFiles and BatchWrite RPCs connect the CLI, the local caching daemon, and jj-server. A synchronous WriteBatcher in jj-server-lib packs small object writes into bounded batches to cut per-object network roundtrips during working-copy snapshots while preserving write-before-publish ordering, per-batch byte caps, and fallback to individual RPCs.
 
 ### Storage lifecycle, quotas, and large-scale tree formats
 
@@ -68,11 +68,11 @@ Today jj-server-daemon forwards writes inline, waiting for jj-server before retu
 
 ### Server-side workspace actions API
 
-A new high-level jj_server.v1 gRPC surface (Workspaces and Admin services) will add ReadTree and ReadBlob endpoints, commit-scoped read tokens, and per-project service-account allowlists. Running mutations and tree reads inside jj-server will let hosted IDEs, automation, and thin clients inspect files and perform workspace operations without materializing a local checkout.
+The high-level jj_server.v1 Workspaces and Admin gRPC services provide ReadTree and ReadBlob endpoints, stateless inline working-copy changes, opt-in in-memory RepoCache acceleration, authenticated Admin RPCs on the metrics listener, commit-scoped read tokens, and per-project service-account allowlists. Running mutations and tree reads inside jj-server lets hosted IDEs, automation, and thin clients inspect files and perform workspace operations without materializing a local checkout.
 
 ### Standalone thin client
 
-The jj-server-thin binary will provide a standalone thin client built on the server-side workspace actions API. It will serve lightweight environments that need access to remote repositories and workspaces without shipping the full jj binary or keeping a local working copy.
+The jj-server-thin binary provides a standalone thin client built on the jj_server.v1 Workspaces API and stateless inline changes without linking jj-lib or running a background watcher. It serves lightweight environments that need remote repository and workspace operations without shipping the full jj binary.
 
 ### Virtual filesystems (jj-vfs)
 
@@ -100,11 +100,11 @@ jj-server supports constant-time static Bearer token rotation, async OIDC JWKS v
 
 ### Fine-grained ACLs, audit logs, and approval gates
 
-Future access control adds non-versioned repository ACLs stored outside the operation log so `jj undo` and `jj op restore` cannot revert revocations, optional within-project path restrictions backed by path-bound ownership tables, and audit logging ahead of every cache hit. Multi-actor governance adds dual-identity delegated authorization, short-lived revision-pinned capability tokens (read, write-draft, approve, submit) that generalize the in-progress commit-scoped read tokens to mutations and policy checks, and deterministic server-side approval gates.
+Future access control adds non-versioned repository ACLs stored outside the operation log so `jj undo` and `jj op restore` cannot revert revocations, optional within-project path restrictions backed by path-bound ownership tables, and audit logging ahead of every cache hit. Multi-actor governance adds dual-identity delegated authorization, short-lived revision-pinned capability tokens (read, write-draft, approve, submit) that generalize commit-scoped read tokens to mutations and policy checks, and deterministic server-side approval gates.
 
 ### Packaging, deployment, and observability
 
-The repository ships a multi-target Dockerfile (including a self-contained try container), a Compose file for Docker and Podman, Kubernetes manifests for SQLite, PostgreSQL, Cloud Spanner, and multi-region setups, a `cargo xtask` automation driver, and a migrate-only startup mode for schema migration jobs. Enabling the metrics listener exposes health checks, JSON runtime stats, and Prometheus metrics for commits, RPC latency, transaction retries, reconciliation, and cache activity. See [Developer and Deployment Guide](development-and-deployment.md), [Running on PostgreSQL and S3-Compatible Storage](postgres.md), and [Running on Google Cloud](google-cloud.md).
+The repository ships a multi-target Dockerfile (including a self-contained try container), a Compose file for Docker and Podman, Kubernetes manifests for SQLite, PostgreSQL, Cloud Spanner, and multi-region setups, a `cargo xtask` automation driver, and a migrate-only startup mode for schema migration jobs. Enabling the metrics listener exposes health checks, JSON runtime stats, phase-timing endpoints, and Prometheus metrics for commits, RPC latency, transaction retries, reconciliation, and cache activity. See [Developer and Deployment Guide](development-and-deployment.md), [Running on PostgreSQL and S3-Compatible Storage](postgres.md), and [Running on Google Cloud](google-cloud.md).
 
 ### Companion services and agent context
 
