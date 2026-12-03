@@ -9,5 +9,8 @@ tokio = { version = "1.39", features = ["process", "io-util", "rt", "sync", "tim
 assert_cmd = "2.0"
 tempfile = "3.10"
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["signal"] }
+
 [dev-dependencies]
 tokio = { version = "1.39", features = ["macros"] }

@@ -92,6 +92,33 @@ impl ServerGuard {
     pub fn daemon_socket_dir(&self) -> &std::path::Path {
         self.daemons.path()
     }
+
+    /// Sends SIGTERM, as `docker stop` does, and waits up to `timeout` for the
+    /// server to exit. Panics if it is still running after `timeout`.
+    #[cfg(unix)]
+    pub async fn sigterm_and_wait(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+
+        let child = &mut self._child.child;
+        let pid =
+            Pid::from_raw(i32::try_from(child.id()).expect("the server pid should fit in i32"));
+        kill(pid, Signal::SIGTERM).expect("sending SIGTERM to the server should succeed");
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .expect("polling the server process should succeed")
+            {
+                return status;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the server should exit within {timeout:?} of SIGTERM"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 /// Legacy socket-dir override; also kept alongside `JJ_SERVER_DAEMON_DIR` for sandboxed tests.
