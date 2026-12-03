@@ -128,7 +128,7 @@ async fn test_multiregion_cli_checkout_recovers_from_lagging_blob_replica_and_re
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server_eu.url(),

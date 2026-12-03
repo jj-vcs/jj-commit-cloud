@@ -16,11 +16,11 @@
 //!
 //! # Authority and Crash-Safety Ordering
 //! `update_op_heads` is called only after the target `Operation` and its `View` have
-//! been persisted via [`crate::cc_op_store::CommitCloudOpStore`].
+//! been persisted via [`crate::op_store::JjServerOpStore`].
 //!
 //! # Concurrency and Merge Invariants
 //! `lock()` is an intentional client-side no-op. `get_op_heads` invokes `ReconcileOpHeads`
-//! so jj-cc-server merges divergent operation heads without cross-client locks, falling back
+//! so jj-server merges divergent operation heads without cross-client locks, falling back
 //! to `GetOpHeads` on `ABORTED`, `UNIMPLEMENTED`, or `PERMISSION_DENIED` (read-only callers).
 //! When divergent operations carry cross-branch commit rewrites that require descendant
 //! rebasing, `ReconcileOpHeads` sets `client_resolution_required = true` with
@@ -36,25 +36,25 @@ use std::fmt::Debug;
 use std::path::Path;
 
 use async_trait::async_trait;
-use cc_common::op_store::*;
 use jj_lib::object_id::ObjectId;
 use jj_lib::op_heads_store::{OpHeadsStore, OpHeadsStoreError, OpHeadsStoreLock};
 use jj_lib::op_store::OperationId;
+use jj_server_common::op_store::*;
 
-use crate::util::{CommitCloudConfig, connect_op_store_client, run_on_tokio};
+use crate::util::{JjServerConfig, connect_op_store_client, run_on_tokio};
 
 #[derive(Debug)]
-pub struct CommitCloudOpHeadsStore {
+pub struct JjServerOpHeadsStore {
     server_url: String,
     repo_id: String,
 }
 
-struct CommitCloudOpHeadsStoreNoLock;
-impl OpHeadsStoreLock for CommitCloudOpHeadsStoreNoLock {}
+struct JjServerOpHeadsStoreNoLock;
+impl OpHeadsStoreLock for JjServerOpHeadsStoreNoLock {}
 
-impl CommitCloudOpHeadsStore {
+impl JjServerOpHeadsStore {
     pub fn name() -> &'static str {
-        "commit_cloud"
+        "jj_server"
     }
 
     pub fn new(repo_id: String, server_url: String) -> Self {
@@ -65,7 +65,7 @@ impl CommitCloudOpHeadsStore {
     }
 
     pub fn load(store_path: &Path) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let config = CommitCloudConfig::load_from_store(store_path)?;
+        let config = JjServerConfig::load_from_store(store_path)?;
         Ok(Self::new(config.repo_id, config.server_url))
     }
 
@@ -84,10 +84,10 @@ impl CommitCloudOpHeadsStore {
             }
             let mut head_ids = Vec::with_capacity(raw_heads.len());
             for b in raw_heads {
-                if b.len() != cc_common::OPERATION_ID_LENGTH {
+                if b.len() != jj_server_common::OPERATION_ID_LENGTH {
                     return Err(format!(
                         "invalid OperationId length in GetOpHeadsResponse: expected {} bytes, got {}",
-                        cc_common::OPERATION_ID_LENGTH,
+                        jj_server_common::OPERATION_ID_LENGTH,
                         b.len()
                     )
                     .into());
@@ -155,10 +155,10 @@ impl CommitCloudOpHeadsStore {
                 }
                 let mut parsed = Vec::with_capacity(raw_heads.len());
                 for b in raw_heads {
-                    if b.len() != cc_common::OPERATION_ID_LENGTH {
+                    if b.len() != jj_server_common::OPERATION_ID_LENGTH {
                         return Err(format!(
                             "invalid OperationId length in ReconcileOpHeadsResponse: expected {} bytes, got {}",
-                            cc_common::OPERATION_ID_LENGTH,
+                            jj_server_common::OPERATION_ID_LENGTH,
                             b.len()
                         )
                         .into());
@@ -167,10 +167,10 @@ impl CommitCloudOpHeadsStore {
                 }
                 return Ok(Some(parsed));
             }
-            if inner.op_head.len() != cc_common::OPERATION_ID_LENGTH {
+            if inner.op_head.len() != jj_server_common::OPERATION_ID_LENGTH {
                 return Err(format!(
                     "invalid resolved op_head length in ReconcileOpHeadsResponse: expected {} bytes, got {}",
-                    cc_common::OPERATION_ID_LENGTH,
+                    jj_server_common::OPERATION_ID_LENGTH,
                     inner.op_head.len()
                 )
                 .into());
@@ -188,7 +188,7 @@ impl CommitCloudOpHeadsStore {
 }
 
 #[async_trait]
-impl OpHeadsStore for CommitCloudOpHeadsStore {
+impl OpHeadsStore for JjServerOpHeadsStore {
     fn name(&self) -> &str {
         Self::name()
     }
@@ -227,7 +227,7 @@ impl OpHeadsStore for CommitCloudOpHeadsStore {
     }
 
     async fn lock(&self) -> Result<Box<dyn OpHeadsStoreLock + '_>, OpHeadsStoreError> {
-        Ok(Box::new(CommitCloudOpHeadsStoreNoLock))
+        Ok(Box::new(JjServerOpHeadsStoreNoLock))
     }
 }
 
@@ -236,7 +236,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use cc_common::op_store::op_store_service_server::{OpStoreService, OpStoreServiceServer};
+    use jj_server_common::op_store::op_store_service_server::{
+        OpStoreService, OpStoreServiceServer,
+    };
     use tonic::{Request, Response, Status};
 
     use super::*;
@@ -359,7 +361,7 @@ mod tests {
         ))
         .await;
 
-        let store = CommitCloudOpHeadsStore::new("repo-1".to_string(), url);
+        let store = JjServerOpHeadsStore::new("repo-1".to_string(), url);
         let err = store
             .get_op_heads_without_reconciliation()
             .await
@@ -377,8 +379,8 @@ mod tests {
 
     #[tokio::test]
     async fn get_op_heads_with_reconciliation_falls_back_on_aborted_and_unimplemented() {
-        let head_a = vec![0x11; cc_common::OPERATION_ID_LENGTH];
-        let head_b = vec![0x22; cc_common::OPERATION_ID_LENGTH];
+        let head_a = vec![0x11; jj_server_common::OPERATION_ID_LENGTH];
+        let head_b = vec![0x22; jj_server_common::OPERATION_ID_LENGTH];
         let expected = vec![
             OperationId::from_bytes(&head_a),
             OperationId::from_bytes(&head_b),
@@ -390,7 +392,7 @@ mod tests {
                 code,
             ))
             .await;
-            let store = CommitCloudOpHeadsStore::new("repo-1".to_string(), url);
+            let store = JjServerOpHeadsStore::new("repo-1".to_string(), url);
             let heads = store
                 .get_op_heads_with_reconciliation()
                 .await
@@ -404,7 +406,7 @@ mod tests {
             tonic::Code::Unauthenticated,
         ))
         .await;
-        let unauth_store = CommitCloudOpHeadsStore::new("repo-1".to_string(), unauth_url);
+        let unauth_store = JjServerOpHeadsStore::new("repo-1".to_string(), unauth_url);
         assert!(
             unauth_store
                 .get_op_heads_with_reconciliation()
@@ -416,8 +418,8 @@ mod tests {
 
     #[tokio::test]
     async fn get_op_heads_falls_back_on_permission_denied() {
-        let head_a = vec![0x33; cc_common::OPERATION_ID_LENGTH];
-        let head_b = vec![0x44; cc_common::OPERATION_ID_LENGTH];
+        let head_a = vec![0x33; jj_server_common::OPERATION_ID_LENGTH];
+        let head_b = vec![0x44; jj_server_common::OPERATION_ID_LENGTH];
         let expected = vec![
             OperationId::from_bytes(&head_a),
             OperationId::from_bytes(&head_b),
@@ -429,7 +431,7 @@ mod tests {
             tonic::Code::PermissionDenied,
         ))
         .await;
-        let readonly_store = CommitCloudOpHeadsStore::new("repo-1".to_string(), readonly_url);
+        let readonly_store = JjServerOpHeadsStore::new("repo-1".to_string(), readonly_url);
         let heads = OpHeadsStore::get_op_heads(&readonly_store)
             .await
             .expect("PermissionDenied on ReconcileOpHeads must fall back to GetOpHeads");
@@ -443,7 +445,7 @@ mod tests {
             get_op_heads_calls: Arc::new(AtomicUsize::new(0)),
         })
         .await;
-        let denied_store = CommitCloudOpHeadsStore::new("repo-1".to_string(), denied_url);
+        let denied_store = JjServerOpHeadsStore::new("repo-1".to_string(), denied_url);
         let err = OpHeadsStore::get_op_heads(&denied_store)
             .await
             .expect_err("PermissionDenied from both ReconcileOpHeads and GetOpHeads must fail");
@@ -461,7 +463,7 @@ mod tests {
     #[tokio::test]
     async fn get_op_heads_with_reconciliation_does_not_fall_back_on_failed_precondition_quarantine()
     {
-        let head_a = vec![0x11; cc_common::OPERATION_ID_LENGTH];
+        let head_a = vec![0x11; jj_server_common::OPERATION_ID_LENGTH];
         let get_op_heads_calls = Arc::new(AtomicUsize::new(0));
         let url = spawn_mock_op_heads_server(ConfigurableOpHeadsServer {
             op_head_ids: vec![head_a],
@@ -474,7 +476,7 @@ mod tests {
         })
         .await;
 
-        let store = CommitCloudOpHeadsStore::new("repo-1".to_string(), url);
+        let store = JjServerOpHeadsStore::new("repo-1".to_string(), url);
         let err = store
             .get_op_heads_with_reconciliation()
             .await
@@ -502,11 +504,11 @@ mod tests {
 
     #[tokio::test]
     async fn get_op_heads_with_reconciliation_returns_bypass_heads_without_get_op_heads_call() {
-        let head_a = vec![0x33; cc_common::OPERATION_ID_LENGTH];
-        let head_b = vec![0x44; cc_common::OPERATION_ID_LENGTH];
+        let head_a = vec![0x33; jj_server_common::OPERATION_ID_LENGTH];
+        let head_b = vec![0x44; jj_server_common::OPERATION_ID_LENGTH];
         let get_op_heads_calls = Arc::new(AtomicUsize::new(0));
         let url = spawn_mock_op_heads_server(ConfigurableOpHeadsServer {
-            op_head_ids: vec![vec![0x99; cc_common::OPERATION_ID_LENGTH]],
+            op_head_ids: vec![vec![0x99; jj_server_common::OPERATION_ID_LENGTH]],
             get_op_heads_error: None,
             reconcile: MockReconcileBehavior::Response(ReconcileOpHeadsResponse {
                 op_head: Vec::new(),
@@ -517,7 +519,7 @@ mod tests {
         })
         .await;
 
-        let store = CommitCloudOpHeadsStore::new("repo-1".to_string(), url);
+        let store = JjServerOpHeadsStore::new("repo-1".to_string(), url);
         let heads = store
             .get_op_heads_with_reconciliation()
             .await
@@ -543,7 +545,7 @@ mod tests {
             tonic::Code::Unimplemented,
         ))
         .await;
-        let direct_store = CommitCloudOpHeadsStore::new("repo-1".to_string(), direct_url);
+        let direct_store = JjServerOpHeadsStore::new("repo-1".to_string(), direct_url);
         let direct_err = direct_store
             .get_op_heads_without_reconciliation()
             .await
@@ -568,7 +570,7 @@ mod tests {
                 code,
             ))
             .await;
-            let fallback_store = CommitCloudOpHeadsStore::new("repo-1".to_string(), fallback_url);
+            let fallback_store = JjServerOpHeadsStore::new("repo-1".to_string(), fallback_url);
             let fallback_err = fallback_store
                 .get_op_heads_with_reconciliation()
                 .await

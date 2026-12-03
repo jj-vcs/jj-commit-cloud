@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Local per-user caching gRPC proxy daemon (jj-cc-daemon) for jj-commit-cloud.
+//! Local per-user caching gRPC proxy daemon (jj-server-daemon) for jj-server.
 //!
 //! # Authority and Crash-Safety Ordering
-//! jj-cc-daemon exposes `BackendService`, `OpStoreService`, and `WorkspaceService` over a
+//! jj-server-daemon exposes `BackendService`, `OpStoreService`, and `WorkspaceService` over a
 //! `0600` per-user Unix socket (canonicalized and bounded to POSIX `sun_path` limits) inside
 //! a `0700` state directory, or secret-authenticated loopback TCP. Discovery-enabled daemons
 //! hold `daemon.instance.lock` (`0600`), publish `daemon.json` (`fchmod(0600)`) with
@@ -28,11 +28,11 @@
 //! cache directory creation and zero L2 disk I/O), while full cold `ReadFile` misses stream
 //! through `BlobSpooler` without singleflight coalescing (and writes populate the cache on
 //! success for all kinds except `Commit`). Mutable coordination RPCs forward straight to
-//! jj-cc-server so convergence stays linearizable.
+//! jj-server so convergence stays linearizable.
 //!
 //! # Cross-Process and RPC Boundaries
-//! Clients route per call via `x-jj-cc-upstream` (or `--upstream`) and negotiate protocol
-//! compatibility via `x-jj-cc-daemon-wire-version` (mismatched or duplicate headers fail
+//! Clients route per call via `x-jj-server-upstream` (or `--upstream`) and negotiate protocol
+//! compatibility via `x-jj-server-daemon-wire-version` (mismatched or duplicate headers fail
 //! with `FAILED_PRECONDITION`, while omitted headers remain allowed for unversioned health
 //! probes and direct gRPC callers).
 
@@ -52,9 +52,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use cc_common::backend::backend_service_server::BackendServiceServer;
-use cc_common::op_store::op_store_service_server::OpStoreServiceServer;
-use cc_common::workspace::workspace_service_server::WorkspaceServiceServer;
+use jj_server_common::backend::backend_service_server::BackendServiceServer;
+use jj_server_common::op_store::op_store_service_server::OpStoreServiceServer;
+use jj_server_common::workspace::workspace_service_server::WorkspaceServiceServer;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tonic::service::interceptor::InterceptedService;
@@ -64,9 +64,11 @@ use crate::cache::TwoTierCache;
 use crate::service::DaemonProxy;
 use crate::upstream::UpstreamPool;
 
-/// Maximum gRPC message size (`64 MiB`) matching `jj-cc-server`.
-pub use cc_common::MAX_GRPC_MESSAGE_BYTES;
-pub use cc_common::{DAEMON_WIRE_VERSION, DAEMON_WIRE_VERSION_HEADER, DAEMON_WIRE_VERSION_STR};
+/// Maximum gRPC message size (`64 MiB`) matching `jj-server`.
+pub use jj_server_common::MAX_GRPC_MESSAGE_BYTES;
+pub use jj_server_common::{
+    DAEMON_WIRE_VERSION, DAEMON_WIRE_VERSION_HEADER, DAEMON_WIRE_VERSION_STR,
+};
 
 /// Default L2 disk cache quota in MiB (`10 GiB`). `0` disables automatic L2 disk-quota eviction
 /// while keeping L2 disk caching enabled; set [`DaemonConfig::disable_disk_cache`] for RAM-only
@@ -74,7 +76,7 @@ pub use cc_common::{DAEMON_WIRE_VERSION, DAEMON_WIRE_VERSION_HEADER, DAEMON_WIRE
 pub const DEFAULT_MAX_DISK_CACHE_MB: u64 = 10_240;
 
 /// Metadata header carrying [`DaemonRuntimeInfo::secret`], required on the TCP listener.
-pub const DAEMON_SECRET_HEADER: &str = "x-jj-cc-daemon-secret";
+pub const DAEMON_SECRET_HEADER: &str = "x-jj-server-daemon-secret";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DaemonRuntimeInfo {
@@ -138,18 +140,18 @@ fn default_user_cache_base_dir() -> PathBuf {
     if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME")
         && !xdg_cache.trim().is_empty()
     {
-        return PathBuf::from(xdg_cache).join("jj-commit-cloud");
+        return PathBuf::from(xdg_cache).join("jj-server");
     }
     if let Some(home) = std::env::home_dir()
         && !home.as_os_str().is_empty()
     {
-        return home.join(".cache").join("jj-commit-cloud");
+        return home.join(".cache").join("jj-server");
     }
     PathBuf::new()
 }
 
 pub fn default_daemon_state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("JJ_CC_DAEMON_DIR")
+    if let Ok(dir) = std::env::var("JJ_SERVER_DAEMON_DIR")
         && !dir.trim().is_empty()
     {
         return PathBuf::from(dir);
@@ -157,10 +159,10 @@ pub fn default_daemon_state_dir() -> PathBuf {
     if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR")
         && !xdg_runtime.trim().is_empty()
     {
-        return PathBuf::from(xdg_runtime).join("jj-commit-cloud");
+        return PathBuf::from(xdg_runtime).join("jj-server");
     }
     // A per-user directory under the user's cache/home, never a predictable path under `/tmp`
-    // and decoupled from `JJ_CC_CACHE_DIR` so RAM-only mode never creates files under an
+    // and decoupled from `JJ_SERVER_CACHE_DIR` so RAM-only mode never creates files under an
     // explicitly configured cache directory.
     let cache_base = default_user_cache_base_dir();
     if cache_base.as_os_str().is_empty() {
@@ -171,7 +173,7 @@ pub fn default_daemon_state_dir() -> PathBuf {
 }
 
 pub fn default_daemon_cache_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("JJ_CC_CACHE_DIR")
+    if let Ok(dir) = std::env::var("JJ_SERVER_CACHE_DIR")
         && !dir.trim().is_empty()
     {
         return PathBuf::from(dir);
@@ -265,7 +267,7 @@ pub async fn run_daemon(
                         tokio::time::sleep(Duration::from_millis(poll_ms)).await;
                         if idle_proxy.active_rpcs() == 0 && idle_cache.idle_millis() >= limit_ms {
                             tracing::info!(
-                                "jj-cc-daemon idle timeout ({idle_timeout_secs}s) reached; shutting down"
+                                "jj-server-daemon idle timeout ({idle_timeout_secs}s) reached; shutting down"
                             );
                             break;
                         }
@@ -285,7 +287,7 @@ pub async fn run_daemon(
     if let Some(sock_path) = &config.socket_path {
         // Fail fast before creating any missing parent directory if the canonicalized path
         // already exceeds POSIX `sun_path` limits.
-        cc_common::resolve_unix_socket_path_or_ancestors(sock_path)?;
+        jj_server_common::resolve_unix_socket_path_or_ancestors(sock_path)?;
         // Create a missing parent privately, but never change the mode of an existing
         // directory that `--socket` names.
         if let Some(parent) = sock_path.parent()
@@ -293,7 +295,7 @@ pub async fn run_daemon(
         {
             create_private_dir_all(parent)?;
         }
-        let resolved_sock_path = cc_common::resolve_unix_socket_path(sock_path)?;
+        let resolved_sock_path = jj_server_common::resolve_unix_socket_path(sock_path)?;
         let sock_path = resolved_sock_path.as_path();
         if let Ok(meta) = fs::symlink_metadata(sock_path) {
             use std::os::unix::fs::FileTypeExt;
@@ -307,7 +309,7 @@ pub async fn run_daemon(
             }
             if tokio::net::UnixStream::connect(sock_path).await.is_ok() {
                 return Err(format!(
-                    "jj-cc-daemon is already listening on {}",
+                    "jj-server-daemon is already listening on {}",
                     sock_path.display()
                 )
                 .into());
@@ -548,7 +550,7 @@ async fn join_background_task(task: Option<tokio::task::JoinHandle<()>>) {
 
 /// Validates the optional [`DAEMON_WIRE_VERSION_HEADER`] metadata header on inbound requests.
 ///
-/// Missing headers are permitted for unversioned health probes (including `jj cc daemon stop`)
+/// Missing headers are permitted for unversioned health probes (including `jj server daemon stop`)
 /// and direct gRPC callers. Duplicate, non-ASCII, or mismatched header values fail with
 /// `FAILED_PRECONDITION` and instruct the user to restart the daemon.
 pub fn validate_daemon_wire_version(
@@ -558,15 +560,15 @@ pub fn validate_daemon_wire_version(
     match (values.next(), values.next()) {
         (None, _) => Ok(()),
         (Some(_), Some(_)) => Err(tonic::Status::failed_precondition(format!(
-            "CLI/daemon wire version mismatch: duplicate {DAEMON_WIRE_VERSION_HEADER} headers (expected {DAEMON_WIRE_VERSION_STR}); run `jj cc daemon stop` to restart the daemon"
+            "CLI/daemon wire version mismatch: duplicate {DAEMON_WIRE_VERSION_HEADER} headers (expected {DAEMON_WIRE_VERSION_STR}); run `jj server daemon stop` to restart the daemon"
         ))),
         (Some(val), None) => match val.to_str() {
             Ok(v) if v == DAEMON_WIRE_VERSION_STR => Ok(()),
             Ok(other) => Err(tonic::Status::failed_precondition(format!(
-                "CLI/daemon wire version mismatch: client sent wire version '{other}', but jj-cc-daemon expects '{DAEMON_WIRE_VERSION_STR}'; run `jj cc daemon stop` to restart the daemon"
+                "CLI/daemon wire version mismatch: client sent wire version '{other}', but jj-server-daemon expects '{DAEMON_WIRE_VERSION_STR}'; run `jj server daemon stop` to restart the daemon"
             ))),
             Err(_) => Err(tonic::Status::failed_precondition(format!(
-                "CLI/daemon wire version mismatch: invalid non-ASCII {DAEMON_WIRE_VERSION_HEADER} header (expected {DAEMON_WIRE_VERSION_STR}); run `jj cc daemon stop` to restart the daemon"
+                "CLI/daemon wire version mismatch: invalid non-ASCII {DAEMON_WIRE_VERSION_HEADER} header (expected {DAEMON_WIRE_VERSION_STR}); run `jj server daemon stop` to restart the daemon"
             ))),
         },
     }
@@ -661,7 +663,7 @@ fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     if dir.as_os_str().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "cannot determine private per-user daemon directory; set XDG_RUNTIME_DIR, HOME, or JJ_CC_DAEMON_DIR",
+            "cannot determine private per-user daemon directory; set XDG_RUNTIME_DIR, HOME, or JJ_SERVER_DAEMON_DIR",
         ));
     }
     #[cfg(unix)]
@@ -831,7 +833,7 @@ fn acquire_state_dir_lock(state_dir: &Path) -> std::io::Result<fs::File> {
         Err(fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
             std::io::ErrorKind::AddrInUse,
             format!(
-                "jj-cc-daemon is already listening in state directory {}",
+                "jj-server-daemon is already listening in state directory {}",
                 state_dir.display()
             ),
         )),

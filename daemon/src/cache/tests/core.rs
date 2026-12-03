@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use cc_common::backend::{Commit, ReadTreeResponse, TreeEntry};
-use cc_common::op_store::{Operation, View};
+use jj_server_common::backend::{Commit, ReadTreeResponse, TreeEntry};
+use jj_server_common::op_store::{Operation, View};
 use prost::Message;
 use tokio::sync::watch;
 
@@ -473,21 +473,21 @@ async fn caller_auth_fingerprint_isolates_scopes_views_and_singleflight() {
     let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap());
 
     let alice = CacheScope::new_with_auth(
-        "https://CommitCloud.Example.COM:443/",
+        "https://Jj-Server.Example.COM:443/",
         "proj-1",
         Some("Bearer alice-secret"),
     );
     let alice_same_scheme_case = CacheScope::new_with_auth(
-        "https://commitcloud.example.com",
+        "https://jj-server.example.com",
         "proj-1",
         Some("  bearer   alice-secret "),
     );
     let bob = CacheScope::new_with_auth(
-        "https://commitcloud.example.com",
+        "https://jj-server.example.com",
         "proj-1",
         Some("Bearer bob-secret"),
     );
-    let unauth = CacheScope::new("https://commitcloud.example.com", "proj-1");
+    let unauth = CacheScope::new("https://jj-server.example.com", "proj-1");
 
     assert_eq!(alice, alice_same_scheme_case);
     assert_ne!(alice.scope_hex(), bob.scope_hex());
@@ -1064,32 +1064,32 @@ async fn read_cached_file_range_returns_typed_offset_out_of_range_error() {
 #[test]
 fn auth_fingerprint_splits_strictly_on_space_and_normalizes_bearer_only() {
     let bearer_standard = CacheScope::new_with_auth(
-        "https://commitcloud.example.com",
+        "https://jj-server.example.com",
         "proj-1",
         Some("Bearer tok-123"),
     );
     let bearer_case_and_spaces = CacheScope::new_with_auth(
-        "https://commitcloud.example.com",
+        "https://jj-server.example.com",
         "proj-1",
         Some("  bearer   tok-123 "),
     );
     let bearer_tab_sep = CacheScope::new_with_auth(
-        "https://commitcloud.example.com",
+        "https://jj-server.example.com",
         "proj-1",
         Some("Bearer\ttok-123"),
     );
     let bearer_space_tab = CacheScope::new_with_auth(
-        "https://commitcloud.example.com",
+        "https://jj-server.example.com",
         "proj-1",
         Some("Bearer \ttok-123"),
     );
     let basic_upper = CacheScope::new_with_auth(
-        "https://commitcloud.example.com",
+        "https://jj-server.example.com",
         "proj-1",
         Some("Basic tok-123"),
     );
     let basic_lower = CacheScope::new_with_auth(
-        "https://commitcloud.example.com",
+        "https://jj-server.example.com",
         "proj-1",
         Some("basic tok-123"),
     );
@@ -1116,21 +1116,12 @@ fn auth_fingerprint_splits_strictly_on_space_and_normalizes_bearer_only() {
 async fn commits_are_scope_partitioned_across_projects_and_callers() {
     let dir = tempfile::tempdir().unwrap();
     let cache = TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap();
-    let scope_a = CacheScope::new_with_auth(
-        "https://commitcloud.example.com",
-        "proj-a",
-        Some("Bearer a"),
-    );
-    let scope_b = CacheScope::new_with_auth(
-        "https://commitcloud.example.com",
-        "proj-b",
-        Some("Bearer a"),
-    );
-    let scope_a_other_user = CacheScope::new_with_auth(
-        "https://commitcloud.example.com",
-        "proj-a",
-        Some("Bearer b"),
-    );
+    let scope_a =
+        CacheScope::new_with_auth("https://jj-server.example.com", "proj-a", Some("Bearer a"));
+    let scope_b =
+        CacheScope::new_with_auth("https://jj-server.example.com", "proj-b", Some("Bearer a"));
+    let scope_a_other_user =
+        CacheScope::new_with_auth("https://jj-server.example.com", "proj-a", Some("Bearer b"));
 
     let commit_id = vec![0xc1; 20];
     let commit_a = Bytes::from(
@@ -1308,7 +1299,7 @@ async fn singleflight_unauthenticated_coalesces_same_auth_fingerprint_and_retrie
     let cache = Arc::new(TwoTierCache::new(dir.path().to_path_buf(), 1024 * 1024).unwrap());
     // Both rotating tokens map to the same verified caller scope key.
     let verified_scope = CacheScope::new_with_verified_caller(
-        "https://commitcloud.example.com",
+        "https://jj-server.example.com",
         "repo-alpha",
         &"a".repeat(64),
     );

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `jj cc workspace` subcommands for inspecting and removing cloud-tracked workspaces.
+//! `jj server workspace` subcommands for inspecting and removing server-tracked workspaces.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Queries `WorkspaceService` (`ListWorkspaces`, `GetWorkspace`, `CheckWorkingCopyChanges`,
@@ -21,13 +21,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use cc_common::workspace::{
-    CheckWorkingCopyChangesRequest, DeleteWorkspaceRequest, GetWorkspaceRequest,
-    ListWorkspacesRequest,
-};
-use cc_lib::StoreFactoriesExt as _;
-use cc_lib::cc_working_copy::CommitCloudWorkingCopy;
-use cc_lib::util::{CommitCloudConfig, connect_workspace_client, run_on_tokio};
 use clap::{Parser, Subcommand};
 use jj_cli::cli_util::{CommandHelper, find_workspace_dir};
 use jj_cli::command_error::{CommandError, user_error};
@@ -40,6 +33,13 @@ use jj_lib::workspace::{
     DefaultWorkspaceLoaderFactory, WorkingCopyFactories, WorkspaceLoadError,
     WorkspaceLoaderFactory as _,
 };
+use jj_server_common::workspace::{
+    CheckWorkingCopyChangesRequest, DeleteWorkspaceRequest, GetWorkspaceRequest,
+    ListWorkspacesRequest,
+};
+use jj_server_lib::StoreFactoriesExt as _;
+use jj_server_lib::util::{JjServerConfig, connect_workspace_client, run_on_tokio};
+use jj_server_lib::working_copy::JjServerWorkingCopy;
 
 #[derive(Parser, Clone, Debug)]
 pub struct WorkspaceArgs {
@@ -49,13 +49,13 @@ pub struct WorkspaceArgs {
 
 #[derive(Subcommand, Clone, Debug)]
 pub enum WorkspaceSubcommands {
-    /// List cloud-tracked workspaces registered in this repository
+    /// List server-tracked workspaces registered in this repository
     List {
         /// Optional workspace directory (defaults to current directory)
         #[arg(long)]
         repo_dir: Option<PathBuf>,
     },
-    /// Show cloud-tracked checkout and working-copy dirty status for a workspace
+    /// Show server-tracked checkout and working-copy dirty status for a workspace
     Status {
         /// Workspace name to inspect (defaults to active workspace name)
         #[arg(long)]
@@ -64,7 +64,7 @@ pub enum WorkspaceSubcommands {
         #[arg(long)]
         repo_dir: Option<PathBuf>,
     },
-    /// Remove a cloud-tracked workspace metadata entry from `WorkspaceService`
+    /// Remove a server-tracked workspace metadata entry from `WorkspaceService`
     /// (does not remove the workspace from repository history; run `jj workspace forget <name>` to forget it from views)
     Delete {
         /// Workspace name to remove
@@ -92,7 +92,7 @@ fn resolve_repo_dir(
 fn load_repo_config(
     command_helper: &CommandHelper,
     ws_root: Option<&Path>,
-) -> Result<CommitCloudConfig, CommandError> {
+) -> Result<JjServerConfig, CommandError> {
     let base = match ws_root {
         Some(p) => p.to_path_buf(),
         None => command_helper
@@ -100,8 +100,8 @@ fn load_repo_config(
             .map(|w| w.repo_path().to_path_buf())
             .unwrap_or_else(|_| command_helper.cwd().to_path_buf()),
     };
-    CommitCloudConfig::load_from_store(&base)
-        .map_err(|e| user_error(format!("Failed to load Commit Cloud config: {e}")))
+    JjServerConfig::load_from_store(&base)
+        .map_err(|e| user_error(format!("Failed to load JJ Server config: {e}")))
 }
 
 fn resolve_target_settings(
@@ -118,7 +118,7 @@ fn resolve_target_settings(
 }
 
 /// Reads the local workspace name from `.jj/working_copy` metadata without invoking
-/// `CommitCloudWorkingCopyFactory` (so `jj cc workspace status` works inside non-default
+/// `JjServerWorkingCopyFactory` (so `jj server workspace status` works inside non-default
 /// workspaces without touching remote sync).
 fn load_local_workspace_name(
     command_helper: &CommandHelper,
@@ -133,14 +133,14 @@ fn load_local_workspace_name(
             .to_path_buf(),
     };
     let mut store_factories = default_backend_factories();
-    store_factories.add_commit_cloud();
+    store_factories.add_jj_server();
     let mut wc_factories = WorkingCopyFactories::new();
     wc_factories.insert(
         LocalWorkingCopy::NAME.to_owned(),
         Box::new(LocalWorkingCopyFactory {}),
     );
     wc_factories.insert(
-        CommitCloudWorkingCopy::name().to_owned(),
+        JjServerWorkingCopy::name().to_owned(),
         Box::new(LocalWorkingCopyFactory {}),
     );
     let load_res = DefaultWorkspaceLoaderFactory
@@ -164,7 +164,10 @@ const MAX_LIST_WORKSPACES_PAGES: usize = 10_000;
 async fn list_all_workspaces(
     server_url: String,
     repo_id: String,
-) -> Result<Vec<cc_common::workspace::WorkspaceState>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<
+    Vec<jj_server_common::workspace::WorkspaceState>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     list_all_workspaces_with_max_pages(server_url, repo_id, MAX_LIST_WORKSPACES_PAGES).await
 }
 
@@ -172,7 +175,10 @@ async fn list_all_workspaces_with_max_pages(
     server_url: String,
     repo_id: String,
     max_pages: usize,
-) -> Result<Vec<cc_common::workspace::WorkspaceState>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<
+    Vec<jj_server_common::workspace::WorkspaceState>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     run_on_tokio(async move {
         let mut client = connect_workspace_client(server_url).await?;
         let mut all_workspaces = Vec::new();
@@ -227,7 +233,7 @@ fn validate_workspace_name(name: &str, label: &str) -> Result<String, CommandErr
     Ok(name.to_string())
 }
 
-pub async fn cmd_cc_workspace(
+pub async fn cmd_server_workspace(
     ui: &mut Ui,
     command_helper: &CommandHelper,
     args: &WorkspaceArgs,
@@ -241,10 +247,10 @@ pub async fn cmd_cc_workspace(
             let cfg = load_repo_config(command_helper, ws_root.as_deref())?;
             let workspaces = list_all_workspaces(cfg.server_url, cfg.repo_id)
                 .await
-                .map_err(|e| user_error(format!("Failed to list cloud workspaces: {e}")))?;
+                .map_err(|e| user_error(format!("Failed to list remote workspaces: {e}")))?;
 
             if workspaces.is_empty() {
-                println!("No cloud-tracked workspaces registered.");
+                println!("No server-tracked workspaces registered.");
             } else {
                 for ws in workspaces {
                     let conflict_suffix = if ws.tree_ids.len() > 1 {
@@ -328,11 +334,11 @@ pub async fn cmd_cc_workspace(
                 Ok((ws, changes))
             })
             .await
-            .map_err(|e| user_error(format!("Failed to query cloud workspace status: {e}")))?;
+            .map_err(|e| user_error(format!("Failed to query remote workspace status: {e}")))?;
 
             let Some(ws) = ws_opt else {
                 return Err(user_error(format!(
-                    "Cloud workspace '{resolved_ws_name}' is not registered"
+                    "Remote workspace '{resolved_ws_name}' is not registered"
                 )));
             };
             println!("Workspace: {}", ws.workspace_name);
@@ -382,15 +388,15 @@ pub async fn cmd_cc_workspace(
                 Ok(res.existed)
             })
             .await
-            .map_err(|e| user_error(format!("Failed to delete cloud workspace: {e}")))?;
+            .map_err(|e| user_error(format!("Failed to delete remote workspace: {e}")))?;
 
             if deleted {
                 println!(
-                    "Deleted cloud workspace '{ws_name}' from WorkspaceService.\n\
+                    "Deleted remote workspace '{ws_name}' from WorkspaceService.\n\
                      Note: this does not remove '{ws_name}' from repository history; run `jj workspace forget {ws_name}` to remove it from `jj workspace list` and allow reusing the name."
                 );
             } else {
-                println!("Cloud workspace '{ws_name}' was not present in WorkspaceService");
+                println!("Remote workspace '{ws_name}' was not present in WorkspaceService");
             }
             Ok(())
         }
@@ -412,7 +418,7 @@ fn format_sparse_patterns(patterns: &[String]) -> String {
 }
 
 #[allow(deprecated)]
-fn primary_tree_id(ws: &cc_common::workspace::WorkspaceState) -> &[u8] {
+fn primary_tree_id(ws: &jj_server_common::workspace::WorkspaceState) -> &[u8] {
     ws.tree_ids
         .first()
         .map(Vec::as_slice)
@@ -430,10 +436,10 @@ fn short_hex(bytes: &[u8], max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use cc_common::workspace::workspace_service_server::{
+    use jj_server_common::workspace::workspace_service_server::{
         WorkspaceService, WorkspaceServiceServer,
     };
-    use cc_common::workspace::{
+    use jj_server_common::workspace::{
         CheckWorkingCopyChangesResponse, DeleteWorkspaceResponse, GetWorkspaceResponse,
         ListWorkspacesResponse, UpdateWorkspaceRequest, UpdateWorkspaceResponse,
     };
@@ -557,7 +563,7 @@ mod tests {
             ) -> Result<Response<ListWorkspacesResponse>, Status> {
                 let page = self.pages_served.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok(Response::new(ListWorkspacesResponse {
-                    workspaces: vec![cc_common::workspace::WorkspaceState {
+                    workspaces: vec![jj_server_common::workspace::WorkspaceState {
                         repo_id: "repo-cap".to_string(),
                         user: "alice@example.com".to_string(),
                         workspace_name: format!("ws-{page}"),

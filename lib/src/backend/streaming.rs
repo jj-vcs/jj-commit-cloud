@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Streaming file I/O, paginated tree RPCs, symlink RPCs, and tree or blob digest
-//! verification for [`super::CommitCloudBackend`].
+//! verification for [`super::JjServerBackend`].
 //!
 //! # Authority and Crash-Safety Ordering
 //! File uploads stream in `FILE_STREAM_CHUNK_SIZE` chunks through `WriteFileStream`
@@ -36,11 +36,11 @@ use jj_lib::backend::*;
 use jj_lib::object_id::ObjectId;
 use jj_lib::repo_path::{RepoPath, RepoPathComponentBuf};
 
-use super::CommitCloudBackend;
+use super::JjServerBackend;
 use crate::util::run_on_tokio;
 
 /// Maximum total entries accumulated when assembling a paginated `ReadTree` response,
-/// matching `jj-cc-daemon`.
+/// matching `jj-server-daemon`.
 const MAX_TREE_ENTRIES: usize = 500_000;
 
 /// Maximum total bytes buffered when assembling streamed `ReadFile` or `WriteFile`
@@ -49,15 +49,15 @@ const MAX_STREAM_FILE_BYTES: usize = 512 * 1024 * 1024;
 
 pub fn tree_entry_to_proto(
     entry: &jj_lib::backend::TreeEntry,
-) -> BackendResult<cc_common::backend::TreeEntry> {
+) -> BackendResult<jj_server_common::backend::TreeEntry> {
     let value = match entry.value() {
         TreeValue::File {
             id,
             executable,
             copy_id,
-        } => cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::File(
-                cc_common::backend::File {
+        } => jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::File(
+                jj_server_common::backend::File {
                     id: id.to_bytes().to_vec(),
                     executable: *executable,
                     copy_id: copy_id.to_bytes().to_vec(),
@@ -65,31 +65,33 @@ pub fn tree_entry_to_proto(
                 },
             )),
         },
-        TreeValue::Symlink(id) => cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::SymlinkId(
+        TreeValue::Symlink(id) => jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::SymlinkId(
                 id.to_bytes().to_vec(),
             )),
         },
-        TreeValue::Tree(id) => cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::TreeId(
+        TreeValue::Tree(id) => jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::TreeId(
                 id.to_bytes().to_vec(),
             )),
         },
-        TreeValue::GitSubmodule(id) => cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::GitSubmoduleId(
-                id.to_bytes().to_vec(),
-            )),
+        TreeValue::GitSubmodule(id) => jj_server_common::backend::TreeValue {
+            value: Some(
+                jj_server_common::backend::tree_value::Value::GitSubmoduleId(
+                    id.to_bytes().to_vec(),
+                ),
+            ),
         },
     };
 
-    Ok(cc_common::backend::TreeEntry {
+    Ok(jj_server_common::backend::TreeEntry {
         name: entry.name().as_internal_str().to_string(),
         value: Some(value),
     })
 }
 
 pub fn tree_entry_from_proto(
-    proto_entry: cc_common::backend::TreeEntry,
+    proto_entry: jj_server_common::backend::TreeEntry,
 ) -> Result<(RepoPathComponentBuf, TreeValue), Box<dyn std::error::Error + Send + Sync>> {
     let name = &proto_entry.name;
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
@@ -103,11 +105,11 @@ pub fn tree_entry_from_proto(
         .value
         .ok_or("TreeValue should have contained an inner value")?
     {
-        cc_common::backend::tree_value::Value::File(f) => {
-            if f.id.len() != cc_common::FILE_ID_LENGTH {
+        jj_server_common::backend::tree_value::Value::File(f) => {
+            if f.id.len() != jj_server_common::FILE_ID_LENGTH {
                 return Err(format!(
                     "tree file entry id must be {} bytes (got {} bytes)",
-                    cc_common::FILE_ID_LENGTH,
+                    jj_server_common::FILE_ID_LENGTH,
                     f.id.len()
                 )
                 .into());
@@ -125,40 +127,40 @@ pub fn tree_entry_from_proto(
                 copy_id: CopyId::placeholder(),
             }
         }
-        cc_common::backend::tree_value::Value::SymlinkId(id) => {
-            if id.len() != cc_common::SYMLINK_ID_LENGTH {
+        jj_server_common::backend::tree_value::Value::SymlinkId(id) => {
+            if id.len() != jj_server_common::SYMLINK_ID_LENGTH {
                 return Err(format!(
                     "tree symlink entry id must be {} bytes (got {} bytes)",
-                    cc_common::SYMLINK_ID_LENGTH,
+                    jj_server_common::SYMLINK_ID_LENGTH,
                     id.len()
                 )
                 .into());
             }
             TreeValue::Symlink(SymlinkId::from_bytes(&id))
         }
-        cc_common::backend::tree_value::Value::TreeId(id) => {
-            if id.len() != cc_common::TREE_ID_LENGTH {
+        jj_server_common::backend::tree_value::Value::TreeId(id) => {
+            if id.len() != jj_server_common::TREE_ID_LENGTH {
                 return Err(format!(
                     "tree subdir entry id must be {} bytes (got {} bytes)",
-                    cc_common::TREE_ID_LENGTH,
+                    jj_server_common::TREE_ID_LENGTH,
                     id.len()
                 )
                 .into());
             }
             TreeValue::Tree(TreeId::from_bytes(&id))
         }
-        cc_common::backend::tree_value::Value::GitSubmoduleId(id) => {
-            if id.len() != cc_common::COMMIT_ID_LENGTH {
+        jj_server_common::backend::tree_value::Value::GitSubmoduleId(id) => {
+            if id.len() != jj_server_common::COMMIT_ID_LENGTH {
                 return Err(format!(
                     "tree submodule entry id must be {} bytes (got {} bytes)",
-                    cc_common::COMMIT_ID_LENGTH,
+                    jj_server_common::COMMIT_ID_LENGTH,
                     id.len()
                 )
                 .into());
             }
             TreeValue::GitSubmodule(CommitId::from_bytes(&id))
         }
-        cc_common::backend::tree_value::Value::ConflictId(_) => {
+        jj_server_common::backend::tree_value::Value::ConflictId(_) => {
             return Err("tree entry should not have contained a ConflictId".into());
         }
     };
@@ -166,7 +168,7 @@ pub fn tree_entry_from_proto(
 }
 
 pub(super) fn tree_from_proto_entries(
-    proto_entries: Vec<cc_common::backend::TreeEntry>,
+    proto_entries: Vec<jj_server_common::backend::TreeEntry>,
 ) -> BackendResult<Tree> {
     let mut jj_entries = Vec::with_capacity(proto_entries.len());
     for entry in proto_entries {
@@ -266,7 +268,7 @@ fn write_file_chunk_stream(
     raw_bytes: bytes::Bytes,
     project_id: String,
     path: String,
-) -> impl futures::Stream<Item = cc_common::backend::WriteFileChunk> + Send + 'static {
+) -> impl futures::Stream<Item = jj_server_common::backend::WriteFileChunk> + Send + 'static {
     let total_len = raw_bytes.len() as u64;
     stream::unfold(
         (raw_bytes, Some((project_id, path))),
@@ -275,14 +277,16 @@ fn write_file_chunk_stream(
             if first.is_none() && remaining.is_empty() {
                 return None;
             }
-            let take = remaining.len().min(cc_common::FILE_STREAM_CHUNK_SIZE);
+            let take = remaining
+                .len()
+                .min(jj_server_common::FILE_STREAM_CHUNK_SIZE);
             let chunk = remaining.split_to(take).to_vec();
             let (chunk_project_id, chunk_path, total_size) = match first {
                 Some((pid, p)) => (pid, p, Some(total_len)),
                 None => (String::new(), String::new(), None),
             };
             Some((
-                cc_common::backend::WriteFileChunk {
+                jj_server_common::backend::WriteFileChunk {
                     project_id: chunk_project_id,
                     chunk,
                     total_size,
@@ -300,14 +304,14 @@ fn write_file_chunk_stream(
 /// `MAX_REPO_PATH_BYTES`).
 pub(super) fn optional_repo_path_hint(path: &RepoPath) -> String {
     let path_str = path.as_internal_file_string();
-    if cc_common::validate_optional_repo_path(path_str).is_ok() {
+    if jj_server_common::validate_optional_repo_path(path_str).is_ok() {
         path_str.to_owned()
     } else {
         String::new()
     }
 }
 
-impl CommitCloudBackend {
+impl JjServerBackend {
     pub(super) async fn read_file_with_max_bytes(
         &self,
         path: &RepoPath,
@@ -323,7 +327,7 @@ impl CommitCloudBackend {
         let content = run_on_tokio(async move {
             let mut client = crate::util::connect_backend_client(server_url).await?;
             let res = client
-                .read_file(tonic::Request::new(cc_common::backend::ReadFileRequest {
+                .read_file(tonic::Request::new(jj_server_common::backend::ReadFileRequest {
                     project_id,
                     file_id: file_id_bytes,
                     offset: 0,
@@ -406,7 +410,7 @@ impl CommitCloudBackend {
         max_bytes: usize,
     ) -> BackendResult<FileId> {
         let mut raw_bytes = Vec::new();
-        let mut scratch = vec![0u8; cc_common::FILE_STREAM_CHUNK_SIZE];
+        let mut scratch = vec![0u8; jj_server_common::FILE_STREAM_CHUNK_SIZE];
         loop {
             let n = contents
                 .read(&mut scratch)
@@ -452,11 +456,13 @@ impl CommitCloudBackend {
             }
 
             let res = client
-                .write_file(tonic::Request::new(cc_common::backend::WriteFileRequest {
-                    project_id,
-                    content: Vec::from(raw_bytes),
-                    path: path_str,
-                }))
+                .write_file(tonic::Request::new(
+                    jj_server_common::backend::WriteFileRequest {
+                        project_id,
+                        content: Vec::from(raw_bytes),
+                        path: path_str,
+                    },
+                ))
                 .await?;
             Ok((res.into_inner().file_id, true))
         })
@@ -469,7 +475,7 @@ impl CommitCloudBackend {
 
         super::validate_response_digest_len(
             &file_id_bytes,
-            cc_common::FILE_ID_LENGTH,
+            jj_server_common::FILE_ID_LENGTH,
             "WriteFile response file_id",
         )?;
         Ok(FileId::from_bytes(&file_id_bytes))
@@ -499,7 +505,7 @@ impl CommitCloudBackend {
             let mut client = crate::util::connect_backend_client(server_url).await?;
             let res = client
                 .read_symlink(tonic::Request::new(
-                    cc_common::backend::ReadSymlinkRequest {
+                    jj_server_common::backend::ReadSymlinkRequest {
                         project_id,
                         symlink_id: symlink_id_bytes,
                         path: path_str,
@@ -553,7 +559,7 @@ impl CommitCloudBackend {
             let mut client = crate::util::connect_backend_client(server_url).await?;
             let res = client
                 .write_symlink(tonic::Request::new(
-                    cc_common::backend::WriteSymlinkRequest {
+                    jj_server_common::backend::WriteSymlinkRequest {
                         project_id,
                         target: target_owned,
                         path: path_str,
@@ -567,7 +573,7 @@ impl CommitCloudBackend {
 
         super::validate_response_digest_len(
             &symlink_id_bytes,
-            cc_common::SYMLINK_ID_LENGTH,
+            jj_server_common::SYMLINK_ID_LENGTH,
             "WriteSymlink response symlink_id",
         )?;
         Ok(SymlinkId::from_bytes(&symlink_id_bytes))
@@ -594,7 +600,7 @@ impl CommitCloudBackend {
             let mut page_token = String::new();
             loop {
                 let res = client
-                    .read_tree(tonic::Request::new(cc_common::backend::ReadTreeRequest {
+                    .read_tree(tonic::Request::new(jj_server_common::backend::ReadTreeRequest {
                         project_id: project_id.clone(),
                         tree_id: tree_id_bytes.clone(),
                         path: path_str.clone(),
@@ -683,11 +689,13 @@ impl CommitCloudBackend {
         let tree_id_bytes = run_on_tokio(async move {
             let mut client = crate::util::connect_backend_client(server_url).await?;
             let res = client
-                .write_tree(tonic::Request::new(cc_common::backend::WriteTreeRequest {
-                    project_id,
-                    path: path_str,
-                    entries: proto_entries,
-                }))
+                .write_tree(tonic::Request::new(
+                    jj_server_common::backend::WriteTreeRequest {
+                        project_id,
+                        path: path_str,
+                        entries: proto_entries,
+                    },
+                ))
                 .await?;
             Ok(res.into_inner().tree_id)
         })
@@ -696,7 +704,7 @@ impl CommitCloudBackend {
 
         super::validate_response_digest_len(
             &tree_id_bytes,
-            cc_common::TREE_ID_LENGTH,
+            jj_server_common::TREE_ID_LENGTH,
             "WriteTree response tree_id",
         )?;
         Ok(TreeId::from_bytes(&tree_id_bytes))

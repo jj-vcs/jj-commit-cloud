@@ -18,11 +18,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use cc_common::EMPTY_TREE_ID_BYTES;
-use cc_common::backend::backend_service_client::BackendServiceClient;
-use cc_common::backend::backend_service_server::{BackendService, BackendServiceServer};
-use cc_common::backend::*;
 use futures::{Stream, StreamExt};
+use jj_server_common::EMPTY_TREE_ID_BYTES;
+use jj_server_common::backend::backend_service_client::BackendServiceClient;
+use jj_server_common::backend::backend_service_server::{BackendService, BackendServiceServer};
+use jj_server_common::backend::*;
 use sha1::{Digest, Sha1};
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
@@ -1197,7 +1197,7 @@ async fn write_file_stream_forwards_metadata_and_rejects_duplicate_auth_before_r
     assert_eq!(mock.state.lock().unwrap().write_file_stream_calls, 0);
 
     // Valid stream forwards `authorization` and `grpc-timeout` while stripping
-    // `x-jj-cc-upstream`, uploads all chunks, and writes through under the caller's auth scope.
+    // `x-jj-server-upstream`, uploads all chunks, and writes through under the caller's auth scope.
     let payload = b"hello streamed metadata world";
     let expected_id = git_blob_id(payload);
     let chunks = vec![
@@ -1242,7 +1242,7 @@ async fn write_file_stream_forwards_metadata_and_rejects_duplicate_auth_before_r
         assert_eq!(st.last_write_file_stream_timeout.as_deref(), Some("5S"));
         assert!(
             !st.last_write_file_stream_had_upstream_header,
-            "x-jj-cc-upstream must not leak to upstream"
+            "x-jj-server-upstream must not leak to upstream"
         );
         assert_eq!(
             st.files.get(&expected_id).map(|b| b.as_ref()),
@@ -1279,9 +1279,9 @@ async fn write_file_stream_cancels_upstream_with_rst_stream_and_reuses_channel()
     use std::task::{Context, Poll};
     use std::time::Duration;
 
-    use cc_common::workspace::GetWorkspaceRequest;
-    use cc_common::workspace::workspace_service_client::WorkspaceServiceClient;
-    use cc_common::workspace::workspace_service_server::WorkspaceServiceServer;
+    use jj_server_common::workspace::GetWorkspaceRequest;
+    use jj_server_common::workspace::workspace_service_client::WorkspaceServiceClient;
+    use jj_server_common::workspace::workspace_service_server::WorkspaceServiceServer;
     use tokio::sync::Notify;
     use tonic::body::BoxBody;
     use tonic::codegen::{Body as _, Service, http};
@@ -1313,7 +1313,7 @@ async fn write_file_stream_cancels_upstream_with_rst_stream_and_reuses_channel()
     }
 
     impl NamedService for RawUpstreamInspector {
-        const NAME: &'static str = "commit_cloud.backend.BackendService";
+        const NAME: &'static str = "jj_server.backend.BackendService";
     }
 
     impl Service<http::Request<BoxBody>> for RawUpstreamInspector {
@@ -1648,7 +1648,7 @@ async fn optional_path_forwarded_to_upstream_and_malformed_paths_rejected_before
     let srv_handle = tokio::spawn(async move {
         let _ = tonic::transport::Server::builder()
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
                     proxy_for_srv,
                 ),
             )
@@ -1982,7 +1982,7 @@ async fn optional_path_forwarded_to_upstream_and_malformed_paths_rejected_before
             cache.stats().upstream_rpcs,
         )
     };
-    let oversized = "a".repeat(cc_common::MAX_REPO_PATH_BYTES + 1);
+    let oversized = "a".repeat(jj_server_common::MAX_REPO_PATH_BYTES + 1);
     for bad_path in [
         "/abs",
         "dir/",

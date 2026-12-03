@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Git-to-Commit-Cloud import orchestration, commit-graph traversal, and
+//! Git-to-JJ-Server import orchestration, commit-graph traversal, and
 //! concurrent blob, symlink, tree, and commit uploads.
 //!
 //! # Authority and Crash-Safety Ordering
@@ -31,15 +31,15 @@ use std::path::Path;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 use bytes::Bytes;
-use cc_common::backend::{
-    Commit, File, RegisterRepositoryRequest, TreeEntry, TreeValue, WriteCommitRequest,
-    WriteFileChunk, WriteFileRequest, WriteSymlinkRequest, WriteTreeRequest, tree_value,
-};
-use cc_common::{EMPTY_TREE_ID_BYTES, FILE_STREAM_CHUNK_SIZE, ROOT_COMMIT_ID_BYTES};
 use futures::StreamExt as _;
 use jj_lib::backend::CommitId;
 use jj_lib::git_backend::synthetic_change_id_from_git_commit_id;
 use jj_lib::object_id::ObjectId as _;
+use jj_server_common::backend::{
+    Commit, File, RegisterRepositoryRequest, TreeEntry, TreeValue, WriteCommitRequest,
+    WriteFileChunk, WriteFileRequest, WriteSymlinkRequest, WriteTreeRequest, tree_value,
+};
+use jj_server_common::{EMPTY_TREE_ID_BYTES, FILE_STREAM_CHUNK_SIZE, ROOT_COMMIT_ID_BYTES};
 
 use super::git_repo::{ReftableObjectsDir, resolve_dot_git_dir, verify_reftable_sha1};
 use super::objects::{
@@ -86,7 +86,7 @@ impl GitImporter {
         let object_hash = thread_safe_repo.to_thread_local().object_hash();
         if object_hash != gix::hash::Kind::Sha1 {
             return Err(format!(
-                "Unsupported Git object hash algorithm {object_hash:?} at {}: Commit Cloud supports SHA-1 Git repositories only",
+                "Unsupported Git object hash algorithm {object_hash:?} at {}: JJ Server supports SHA-1 Git repositories only",
                 self.opts.git_dir.display()
             )
             .into());
@@ -117,7 +117,7 @@ impl GitImporter {
                     project_id: effective_project_id,
                     repo_id: Some(effective_repo_id),
                     name: None,
-                    hash_algorithm: cc_common::backend::HashAlgorithm::Sha1 as i32,
+                    hash_algorithm: jj_server_common::backend::HashAlgorithm::Sha1 as i32,
                 })
                 .await?
                 .into_inner();
@@ -150,7 +150,7 @@ impl GitImporter {
                         project_id: proj,
                         repo_id: Some(existing_repo.clone()),
                         name: None,
-                        hash_algorithm: cc_common::backend::HashAlgorithm::Sha1 as i32,
+                        hash_algorithm: jj_server_common::backend::HashAlgorithm::Sha1 as i32,
                     })
                     .await
                     .map_err(|e| {

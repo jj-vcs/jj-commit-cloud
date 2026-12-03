@@ -1,12 +1,12 @@
-# Cloud Spanner and Cloud Storage Architecture for jj-commit-cloud
+# Cloud Spanner and Cloud Storage Architecture for jj-server
 
 ## Summary
 
-jj-commit-cloud separates server persistence into two asynchronous storage traits: `MetadataStore` for transactional graph state and `BlobStore` for content-addressed file byte streams. Production backends pair [Cloud Spanner](https://cloud.google.com/spanner) with [Cloud Storage](https://cloud.google.com/storage) for multi-region deployments, or [PostgreSQL](https://www.postgresql.org/) 17 (`PostgresMetadataStore`) with S3-compatible object storage (`S3BlobStore`) for self-hosted deployments. [SQLite](https://www.sqlite.org/), local filesystem, and in-memory adapters support single-binary development and testing.
+jj-server separates server persistence into two asynchronous storage traits: `MetadataStore` for transactional graph state and `BlobStore` for content-addressed file byte streams. Production backends pair [Cloud Spanner](https://cloud.google.com/spanner) with [Cloud Storage](https://cloud.google.com/storage) for multi-region deployments, or [PostgreSQL](https://www.postgresql.org/) 17 (`PostgresMetadataStore`) with S3-compatible object storage (`S3BlobStore`) for self-hosted deployments. [SQLite](https://www.sqlite.org/), local filesystem, and in-memory adapters support single-binary development and testing.
 
 * **Multi-Repository Metadata Persistence:** Cloud Spanner and containerized [Spanner Omni](https://cloud.google.com/products/spanner/omni) host any number of repositories on one cluster, covering both unrelated codebases and sandboxes sharing history. They store commits, directory trees, symlinks, views, operation logs, and blob location records with external consistency across regions.
 * **Immutable Blob Persistence:** Cloud Storage stores content-addressed file payloads keyed by digest (`blobs/<aa>/<bb>/<hex>`). Write-once preconditions (`if_generation_match` set to $0$) turn concurrent uploads of identical files into idempotent no-ops without triggering per-object overwrite rate limits, and immutable `Cache-Control` headers allow [Cloud CDN](https://cloud.google.com/cdn) and LAN caches to serve blobs without origin revalidation.
-* **Cross-Region Replication-Lag Recovery:** Cloud Spanner transactions become visible worldwide in milliseconds, whereas cross-region Cloud Storage replication runs in the background. To close this gap, jj-commit-cloud completes `BlobStore` uploads before recording blobs or referencing trees in `MetadataStore`, and tracks origin locations (`PrimaryLocation` and `ReplicatedLocations`) in Spanner. When a regional bucket lags, readers fall back to the origin bucket with background read-repair. An opt-in bounded visibility retry (`GCS_REPLICATION_RETRY_MS`, default `0`) covers object stores without single-bucket read-after-write consistency.
+* **Cross-Region Replication-Lag Recovery:** Cloud Spanner transactions become visible worldwide in milliseconds, whereas cross-region Cloud Storage replication runs in the background. To close this gap, jj-server completes `BlobStore` uploads before recording blobs or referencing trees in `MetadataStore`, and tracks origin locations (`PrimaryLocation` and `ReplicatedLocations`) in Spanner. When a regional bucket lags, readers fall back to the origin bucket with background read-repair. An opt-in bounded visibility retry (`GCS_REPLICATION_RETRY_MS`, default `0`) covers object stores without single-bucket read-after-write consistency.
 * **Git Hash Parity and Decoupled Evolution:** Milestone 1 computes and verifies 20-byte Git SHA-1 digests via [gitoxide](https://github.com/GitoxideLabs/gitoxide) so Git repositories round-trip without hash-translation tables. `BYTES(64)` keys and `Commit.external_ids` decouple storage from Git's flat Merkle format, letting future prolly-tree directories and tree deltas attach imported or post-hoc Git hashes following [Mononoke](https://github.com/facebookexperimental/mononoke)'s Bonsai model.
 
 ## Motivation and Scale Targets
@@ -23,9 +23,9 @@ Scaling [jj](https://github.com/jj-vcs/jj)'s [backend](https://github.com/jj-vcs
 
 ### Separating Graph Metadata From File Byte Streams
 
-Version control graph nodes and raw file contents have opposite access patterns. Commits, directory trees, views, and operation heads are compact structured records that need atomic multi-row transactions, bounded ancestry lookups, and byte-range prefix scans. File payloads span kilobytes to gigabytes, never mutate once hashed, and stream directly through object storage and HTTP edge caches.
+Version control graph nodes and raw file contents have opposite access patterns. Commits, directory trees, views, and operation heads are compact structured records that need atomic multi-row transactions, bounded ancestry lookups, and byte-range prefix scans. File payloads span kilobytes to gigabytes, never mutate once hashed, and stream through object storage and HTTP edge caches.
 
-jj-commit-cloud splits server persistence in [server/src/store/mod.rs](../server/src/store/mod.rs) into `MetadataStore` and `BlobStore`, coordinated by `CompositeStore` behind [backend.proto](../common/proto/backend.proto) and [op_store.proto](../common/proto/op_store.proto) (see [System Design](design.md) and [Data Model](data-model.md) for the overall multi-repository model).
+jj-server splits server persistence in [server/src/store/mod.rs](../server/src/store/mod.rs) into `MetadataStore` and `BlobStore`, coordinated by `CompositeStore` behind [backend.proto](../common/proto/backend.proto) and [op_store.proto](../common/proto/op_store.proto) (see [System Design](design.md) and [Data Model](data-model.md) for the overall multi-repository model).
 
 <!--
 Diagram styling and update instructions:
@@ -71,13 +71,13 @@ Multi-region agent fleets need a metadata store where an operation-head advance 
 | **Multi-Region Consistency** | External consistency via TrueTime and Paxos | Single-region primary (explicit `READ COMMITTED` transactions with row-level repository locks and lock-free `commits.commit_xid` watermarks); async read replicas have lag | Single-host local disk | Single-process volatile RAM |
 | **Horizontal Write Scaling** | Automatic range splits across UUID and digest keys | Pooled concurrent writers (`deadpool-postgres`) with no per-project counter row lock; vertical scaling or manual sharding at extreme write QPS | Single writer per database file | Contended process memory; bounded by RAM |
 | **Operational Footprint** | Managed cloud service or containerized Spanner Omni | Self-hosted or managed PostgreSQL (such as CloudNativePG) with advisory-locked auto-migration | Embedded library; zero external daemons | Zero setup |
-| **Role in jj-commit-cloud** | Production multi-region store and Emulator target | Self-hosted and single-region production store (paired with `S3BlobStore` or Cloud Storage) | Default local persistent store for single-node dev | Unit test baseline |
+| **Role in jj-server** | Production multi-region store and Emulator target | Self-hosted and single-region production store (paired with `S3BlobStore` or Cloud Storage) | Default local persistent store for single-node dev | Unit test baseline |
 
 ### Spanner Table Layout and Wide-Directory Batching
 
 Unbounded commit graphs and append-only operation histories are poor fits for parent-table interleaving in Cloud Spanner. Co-locating millions of commits or trees under one `Projects` row, or millions of historical operations under a hot `Repositories` row, creates oversized parent subtrees and mixes cold history with mutable `OpHeads` writes without helping point lookups by object ID. The GoogleSQL schema in [server/sql/spanner_schema.sql](../server/sql/spanner_schema.sql) keeps object and history tables as top-level tables with scope-first keys and interleaves only bounded parent-child pairs read together:
 
-* **Top-Level Project Object Tables:** `Projects(ProjectId)` stores project metadata, while `Commits(ProjectId, CommitId)`, `Trees(ProjectId, TreeId)`, `Symlinks(ProjectId, SymlinkId)`, and `ProjectBlobs(ProjectId, BlobId)` are independent top-level tables keyed by `ProjectId`. Repositories in the same project share one deduplicated pool, and Spanner splits each large table independently along the hash-distributed digest suffix.
+* **Top-Level Project Object Tables:** `Projects(ProjectId)` stores project metadata, while `Commits(ProjectId, CommitId)`, `Trees(ProjectId, TreeId)`, `Symlinks(ProjectId, SymlinkId)`, and `ProjectBlobs(ProjectId, BlobId)` are independent top-level tables keyed by `ProjectId`. Repositories in the same project share one deduplicated pool, and Spanner splits each large table along the hash-distributed digest suffix.
 * **Top-Level Repository and History Tables:** `Repositories(RepoId)` is keyed by UUIDv4 `RepoId` so high-frequency `OpHeads` transitions spread across splits, while `Operations(RepoId, OperationId)` and `Views(RepoId, ViewId)` remain independent top-level tables. `Blobs(BlobId)` stays top-level for global content-size and replica tracking.
 * **Selective Interleaving:** `TreeEntries(ProjectId, TreeId, Name)` interleaves in `Trees` (`ON DELETE CASCADE`) so directory reads scan contiguous rows in UTF-8 name order. `Workspaces(RepoId, WorkspaceName)` (with mutable non-key `User`) interleaves in `Repositories` (`ON DELETE CASCADE`) so each repository's bounded checkout list stays co-located with its parent record.
 * **Hash-Sharded Commit Timestamp Index:** Unsharded monotonic timestamp indexes serialize concurrent commit bursts onto a single trailing Cloud Spanner split. `Commits` stores an explicit `InsertedAtShard` (`INT64 NOT NULL`) column computed in `[0, 16)` from a deterministic 64-bit FNV-1a hash (with a MurmurHash3 finalizer) of `CommitId`, keeping the DDL identical across Cloud Spanner, Spanner Omni, and the Cloud Spanner Emulator without generated-column expressions. `CommitsByInsertedAt(ProjectId, InsertedAtShard, InsertedAt, CommitId)` places `InsertedAtShard` ahead of `InsertedAt` within each project and lists `CommitId` as an ascending tiebreaker key, allowing watermark and cursor queries to run as index-only scans without a base-table join. `current_commit_watermark` and `list_commit_ids_since` fan out bounded per-shard scans across `UNNEST(@shards)` (`0..16`) and merge results in global `(InsertedAt, CommitId)` order.
@@ -99,7 +99,7 @@ Naive read-then-write updates to `OpHeads` drop concurrent work when two agents 
 
 ### Cross-Region Consistency Skew Between Spanner and Cloud Storage
 
-Pairing externally consistent metadata in Cloud Spanner with asynchronous object replication in Cloud Storage introduces a read-after-write window: a commit written in `us-central1` becomes visible in Spanner worldwide within milliseconds, before background replication copies its newly uploaded file blobs to `europe-west1`.
+Pairing externally consistent metadata in Cloud Spanner with asynchronous object replication in Cloud Storage introduces a read-after-write window: a commit written in `us-central1` becomes visible in Spanner worldwide within milliseconds, before background replication copies its uploaded file blobs to `europe-west1`.
 
 | Option | Foreground Write Latency | Cross-Region Read Behavior During Lag | Bandwidth & Cost Profile | Trade-Off Summary |
 | :--- | :--- | :--- | :--- | :--- |
@@ -111,9 +111,9 @@ Pairing externally consistent metadata in Cloud Spanner with asynchronous object
 
 Suppose Agent 1 in `us-central1` modifies `src/lib.rs` (producing file blob $B_2$ and tree $T_2$ in commit $C_2$) and Agent 2 in `europe-west1` checks out $C_2$ five milliseconds later:
 
-1. Agent 1 streams `src/lib.rs` ($B_2$) to jj-cc-server in `us-central1`, which uploads $B_2$ to `gs://jj-blobs-uc1` and records `PrimaryLocation = "gs://jj-blobs-uc1"` in `Blobs` plus `ProjectBlobs` in Spanner before writing $T_2$, $C_2$, and `UpdateOpHeads`.
+1. Agent 1 streams `src/lib.rs` ($B_2$) to jj-server in `us-central1`, which uploads $B_2$ to `gs://jj-blobs-uc1` and records `PrimaryLocation = "gs://jj-blobs-uc1"` in `Blobs` plus `ProjectBlobs` in Spanner before writing $T_2$, $C_2$, and `UpdateOpHeads`.
 2. Five milliseconds later, before `gs://jj-blobs-ew1` has received $B_2$, Agent 2 in `europe-west1` reads $C_2$ and $T_2$ from Spanner and requests $B_2$ from its local `europe-west1` server.
-3. The `europe-west1` server verifies `ProjectBlobs` in Spanner, sees `PrimaryLocation = "gs://jj-blobs-uc1"`, checks local bucket `gs://jj-blobs-ew1` (`404 NotFound`), fetches $B_2$ directly from `gs://jj-blobs-uc1`, streams it to Agent 2, populates the optional in-memory blob cache if enabled via `--blob-cache-mb`, and repairs `gs://jj-blobs-ew1` in the background.
+3. The `europe-west1` server verifies `ProjectBlobs` in Spanner, sees `PrimaryLocation = "gs://jj-blobs-uc1"`, checks local bucket `gs://jj-blobs-ew1` (`404 NotFound`), fetches $B_2$ from `gs://jj-blobs-uc1`, streams it to Agent 2, populates the optional in-memory blob cache if enabled via `--blob-cache-mb`, and repairs `gs://jj-blobs-ew1` in the background.
 
 <!--
 Diagram styling and update instructions:
@@ -125,7 +125,7 @@ Diagram styling and update instructions:
 sequenceDiagram
     autonumber
     participant Writer as Agent 1<br/>(us-central1)
-    participant SrvUS as jj-cc-server<br/>(us-central1)
+    participant SrvUS as jj-server<br/>(us-central1)
     participant GcsUS as Cloud Storage<br/>(jj-blobs-uc1)
     participant Span as Spanner<br/>(MetadataStore)
 
@@ -147,7 +147,7 @@ Diagram styling and update instructions:
 sequenceDiagram
     autonumber
     participant Reader as Agent 2<br/>(europe-west1)
-    participant SrvEU as jj-cc-server<br/>(europe-west1)
+    participant SrvEU as jj-server<br/>(europe-west1)
     participant Span as Spanner<br/>(MetadataStore)
     participant GcsEU as Cloud Storage<br/>(jj-blobs-ew1)
     participant GcsUS as Cloud Storage<br/>(jj-blobs-uc1)

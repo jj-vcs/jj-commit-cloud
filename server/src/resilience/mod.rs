@@ -67,8 +67,8 @@ const TRUNCATION_SUFFIX: &str = "...";
 const GRPC_MESSAGE_HEADER: &str = "grpc-message";
 const GRPC_TIMEOUT_HEADER: &str = "grpc-timeout";
 const STREAMING_RPC_PATHS: [&str; 2] = [
-    "/commit_cloud.backend.BackendService/ReadFile",
-    "/commit_cloud.backend.BackendService/WriteFileStream",
+    "/jj_server.backend.BackendService/ReadFile",
+    "/jj_server.backend.BackendService/WriteFileStream",
 ];
 // Long-lived watch streams stay open until client cancellation unless the client supplies an
 // explicit `grpc-timeout` header.
@@ -825,7 +825,7 @@ impl Body for ResilienceBody {
     }
 }
 
-/// Tower layer installed outermost on `jj-cc-server` (outside [`MetricsLayer`] and
+/// Tower layer installed outermost on `jj-server` (outside [`MetricsLayer`] and
 /// [`ServerAuthLayer`]) to unwind handler/middleware/body panics into gRPC `INTERNAL`
 /// responses, sanitize outgoing `grpc-message` headers and trailers, attach `x-request-id`
 /// correlation IDs, and enforce/propagate `grpc-timeout` and server default deadlines into

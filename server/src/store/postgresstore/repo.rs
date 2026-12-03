@@ -284,7 +284,7 @@ impl PostgresMetadataStore {
                 .await?;
 
                 if existing_repo.is_none() {
-                    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.as_slice();
+                    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.as_slice();
                     tx.execute(
                         "INSERT INTO op_heads (repo_id, op_id) VALUES ($1, $2)
                          ON CONFLICT (repo_id, op_id) DO NOTHING",

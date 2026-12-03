@@ -15,63 +15,63 @@
 use std::collections::HashMap;
 use std::process::ExitCode;
 
-use cc_lib::StoreFactoriesExt;
-use cc_lib::cc_working_copy::{CommitCloudWorkingCopy, CommitCloudWorkingCopyFactory};
 use jj_cli::cli_util::{CliRunner, CommandHelper};
 use jj_cli::command_error::CommandError;
 use jj_lib::config::{ConfigLayer, ConfigSource};
 use jj_lib::repo::StoreFactories;
 use jj_lib::workspace::WorkingCopyFactories;
+use jj_server_lib::StoreFactoriesExt;
+use jj_server_lib::working_copy::{JjServerWorkingCopy, JjServerWorkingCopyFactory};
 
 mod commands;
 
 #[derive(clap::Subcommand, Clone, Debug)]
 enum CustomCommands {
-    /// Manage Commit Cloud repositories and workspaces
-    Cc {
+    /// Manage JJ Server repositories and workspaces
+    Server {
         #[command(subcommand)]
-        subcommand: CcCommands,
+        subcommand: ServerCommands,
     },
 }
 
 #[derive(clap::Subcommand, Clone, Debug)]
-enum CcCommands {
-    /// Initialize a remote Commit Cloud repository and local working copy
-    Init(commands::init::CcInitArgs),
-    /// Clone an existing remote Commit Cloud repository and check out a revision
-    Clone(commands::clone::CcCloneArgs),
+enum ServerCommands {
+    /// Initialize a remote JJ Server repository and local working copy
+    Init(commands::init::ServerInitArgs),
+    /// Clone an existing remote JJ Server repository and check out a revision
+    Clone(commands::clone::ServerCloneArgs),
     /// Import commits, trees, blobs, symlinks, and branches from a Git repository
     ImportGit(commands::import_git::ImportGitArgs),
     /// Export commits, trees, blobs, symlinks, and bookmarks to a Git repository
     ExportGit(commands::export_git::ExportGitArgs),
-    /// Inspect or manage cloud-tracked workspace states on the server
+    /// Inspect or manage server-tracked workspace states on the server
     Workspace(commands::workspace::WorkspaceArgs),
-    /// Manage the local two-tier caching `jj-cc-daemon` gRPC proxy
+    /// Manage the local two-tier caching `jj-server-daemon` gRPC proxy
     Daemon(commands::daemon::DaemonArgs),
 }
 
 fn create_store_factories() -> StoreFactories {
     let mut factories = StoreFactories::empty();
-    factories.add_commit_cloud();
+    factories.add_jj_server();
     factories
 }
 
 fn create_working_copy_factories() -> WorkingCopyFactories {
     let mut factories = HashMap::new();
     factories.insert(
-        CommitCloudWorkingCopy::name().to_string(),
-        Box::new(CommitCloudWorkingCopyFactory::new())
+        JjServerWorkingCopy::name().to_string(),
+        Box::new(JjServerWorkingCopyFactory::new())
             as Box<dyn jj_lib::working_copy::WorkingCopyFactory>,
     );
     factories
 }
 
-fn default_commit_cloud_config() -> ConfigLayer {
+fn default_jj_server_config() -> ConfigLayer {
     ConfigLayer::parse(
         ConfigSource::Default,
         "snapshot.max-new-file-size = \"64MiB\"\n",
     )
-    .expect("default Commit Cloud config layer should parse")
+    .expect("default JJ Server config layer should parse")
 }
 
 async fn run_custom_command(
@@ -80,27 +80,29 @@ async fn run_custom_command(
     command: CustomCommands,
 ) -> Result<(), CommandError> {
     match command {
-        CustomCommands::Cc { subcommand } => match subcommand {
-            CcCommands::Init(args) => commands::init::cmd_cc_init(ui, command_helper, &args).await,
-            CcCommands::Clone(args) => {
-                commands::clone::cmd_cc_clone(ui, command_helper, &args).await
+        CustomCommands::Server { subcommand } => match subcommand {
+            ServerCommands::Init(args) => {
+                commands::init::cmd_server_init(ui, command_helper, &args).await
             }
-            CcCommands::ImportGit(args) => commands::import_git::cmd_import_git(&args).await,
-            CcCommands::ExportGit(args) => {
+            ServerCommands::Clone(args) => {
+                commands::clone::cmd_server_clone(ui, command_helper, &args).await
+            }
+            ServerCommands::ImportGit(args) => commands::import_git::cmd_import_git(&args).await,
+            ServerCommands::ExportGit(args) => {
                 commands::export_git::cmd_export_git(command_helper, &args).await
             }
-            CcCommands::Workspace(args) => {
-                commands::workspace::cmd_cc_workspace(ui, command_helper, &args).await
+            ServerCommands::Workspace(args) => {
+                commands::workspace::cmd_server_workspace(ui, command_helper, &args).await
             }
-            CcCommands::Daemon(args) => commands::daemon::cmd_cc_daemon(&args).await,
+            ServerCommands::Daemon(args) => commands::daemon::cmd_server_daemon(&args).await,
         },
     }
 }
 
 fn main() -> ExitCode {
-    cc_lib::cc_index_store::register_cli_commit_hints(std::env::args_os());
+    jj_server_lib::index_store::register_cli_commit_hints(std::env::args_os());
     CliRunner::init()
-        .add_extra_config(default_commit_cloud_config())
+        .add_extra_config(default_jj_server_config())
         .add_store_factories(create_store_factories())
         .add_working_copy_factories(create_working_copy_factories())
         .add_subcommand(run_custom_command)

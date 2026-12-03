@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Static Bearer token validation, token-file loading, memory scrubbing, and bind-address
-//! authentication policy for `jj-cc-server`.
+//! authentication policy for `jj-server`.
 //!
 //! # Authority and Crash-Safety Ordering
 //! Configured static tokens are validated for graphic ASCII syntax, hashed with SHA-256, and
@@ -45,7 +45,7 @@ pub(super) const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
 ///
 /// When `tokens` is `None` (no `--auth-token` / `--auth-token-file` or env equivalents
 /// configured), all requests pass through unchanged on loopback or when
-/// `--allow-unauthenticated` (`JJ_CC_ALLOW_UNAUTHENTICATED`) is set.
+/// `--allow-unauthenticated` (`JJ_SERVER_ALLOW_UNAUTHENTICATED`) is set.
 #[derive(Clone, Default)]
 pub struct BearerAuthInterceptor {
     tokens: Option<Arc<Vec<[u8; 32]>>>,
@@ -294,13 +294,13 @@ pub fn is_loopback_host(host: &str) -> bool {
     }
 }
 
-const BIND_AUTH_REMEDIATION: &str = "configure --auth-token-file (JJ_CC_SERVER_AUTH_TOKEN_FILE), \
-    --auth-token (JJ_CC_SERVER_AUTH_TOKEN), --auth-oidc-issuer (JJ_CC_AUTH_OIDC_ISSUER), \
-    or --auth-k8s-tokenreview-url (JJ_CC_AUTH_K8S_TOKENREVIEW_URL), or pass \
-    --allow-unauthenticated (JJ_CC_ALLOW_UNAUTHENTICATED=true)";
+const BIND_AUTH_REMEDIATION: &str = "configure --auth-token-file (JJ_SERVER_AUTH_TOKEN_FILE), \
+    --auth-token (JJ_SERVER_AUTH_TOKEN), --auth-oidc-issuer (JJ_SERVER_AUTH_OIDC_ISSUER), \
+    or --auth-k8s-tokenreview-url (JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL), or pass \
+    --allow-unauthenticated (JJ_SERVER_ALLOW_UNAUTHENTICATED=true)";
 
 /// Refuses to expose an unauthenticated gRPC listener on a non-loopback `--host` unless the
-/// operator explicitly opts in via `--allow-unauthenticated` (`JJ_CC_ALLOW_UNAUTHENTICATED`).
+/// operator explicitly opts in via `--allow-unauthenticated` (`JJ_SERVER_ALLOW_UNAUTHENTICATED`).
 pub fn enforce_bind_auth_policy(
     host: &str,
     auth_enabled: bool,

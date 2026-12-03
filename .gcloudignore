@@ -1,7 +1,7 @@
 /target
 /.git
 /.jj
-/.jj-cc
+/.jj-server
 /bin
 **/*.rs.bk
 *.pdb

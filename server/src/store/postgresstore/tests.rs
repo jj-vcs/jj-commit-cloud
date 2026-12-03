@@ -547,8 +547,8 @@ fn redact_postgres_url_masks_uri_and_dsn_passwords() {
     assert!(!unterminated.contains("TOPSECRET"), "{unterminated}");
     assert_eq!(unterminated, "application_name=***");
     assert_eq!(
-        redact_postgres_url("host=127.0.0.1 port=5432 user=jj password=my=secret=1 dbname=cc"),
-        "host=127.0.0.1 port=5432 user=jj password=*** dbname=cc"
+        redact_postgres_url("host=127.0.0.1 port=5432 user=jj password=my=secret=1 dbname=jjs"),
+        "host=127.0.0.1 port=5432 user=jj password=*** dbname=jjs"
     );
     assert_eq!(
         redact_postgres_url("host=localhost password='my \\'quoted\\' pass' sslmode=disable"),
@@ -583,11 +583,14 @@ fn parse_postgres_tls_options_handles_sslmode_and_strips_sslrootcert() {
     assert!(parsed.normalized_dsn.contains("sslmode=require"));
 
     let parsed = parse_postgres_tls_options(
-        "postgres://u:p@db.internal:5432/db?sslmode=verify-ca&sslrootcert=%2Fetc%2Fjj-cc%2Fca.crt",
+        "postgres://u:p@db.internal:5432/db?sslmode=verify-ca&sslrootcert=%2Fetc%2Fjj-server%2Fca.crt",
     )
     .unwrap();
     assert_eq!(parsed.ssl_mode, ParsedSslMode::VerifyCa);
-    assert_eq!(parsed.ssl_root_cert.as_deref(), Some("/etc/jj-cc/ca.crt"));
+    assert_eq!(
+        parsed.ssl_root_cert.as_deref(),
+        Some("/etc/jj-server/ca.crt")
+    );
     assert!(parsed.normalized_dsn.contains("sslmode=require"));
     assert!(!parsed.normalized_dsn.contains("sslrootcert"));
     assert!(tokio_postgres::Config::from_str(&parsed.normalized_dsn).is_ok());
@@ -889,7 +892,7 @@ fn resolve_tls_policy_matches_libpq_modes_and_unix_sockets() {
 fn resolve_tls_policy_fails_closed_when_cli_ca_cert_flag_is_set() {
     let tcp_hosts = vec![Host::Tcp("db.example.com".to_string())];
     let redacted = "postgres://u:***@db.example.com/jj";
-    let cli_ca = Path::new("/etc/jj-cc/pg-ca.pem");
+    let cli_ca = Path::new("/etc/jj-server/pg-ca.pem");
     let expected_source = CaCertSource::CliPemFile(cli_ca.to_path_buf());
 
     // Unspecified sslmode + --postgres-ca-cert enforces TLS (`PgSslMode::Require`) and full
@@ -1760,7 +1763,7 @@ fn postgres_url_has_password_detects_uri_and_dsn_credentials() {
 
 #[tokio::test]
 async fn postgres_metadata_store_contract_suite() {
-    let require_pg = std::env::var("JJ_CC_REQUIRE_POSTGRES")
+    let require_pg = std::env::var("JJ_SERVER_REQUIRE_POSTGRES")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
     let url = std::env::var("POSTGRES_URL")
@@ -1774,7 +1777,7 @@ async fn postgres_metadata_store_contract_suite() {
     let Some(url) = url else {
         if require_pg {
             panic!(
-                "postgres_metadata_store_contract_suite: JJ_CC_REQUIRE_POSTGRES is set, \
+                "postgres_metadata_store_contract_suite: JJ_SERVER_REQUIRE_POSTGRES is set, \
                  but neither POSTGRES_URL nor DATABASE_URL is configured"
             );
         }
@@ -1789,7 +1792,7 @@ async fn postgres_metadata_store_contract_suite() {
     let store = match PostgresMetadataStore::connect(&cfg).await {
         Ok(store) => Arc::new(store),
         Err(err) if require_pg => panic!(
-            "postgres_metadata_store_contract_suite: JJ_CC_REQUIRE_POSTGRES is set, \
+            "postgres_metadata_store_contract_suite: JJ_SERVER_REQUIRE_POSTGRES is set, \
              but PostgreSQL connect failed: {err}"
         ),
         Err(err) => {
@@ -3160,7 +3163,7 @@ async fn prepare_cached_fails_fast_on_expired_deadline_and_evicts_on_timeout() {
 
 #[tokio::test]
 async fn stale_prepared_statement_evicts_poisoned_connection() {
-    let require_pg = std::env::var("JJ_CC_REQUIRE_POSTGRES")
+    let require_pg = std::env::var("JJ_SERVER_REQUIRE_POSTGRES")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
     let url = std::env::var("POSTGRES_URL")
@@ -3174,7 +3177,7 @@ async fn stale_prepared_statement_evicts_poisoned_connection() {
     let Some(url) = url else {
         if require_pg {
             panic!(
-                "stale_prepared_statement_evicts_poisoned_connection: JJ_CC_REQUIRE_POSTGRES is set, \
+                "stale_prepared_statement_evicts_poisoned_connection: JJ_SERVER_REQUIRE_POSTGRES is set, \
                  but neither POSTGRES_URL nor DATABASE_URL is configured"
             );
         }
@@ -3190,7 +3193,7 @@ async fn stale_prepared_statement_evicts_poisoned_connection() {
     let store = match PostgresMetadataStore::connect(&cfg).await {
         Ok(store) => store,
         Err(err) if require_pg => panic!(
-            "stale_prepared_statement_evicts_poisoned_connection: JJ_CC_REQUIRE_POSTGRES is set, \
+            "stale_prepared_statement_evicts_poisoned_connection: JJ_SERVER_REQUIRE_POSTGRES is set, \
              but PostgreSQL connect failed: {err}"
         ),
         Err(err) => {
@@ -3243,7 +3246,7 @@ async fn stale_prepared_statement_evicts_poisoned_connection() {
 
 #[tokio::test]
 async fn run_tx_with_retry_evicts_connection_on_stale_prepared_statement() {
-    let require_pg = std::env::var("JJ_CC_REQUIRE_POSTGRES")
+    let require_pg = std::env::var("JJ_SERVER_REQUIRE_POSTGRES")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
     let url = std::env::var("POSTGRES_URL")
@@ -3258,7 +3261,7 @@ async fn run_tx_with_retry_evicts_connection_on_stale_prepared_statement() {
         if require_pg {
             panic!(
                 "run_tx_with_retry_evicts_connection_on_stale_prepared_statement: \
-                 JJ_CC_REQUIRE_POSTGRES is set, but neither POSTGRES_URL nor DATABASE_URL is configured"
+                 JJ_SERVER_REQUIRE_POSTGRES is set, but neither POSTGRES_URL nor DATABASE_URL is configured"
             );
         }
         return;
@@ -3274,7 +3277,7 @@ async fn run_tx_with_retry_evicts_connection_on_stale_prepared_statement() {
         Ok(store) => store,
         Err(err) if require_pg => panic!(
             "run_tx_with_retry_evicts_connection_on_stale_prepared_statement: \
-             JJ_CC_REQUIRE_POSTGRES is set, but PostgreSQL connect failed: {err}"
+             JJ_SERVER_REQUIRE_POSTGRES is set, but PostgreSQL connect failed: {err}"
         ),
         Err(err) => {
             eprintln!(

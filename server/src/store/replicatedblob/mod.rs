@@ -68,7 +68,7 @@ pub const DEFAULT_MAX_BACKGROUND_TASKS: usize = 64;
 /// 30s RPC/transaction timeouts (`RW_TRANSACTION_TIMEOUT`, `WORKSPACE_SYNC_TIMEOUT`) for
 /// cross-region reads while staying well below `STANDALONE_SDK_RETRY_TIME_LIMIT` (300s).
 pub const SINGLEFLIGHT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
-/// Granularity for background fan-out spill disk permits (1 KiB), matching `CommitCloudBackendService`.
+/// Granularity for background fan-out spill disk permits (1 KiB), matching `JjServerBackendService`.
 pub(super) const SPILL_PERMIT_QUANTUM_BYTES: u64 = 1024;
 /// Upper bound on per-read visibility-lag retry windows so extreme configs cannot overflow `Instant`.
 const MAX_REPLICATION_RETRY_BUDGET: Duration = Duration::from_secs(3600);
@@ -129,7 +129,7 @@ pub struct ReplicatedBlobStoreConfig {
     /// (defaults to the OS temp directory when unset).
     pub spill_dir: Option<PathBuf>,
     /// Maximum concurrent staged bytes for large-blob background write fan-out (`0` disables
-    /// disk-staged fan-out). Enforced by a semaphore separate from `CommitCloudBackendService`'s
+    /// disk-staged fan-out). Enforced by a semaphore separate from `JjServerBackendService`'s
     /// upload spill budget so foreground uploads stay isolated from background fan-out; peak
     /// `--spill-dir` usage can therefore reach up to 2x the configured budget when both are
     /// active. Defaults to `DEFAULT_STREAM_SPILL_BUDGET_BYTES` (1 GiB).

@@ -20,7 +20,7 @@ async fn test_log_snapshots_working_copy() {
     let repo_path = workspace.repo_path();
 
     // Create a file in the working copy
-    fs::write(repo_path.join("hello.txt"), "hello commit cloud!\n").unwrap();
+    fs::write(repo_path.join("hello.txt"), "hello jj-server!\n").unwrap();
 
     workspace
         .jj_cmd()

@@ -13,10 +13,10 @@
 // limitations under the License.
 
 //! Cross-platform workflow driver (`cargo xtask`) for building, deploying, smoke-testing,
-//! and tearing down `jj-commit-cloud` across local containers, local Kubernetes, and GCP.
+//! and tearing down `jj-server` across local containers, local Kubernetes, and GCP.
 //!
 //! # Authority and Crash-Safety Ordering
-//! `xtask up` writes `.jj-cc/state.json` (or `.jj-cc/<env>.json`) *before* launching
+//! `xtask up` writes `.jj-server/state.json` (or `.jj-server/<env>.json`) *before* launching
 //! containers, `kind` clusters, background processes, or Google Cloud services, and
 //! appends managed resource identifiers incrementally. `down` deletes only resources that `up`
 //! created, retains a storage-only record whenever created cloud storage or a created `kind`
@@ -142,7 +142,7 @@ impl DeployMode {
 #[derive(Parser, Debug)]
 #[command(
     name = "cargo xtask",
-    about = "Build, deploy, and smoke-test jj-commit-cloud across local, Kubernetes, and GCP modes"
+    about = "Build, deploy, and smoke-test jj-server across local, Kubernetes, and GCP modes"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -164,13 +164,13 @@ enum Commands {
         runtime: ContainerRuntimeChoice,
     },
 
-    /// Start a local, Kubernetes, or Google Cloud Commit Cloud environment
+    /// Start a local, Kubernetes, or Google Cloud JJ Server environment
     Up {
         /// Target deployment topology
         #[arg(value_enum, default_value_t = DeployMode::Sqlite)]
         mode: DeployMode,
 
-        /// Environment state slot name (stored at `.jj-cc/state.json` for `default`)
+        /// Environment state slot name (stored at `.jj-server/state.json` for `default`)
         #[arg(long, default_value = "default", value_parser = state::validate_env_name)]
         env: String,
 
@@ -217,16 +217,16 @@ enum Commands {
 
         /// Cloud Spanner instance ID for GCP modes (shared by environments; `down --purge`
         /// deletes it only if this environment created it and no databases remain)
-        #[arg(long, default_value = "jj-cc-dev")]
+        #[arg(long, default_value = "jj-server-dev")]
         spanner_instance: String,
 
-        /// Cloud Spanner database ID for GCP modes [default: `commit-cloud`, or
-        /// `commit-cloud-<env>` for named environments]
+        /// Cloud Spanner database ID for GCP modes [default: `jj-server`, or
+        /// `jj-server-<env>` for named environments]
         #[arg(long)]
         spanner_database: Option<String>,
 
-        /// GKE Autopilot cluster name when `mode = gke` [default: `jj-cc-cluster`, or
-        /// `jj-cc-cluster-<env>` for named environments]
+        /// GKE Autopilot cluster name when `mode = gke` [default: `jj-server-cluster`, or
+        /// `jj-server-cluster-<env>` for named environments]
         #[arg(long)]
         gke_cluster: Option<String>,
 
@@ -258,7 +258,7 @@ enum Commands {
         #[arg(long, default_value = "default", value_parser = state::validate_env_name)]
         env: String,
 
-        /// Optional explicit primary server URL (overrides `.jj-cc/state.json`)
+        /// Optional explicit primary server URL (overrides `.jj-server/state.json`)
         #[arg(long, env = "SMOKE_SERVER_URL")]
         server: Option<String>,
 
@@ -281,7 +281,7 @@ enum Commands {
         #[arg(long, default_value = "default", value_parser = state::validate_env_name)]
         env: String,
 
-        /// Optional explicit target server URL (overrides `.jj-cc/state.json`)
+        /// Optional explicit target server URL (overrides `.jj-server/state.json`)
         #[arg(long, env = "BENCH_SERVER_URL")]
         server: Option<String>,
 
@@ -302,11 +302,11 @@ enum Commands {
         #[arg(long)]
         isolated_repos: bool,
 
-        /// Route benchmark traffic through `jj-cc-daemon` and measure warm cache hit ratio
+        /// Route benchmark traffic through `jj-server-daemon` and measure warm cache hit ratio
         #[arg(long)]
         daemon: bool,
 
-        /// Build `jj`, `jj-cc-daemon`, and ephemeral `jj-cc-server` with `--release`
+        /// Build `jj`, `jj-server-daemon`, and ephemeral `jj-server` with `--release`
         #[arg(long)]
         release: bool,
 
@@ -315,9 +315,9 @@ enum Commands {
         jj_bin: Option<PathBuf>,
     },
 
-    /// Tear down the active environment recorded in `.jj-cc/state.json`
+    /// Tear down the active environment recorded in `.jj-server/state.json`
     Down {
-        /// Optional explicit mode fallback if `.jj-cc/state.json` was manually removed
+        /// Optional explicit mode fallback if `.jj-server/state.json` was manually removed
         #[arg(value_enum)]
         mode: Option<DeployMode>,
 
@@ -789,9 +789,8 @@ fn build_gcp_deploy_options(
         region,
         peer_region,
         spanner_instance,
-        spanner_database: spanner_database
-            .unwrap_or_else(|| env_resource_name("commit-cloud", env)),
-        gke_cluster: gke_cluster.unwrap_or_else(|| env_resource_name("jj-cc-cluster", env)),
+        spanner_database: spanner_database.unwrap_or_else(|| env_resource_name("jj-server", env)),
+        gke_cluster: gke_cluster.unwrap_or_else(|| env_resource_name("jj-server-cluster", env)),
         image_override: image,
         local_port: port,
         local_peer_port: peer_port,
@@ -1021,7 +1020,7 @@ async fn run(cli: Cli) -> Result<(), BoxError> {
             println!("    State recorded:   {}", state_path.display());
             if state.auth_token.is_some() {
                 println!(
-                    "    Bearer token:     `auth_token` in the state file; export it as JJ_CC_AUTH_TOKEN for jj commands"
+                    "    Bearer token:     `auth_token` in the state file; export it as JJ_SERVER_CLIENT_AUTH_TOKEN for jj commands"
                 );
             }
             println!("    Next steps:       {}", format_next_steps(&env));
@@ -1215,7 +1214,7 @@ where
         .into());
     }
     let rt = detect_rt().unwrap_or_else(|_| "podman".to_string());
-    let prefix = format!("jj-cc-{env_name}");
+    let prefix = format!("jj-server-{env_name}");
     let mut st = EnvState::new(
         env_name,
         mode.as_str(),
@@ -1239,7 +1238,7 @@ where
                 _ => K8sMode::Spanner,
             };
             st.resources.kube_manifest = Some(kmode.manifest_rel_path().to_string());
-            let cluster_name = format!("jj-cc-{env_name}");
+            let cluster_name = format!("jj-server-{env_name}");
             if let Some(found_rt) =
                 detect_kind_cluster_runtime(&cluster_name, &rt, check_kind_exists)
             {

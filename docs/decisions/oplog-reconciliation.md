@@ -14,7 +14,7 @@ This rejects single-head reject-only CAS, which stalls async write queues and tr
 
 ## Context and Constraints
 
-A cloud-backed jj repository can have several writers at once: a developer switching between CLI and browser IDE, parallel terminals, a daemon flushing writes over a WAN, or a human pairing with a coding assistant. Allowing multiple operation heads without server-side convergence causes four failures:
+A server-backed jj repository can have several writers at once: a developer switching between CLI and browser IDE, parallel terminals, a daemon flushing writes over a WAN, or a human pairing with a coding assistant. Allowing multiple operation heads without server-side convergence causes four failures:
 
 * **Client merge loops:** Two clients read divergent heads [*O*<sub>1</sub>, *O*<sub>2</sub>], compute distinct merged operations *O*<sub>3</sub> and *O*<sub>4</sub> with different timestamps, and both publish additively. Because each write preserves unknown siblings, storage advances to [*O*<sub>3</sub>, *O*<sub>4</sub>], then [*O*<sub>5</sub>, *O*<sub>6</sub>], forever.
 * **Criss-cross bugs and slow walks:** Picking one closest common ancestor on a criss-cross graph corrupts view merges and working-copy resolution. Recursive merging fixes the result but can overflow constrained worker stacks on deep graphs, and walks that revisit nodes on forked-and-merged graphs can hang for minutes.
@@ -54,7 +54,7 @@ sequenceDiagram
     autonumber
     participant A as Client A
     participant B as Client B
-    participant S as jj-cc-server<br/>(Stateless Replicas)
+    participant S as jj-server<br/>(Stateless Replicas)
     participant DB as MetadataStore<br/>(OpHeads)
 
     Note over A,DB: Additive writes preserve sibling heads
@@ -87,7 +87,7 @@ To commit a merge across stateless replicas, the handler reads the repository's 
 
 `ReconcileOpHeads` never materializes files. The workspace service updates checkouts separately using expected-operation CAS so racing tabs converge. Cross-branch commit rewrites, abandonments, missing predecessor metadata, or walk-cap hits fail closed by returning `client_resolution_required = true` and active heads for local rebasing.
 
-A per-repository kill switch stops thrashing repositories. Bypass mode returns `client_resolution_required = true` with active heads for CLI recovery. Quarantine mode returns non-retryable `FAILED_PRECONDITION` to stop automated merge storms without triggering client fallback. Clients fall back to local resolution on `UNIMPLEMENTED` (older servers), `PERMISSION_DENIED` (read-only callers), `client_resolution_required = true`, or expected-heads `ABORTED` when server CAS retries exhaust (Milestone 1's `CommitCloudOpHeadsStore` currently matches any `ABORTED` status code). Bounded local fallback preserves availability during rare CAS exhaustion, while quarantine `FAILED_PRECONDITION` halts runaway merge fan-out.
+A per-repository kill switch stops thrashing repositories. Bypass mode returns `client_resolution_required = true` with active heads for CLI recovery. Quarantine mode returns non-retryable `FAILED_PRECONDITION` to stop automated merge storms without triggering client fallback. Clients fall back to local resolution on `UNIMPLEMENTED` (older servers), `PERMISSION_DENIED` (read-only callers), `client_resolution_required = true`, or expected-heads `ABORTED` when server CAS retries exhaust (Milestone 1's `JjServerOpHeadsStore` currently matches any `ABORTED` status code). Bounded local fallback preserves availability during rare CAS exhaustion, while quarantine `FAILED_PRECONDITION` halts runaway merge fan-out.
 
 Load-balanced replicas keep transactions short and stateless, without sticky per-user affinity, bare boolean lock flags without lease timestamps, or global sequential visibility queues. Clients and servers classify errors into three groups:
 
@@ -113,7 +113,7 @@ Clients and tools follow four rules to avoid creating sibling heads:
 
 * **Hold local workspace locks:** Keep the local working-copy lock through snapshot publication, and avoid frequent lock-free background VFS snapshots that depend on continuous reconciliation.
 * **Assign one transaction owner:** Give each logical mutation one transaction owner per caller rather than overlapping CLI and server transactions. When the server owns a CLI-started mutation, the client refreshes heads before the next command to preserve read-your-writes.
-* **Keep passive observers read-only:** Shell prompts, file watchers, and language servers must never snapshot or reconcile on refresh. Passing `--ignore-working-copy` alone stops working-copy snapshots, not operation-head resolution (which still merges divergent local heads and calls `ReconcileOpHeads` on server-backed repos). Passing `--at-op=@` still snapshots `@` unless paired with `--ignore-working-copy`, and still calls `ReconcileOpHeads` via `CommitCloudOpHeadsStore::get_op_heads`. Side-effect-free inspection requires `--ignore-working-copy --at-op=<op_id>` (an explicit operation ID with no `+` suffix) or calling `GetOpHeads` directly.
+* **Keep passive observers read-only:** Shell prompts, file watchers, and language servers must never snapshot or reconcile on refresh. Passing `--ignore-working-copy` alone stops working-copy snapshots, not operation-head resolution (which still merges divergent local heads and calls `ReconcileOpHeads` on server-backed repos). Passing `--at-op=@` still snapshots `@` unless paired with `--ignore-working-copy`, and still calls `ReconcileOpHeads` via `JjServerOpHeadsStore::get_op_heads`. Side-effect-free inspection requires `--ignore-working-copy --at-op=<op_id>` (an explicit operation ID with no `+` suffix) or calling `GetOpHeads` directly.
 * **Recover stale workspaces by context:** Retry brief propagation races before reporting staleness. Auto-update only in serialized browser IDEs that track evolved commits in a client-side action queue, and keep `jj workspace update-stale` manual on live filesystems and for concurrent agents.
 
 ### Semantic Limits and External Reviews
@@ -160,8 +160,8 @@ On `main` today (Milestone 1):
 
 * **Additive writes and hashing:** All four backends implement atomic additive `OpHeads` updates ([Portability and Scale](portability-and-scale.md)), atomic `PublishOperation`, project-pinned exact-head CAS, and sorted operation hashing (`commit_predecessors_set` and sorted `commit_predecessors`). Every backend also records `Operations.Published` / `NOT NULL` `operations.published` (or an in-memory flag on `MemoryMetadataStore`) atomically in the publish transaction with insert-only `WriteOperation` to reject late replays after supersession.
 * **Stateless `ReconcileOpHeads`:** `GetOpHeads` stays pure for read-only credentials. `ReconcileOpHeads` keeps the length-1 fast path (skipping the per-repo coalescing mutex, merge, and write transactions after upfront write-level auth) and includes a per-repo coalescing mutex, project-pinned CAS, six-attempt jittered backoff, error classification, bypass/quarantine kill switch, deadline propagation, and `client_resolution_required = true` handoff. Walk caps are 10,000 operations, 4,096 commits per walk, 65,536 total commit visits, and 32 divergent heads.
-* **Client fallback:** `CommitCloudOpHeadsStore::get_op_heads_with_reconciliation` falls back to `GetOpHeads` on `ABORTED`, `UNIMPLEMENTED`, or `PERMISSION_DENIED` (for read-only callers), uses returned `current_op_head_ids` on `client_resolution_required = true` (calling `GetOpHeads` only if empty), and fails without fallback on `FAILED_PRECONDITION` (quarantine). Narrowing client fallback to expected-heads `ABORTED` (or surfacing exhausted server CAS as an error rather than running concurrent local merges) is a future tightening.
-* **Ordering, workspace CAS, and agent isolation:** The storage coordinator checks dependencies before publish, the workspace service enforces expected-operation CAS, the client wrapper holds local working-copy and sync locks, and the local daemon proxies writes synchronously. Per-agent repositories (`jj cc init --server <url> --create --project-id <project>` with `commit-cloud.sync-project-commits = false`) isolate agent swarms.
+* **Client fallback:** `JjServerOpHeadsStore::get_op_heads_with_reconciliation` falls back to `GetOpHeads` on `ABORTED`, `UNIMPLEMENTED`, or `PERMISSION_DENIED` (for read-only callers), uses returned `current_op_head_ids` on `client_resolution_required = true` (calling `GetOpHeads` only if empty), and fails without fallback on `FAILED_PRECONDITION` (quarantine). Narrowing client fallback to expected-heads `ABORTED` (or surfacing exhausted server CAS as an error rather than running concurrent local merges) is a future tightening.
+* **Ordering, workspace CAS, and agent isolation:** The storage coordinator checks dependencies before publish, the workspace service enforces expected-operation CAS, the client wrapper holds local working-copy and sync locks, and the local daemon proxies writes synchronously. Per-agent repositories (`jj server init --server <url> --create --project-id <project>` with `jj-server.sync-project-commits = false`) isolate agent swarms.
 
 Planned evolution (Milestone 2+):
 

@@ -173,7 +173,7 @@ pub(super) fn configure_writer_connection(conn: &mut Connection) -> StoreResult<
     if legacy_repos_exists {
         return Err(StoreError::InvalidArgument(
             "detected incompatible pre-split PoC SQLite database (found legacy 'repos' table); \
-             use a new --sqlite-path or remove the legacy database before starting jj-cc-server"
+             use a new --sqlite-path or remove the legacy database before starting jj-server"
                 .to_string(),
         ));
     }
@@ -199,7 +199,7 @@ pub(super) fn configure_writer_connection(conn: &mut Connection) -> StoreResult<
             return Err(StoreError::InvalidArgument(
                 "detected incompatible pre-split PoC SQLite database ('commits' table lacks \
                  'proto_bytes' column); use a new --sqlite-path or remove the legacy database \
-                 before starting jj-cc-server"
+                 before starting jj-server"
                     .to_string(),
             ));
         }
@@ -224,7 +224,7 @@ pub(super) fn configure_writer_connection(conn: &mut Connection) -> StoreResult<
         if !obj_type.eq_ignore_ascii_case("table") {
             return Err(StoreError::InvalidArgument(format!(
                 "detected incompatible SQLite database ('workspaces' object has type '{obj_type}', \
-                 expected table); use a new --sqlite-path or replace 'workspaces' before starting jj-cc-server"
+                 expected table); use a new --sqlite-path or replace 'workspaces' before starting jj-server"
             )));
         }
 
@@ -264,7 +264,7 @@ pub(super) fn configure_writer_connection(conn: &mut Connection) -> StoreResult<
             return Err(StoreError::InvalidArgument(format!(
                 "detected incompatible SQLite database ('workspaces' table has PRIMARY KEY({}), \
                  expected PRIMARY KEY(repo_id, workspace_name)); use a new --sqlite-path or \
-                 migrate 'workspaces' before starting jj-cc-server",
+                 migrate 'workspaces' before starting jj-server",
                 pk_names.join(", ")
             )));
         }
@@ -282,14 +282,14 @@ pub(super) fn configure_writer_connection(conn: &mut Connection) -> StoreResult<
             return Err(StoreError::InvalidArgument(format!(
                 "detected incompatible SQLite database ('workspaces' table lacks required column(s): {}); \
                  use a new --sqlite-path or migrate 'workspaces' to PRIMARY KEY(repo_id, workspace_name) \
-                 with all required NOT NULL columns before starting jj-cc-server",
+                 with all required NOT NULL columns before starting jj-server",
                 missing_cols.join(", ")
             )));
         }
         if !nullable_cols.is_empty() {
             return Err(StoreError::InvalidArgument(format!(
                 "detected incompatible SQLite database ('workspaces' table has nullable required column(s): {} must be NOT NULL); \
-                 use a new --sqlite-path or migrate 'workspaces' before starting jj-cc-server",
+                 use a new --sqlite-path or migrate 'workspaces' before starting jj-server",
                 nullable_cols.join(", ")
             )));
         }

@@ -13,15 +13,15 @@
 // limitations under the License.
 
 use super::*;
-use cc_common::EMPTY_TREE_ID_BYTES;
-use cc_common::backend::ReadTreeRequest;
-use cc_common::backend::backend_service_client::BackendServiceClient;
+use jj_server_common::EMPTY_TREE_ID_BYTES;
+use jj_server_common::backend::ReadTreeRequest;
+use jj_server_common::backend::backend_service_client::BackendServiceClient;
 use tonic::transport::Endpoint;
 use tonic::{Code, Request};
 
 async fn spawn_empty_tree_upstream() -> String {
-    use cc_common::backend::backend_service_server::BackendService;
-    use cc_common::backend::*;
+    use jj_server_common::backend::backend_service_server::BackendService;
+    use jj_server_common::backend::*;
 
     struct EmptyTreeUpstream;
 
@@ -606,8 +606,8 @@ async fn startup_failure_cleans_up_newly_bound_socket() {
 
 #[tokio::test]
 async fn idle_timeout_waits_for_active_rpc_and_then_shuts_down() {
-    use cc_common::backend::backend_service_server::BackendService;
-    use cc_common::backend::*;
+    use jj_server_common::backend::backend_service_server::BackendService;
+    use jj_server_common::backend::*;
     use tokio::sync::{Mutex, Notify};
 
     struct BlockingCommitUpstream {
@@ -652,7 +652,7 @@ async fn idle_timeout_waits_for_active_rpc_and_then_shuts_down() {
                 commit: Some(Commit {
                     commit_id: request.into_inner().commit_id,
                     change_id: vec![0x11; 16],
-                    parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                    parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                     root_tree_id: vec![EMPTY_TREE_ID_BYTES.to_vec()],
                     description: "slow commit".to_string(),
                     ..Default::default()
@@ -1405,7 +1405,7 @@ async fn daemon_server_enforces_wire_version_negotiation_and_publishes_runtime_v
     let err = client.read_tree(bad_req).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
     assert!(
-        err.message().contains("jj cc daemon stop"),
+        err.message().contains("jj server daemon stop"),
         "unexpected mismatch error: {err}"
     );
 
@@ -1513,7 +1513,7 @@ async fn run_daemon_canonicalizes_socket_parent_and_rejects_overlong_socket_path
     // Overlong socket path must fail fast with actionable env var guidance.
     let long_dir = dir
         .path()
-        .join("x".repeat(cc_common::MAX_UNIX_SOCKET_PATH_BYTES));
+        .join("x".repeat(jj_server_common::MAX_UNIX_SOCKET_PATH_BYTES));
     let long_sock = long_dir.join("daemon.sock");
     let bad_cfg = DaemonConfig {
         state_dir: PathBuf::new(),
@@ -1532,8 +1532,8 @@ async fn run_daemon_canonicalizes_socket_parent_and_rejects_overlong_socket_path
         .await
         .unwrap_err();
     assert!(
-        err.to_string().contains("JJ_CC_DAEMON_SOCKET"),
-        "overlong socket path error should guide user to JJ_CC_DAEMON_SOCKET: {err}"
+        err.to_string().contains("JJ_SERVER_DAEMON_SOCKET"),
+        "overlong socket path error should guide user to JJ_SERVER_DAEMON_SOCKET: {err}"
     );
     assert!(
         !long_dir.exists(),
@@ -1548,9 +1548,9 @@ async fn ram_only_daemon_never_creates_cache_dir_and_preserves_l1_isolation_and_
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use cc_common::backend::backend_service_server::BackendService;
-    use cc_common::backend::*;
     use futures::StreamExt as _;
+    use jj_server_common::backend::backend_service_server::BackendService;
+    use jj_server_common::backend::*;
     use sha1::{Digest as _, Sha1};
 
     fn git_blob_id(content: &[u8]) -> Vec<u8> {
@@ -1620,7 +1620,7 @@ async fn ram_only_daemon_never_creates_cache_dir_and_preserves_l1_isolation_and_
                 commit: Some(Commit {
                     commit_id,
                     change_id: vec![0x22; 16],
-                    parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                    parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                     root_tree_id: vec![EMPTY_TREE_ID_BYTES.to_vec()],
                     description: format!("commit-for-{auth}"),
                     ..Default::default()

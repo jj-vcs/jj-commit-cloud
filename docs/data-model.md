@@ -1,10 +1,10 @@
-# Commit Cloud Data Model
+# JJ Server Data Model
 
 ## Summary
 
-jj-commit-cloud represents [jj](https://github.com/jj-vcs/jj)'s core version control entities (commits, directory trees, files, symlinks, views, and operation logs) in remote cloud storage while preserving 20-byte Git SHA-1 object hashes in Milestone 1 via [gitoxide](https://github.com/GitoxideLabs/gitoxide) and preparing length-agile keys plus `Commit.external_ids` for future prolly-tree and tree-delta formats.
+JJ Server represents [jj](https://github.com/jj-vcs/jj)'s core version control entities (commits, directory trees, files, symlinks, views, and operation logs) in remote commit storage while preserving 20-byte Git SHA-1 object hashes in Milestone 1 via [gitoxide](https://github.com/GitoxideLabs/gitoxide) and preparing length-agile keys plus `Commit.external_ids` for future prolly-tree and tree-delta formats.
 
-Data is organized across three scopes so a single Commit Cloud deployment can host many unrelated codebases alongside shared multi-agent workspaces:
+Data is organized across three scopes so a single JJ Server deployment can host many unrelated codebases alongside shared multi-agent workspaces:
 
 * **Projects (`project_id`):** Own the immutable graph of commits, directory trees, symlinks, and file-ownership links. Unrelated codebases live in separate projects with disjoint commit graphs.
 * **Repositories (`repo_id`):** Belong to a parent project and own the mutable per-repository state: active operation heads, the append-only operation log, view snapshots, and attached workspaces.
@@ -14,7 +14,7 @@ For generic jj concepts such as `ChangeId` versus `CommitId`, algebraic conflict
 
 ## Multi-Repository Partitioning and Disjoint Histories
 
-A local `.git/objects` directory stores objects for one repository on one machine, whereas Commit Cloud stores data for many repositories at once. Hosted repositories may be unrelated codebases with no shared history, or they may be dozens of developer and agent sandboxes collaborating on the same codebase.
+A local `.git/objects` directory stores objects for one repository on one machine, whereas JJ Server stores data for many repositories at once. Hosted repositories may be unrelated codebases with no shared history, or they may be dozens of developer and agent sandboxes collaborating on the same codebase.
 
 <!--
 Diagram styling and update instructions:
@@ -50,7 +50,7 @@ flowchart LR
     linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
 
-Suppose one Commit Cloud cluster hosts two unrelated codebases, `project_id = "kernel"` (`repo-kernel`) and `project_id = "webapp"` (`repo-alice` and `repo-agent-7`), and both codebases happen to contain an identical `LICENSE` file with Git blob hash $B_L$:
+Suppose one JJ Server cluster hosts two unrelated codebases, `project_id = "kernel"` (`repo-kernel`) and `project_id = "webapp"` (`repo-alice` and `repo-agent-7`), and both codebases happen to contain an identical `LICENSE` file with Git blob hash $B_L$:
 
 * **Disjoint Commit Graphs Across Projects:** `"kernel"` commits and trees are keyed under `"kernel"`, while `"webapp"` commits and trees are keyed under `"webapp"`. Listing or resolving commits in `repo-alice` scans only `"webapp"`, never `"kernel"`.
 * **Shared History Within a Project:** When `repo-agent-7` writes a new commit $C_{w3}$ in `"webapp"`, `repo-alice` can inspect or cherry-pick $C_{w3}$ without re-uploading trees or files. `repo-alice`'s bookmarks and operation log stay untouched until Alice references $C_{w3}$.
@@ -80,7 +80,7 @@ A tree represents a single directory, mapping single-component entry names to ch
 
 ### File and Symlink
 
-File and symlink entries form the leaves of a directory tree. Standard open-source `jj_lib` tree entries record only a file's content hash and executable bit, omitting file byte length, which would force virtual filesystems such as [jj-vfs](https://github.com/jj-vcs/jj-vfs) to open or stream every file in a directory just to answer `stat()` (`ls -l`). Commit Cloud tracks each blob's byte size (`ContentSize`) in `MetadataStore` and populates `File.size_bytes` on `ReadTree` responses without altering canonical Git tree hashes. Short UTF-8 symlink target paths live directly in `MetadataStore`, while file byte payloads live in `BlobStore`.
+File and symlink entries form the leaves of a directory tree. Standard open-source `jj_lib` tree entries record only a file's content hash and executable bit, omitting file byte length, which would force virtual filesystems such as [jj-vfs](https://github.com/jj-vcs/jj-vfs) to open or stream every file in a directory just to answer `stat()` (`ls -l`). JJ Server tracks each blob's byte size (`ContentSize`) in `MetadataStore` and populates `File.size_bytes` on `ReadTree` responses without altering canonical Git tree hashes. Short UTF-8 symlink target paths live directly in `MetadataStore`, while file byte payloads live in `BlobStore`.
 
 ## Object Identity and Planned Hash Evolution
 
@@ -100,16 +100,16 @@ Reads of the four virtual root constants (`ROOT_COMMIT_ID`, `EMPTY_TREE_ID`, `RO
 
 ### Decoupling Internal Hashes From External VCS Hashes
 
-Addressing commits and trees by 20-byte Git SHA-1 digests makes Milestone 1 Git import and export translation-free, but Git's flat directory tree hash couples every `TreeId` and `CommitId` to an $O(N)$ serialization of all entries in a directory. Supporting prolly-tree directory nodes and compact tree-delta commits on wide monorepo directories requires decoupling Commit Cloud's canonical internal digests from Git's Merkle format:
+Addressing commits and trees by 20-byte Git SHA-1 digests makes Milestone 1 Git import and export translation-free, but Git's flat directory tree hash couples every `TreeId` and `CommitId` to an $O(N)$ serialization of all entries in a directory. Supporting prolly-tree directory nodes and compact tree-delta commits on wide monorepo directories requires decoupling JJ Server's canonical internal digests from Git's Merkle format:
 
 * **Length-Agile Keys (`BYTES(64)`):** Database columns and Protocol Buffer fields store object IDs as variable-length byte slices up to 64 bytes rather than fixed 20-byte arrays.
-* **Imported and Post-Hoc External IDs:** Following [Mononoke](https://github.com/facebookexperimental/mononoke)'s Bonsai changeset model and derived hash-mapping tables, commits carry an external-ID map (`external_ids` in [backend.proto](../common/proto/backend.proto)) keyed by VCS scheme (`"git-sha1"`, `"git-sha256"`, `"perforce-cl"`). Git imports record `"git-sha1"` at ingest; once native prolly-tree and tree-delta commits are enabled, commits authored in Commit Cloud will receive native internal IDs at write time and attach derived Git or Perforce hashes after the fact during export or background mirror sync.
+* **Imported and Post-Hoc External IDs:** Following [Mononoke](https://github.com/facebookexperimental/mononoke)'s Bonsai changeset model and derived hash-mapping tables, commits carry an external-ID map (`external_ids` in [backend.proto](../common/proto/backend.proto)) keyed by VCS scheme (`"git-sha1"`, `"git-sha256"`, `"perforce-cl"`). Git imports record `"git-sha1"` at ingest; once native prolly-tree and tree-delta commits are enabled, commits authored in JJ Server will receive native internal IDs at write time and attach derived Git or Perforce hashes after the fact during export or background mirror sync.
 
 ## Comparison With Local Git Storage
 
 Protocol Buffer contracts in [backend.proto](../common/proto/backend.proto), [op_store.proto](../common/proto/op_store.proto), and [workspace.proto](../common/proto/workspace.proto) carry jj's domain model across gRPC without flattening conflicts or rewrite history into lossy local files:
 
-| Dimension | Local `GitBackend` (`.git/` + `.jj/`) | jj-commit-cloud |
+| Dimension | Local `GitBackend` (`.git/` + `.jj/`) | JJ Server |
 | :--- | :--- | :--- |
 | **Repository Hosting** | One repository per `.git/` directory on disk | Many disjoint projects and shared-pool repositories on one server |
 | **Conflicts** | Stored in Git trees + `.jj/repo/store/extra/` sidecar tables | Stored natively as `Merge<TreeId>` (`root_tree_id`) and `RefTarget` add/remove lists |
@@ -175,12 +175,12 @@ Storing non-empty blobs inline in `Blobs.InlineContent` is opt-in via `INLINE_BL
 
 ### Workstation `.jj/` Layout
 
-Because commits, trees, views, and operations live in Commit Cloud, a local workspace directory keeps minimal state on disk:
+Because commits, trees, views, and operations live in remote commit storage, a local workspace directory keeps minimal state on disk:
 
-* **Backend Configuration (`.jj/repo/store/config.toml`):** Records `server_url` and `repo_id` (plus optional `project_id`) alongside `"commit_cloud"` type markers under `.jj/repo/`.
+* **Backend Configuration (`.jj/repo/store/config.toml`):** Records `server_url` and `repo_id` (plus optional `project_id`) alongside `"jj_server"` type markers under `.jj/repo/`.
 * **Local Commit Index (`.jj/repo/index/`):** Caches compact commit-graph segments synced from the server so local revset evaluation remains fast.
 * **Working-Copy Stat Cache (`.jj/working_copy/`):** Tracks local file `stat` metadata for `LocalWorkingCopy` snapshot comparisons.
-* **Local Daemon Cache (`$XDG_CACHE_HOME/jj-commit-cloud/`):** When [jj-cc-daemon](../daemon/) is active, immutable objects are cached across an L1 memory LRU (default 256 MiB via `--memory-cache-mb` / `JJ_CC_DAEMON_MEMORY_MB`) and an L2 disk cache (default 10 GiB quota via `--max-disk-cache-mb` / `JJ_CC_DAEMON_MAX_DISK_CACHE_MB` or `jj cc daemon start --max-disk-cache-mb`; `0` disables automatic eviction). Passing `--disable-disk-cache` (`JJ_CC_DISABLE_DISK_CACHE`) switches jj-cc-daemon to RAM-only L1 caching for restricted tenants, skipping disk cache directory creation and all L2 disk writes. On Unix, daemon state and cache directories enforce `0700` permissions, while the socket, lock files, runtime metadata, cached objects, and scope authorization markers use `0600`. When L2 usage exceeds the quota, a background LRU sweep evicts entries down to an 85% low watermark. `BackendService` objects (`Commit`, `Tree`, `Symlink`, `File`) are scoped by `(server, project_id)` and `OpStoreService` objects (`View`, `Operation`) by `(server, repo_id)`, isolated per caller (using a server-verified caller key for rotating OIDC and Kubernetes credentials, with an authorization-header fingerprint fallback for static tokens; see [Architecture](design.md#local-caching-daemon)) so sibling checkouts share warm hits without leaking across credentials or projects.
+* **Local Daemon Cache (`$XDG_CACHE_HOME/jj-server/`):** When [jj-server-daemon](../daemon/) is active, immutable objects are cached across an L1 memory LRU (default 256 MiB via `--memory-cache-mb` / `JJ_SERVER_DAEMON_MEMORY_MB`) and an L2 disk cache (default 10 GiB quota via `--max-disk-cache-mb` / `JJ_SERVER_DAEMON_MAX_DISK_CACHE_MB` or `jj server daemon start --max-disk-cache-mb`; `0` disables automatic eviction). Passing `--disable-disk-cache` (`JJ_SERVER_DISABLE_DISK_CACHE`) switches jj-server-daemon to RAM-only L1 caching for restricted tenants, skipping disk cache directory creation and all L2 disk writes. On Unix, daemon state and cache directories enforce `0700` permissions, while the socket, lock files, runtime metadata, cached objects, and scope authorization markers use `0600`. When L2 usage exceeds the quota, a background LRU sweep evicts entries down to an 85% low watermark. `BackendService` objects (`Commit`, `Tree`, `Symlink`, `File`) are scoped by `(server, project_id)` and `OpStoreService` objects (`View`, `Operation`) by `(server, repo_id)`, isolated per caller (using a server-verified caller key for rotating OIDC and Kubernetes credentials, with an authorization-header fingerprint fallback for static tokens; see [Architecture](design.md#local-caching-daemon)) so sibling checkouts share warm hits without leaking across credentials or projects.
 
 ## Write-Before-Publish Ordering
 

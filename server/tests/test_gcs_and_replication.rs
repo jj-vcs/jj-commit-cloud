@@ -27,7 +27,7 @@ use google_cloud_storage::model_ext::{ObjectHighlights, WriteObjectRequest};
 use google_cloud_storage::read_object::ReadObjectResponse;
 use google_cloud_storage::request_options::RequestOptions;
 use google_cloud_storage::streaming_source::{Seek, StreamingSource};
-use jj_commit_cloud_server::store::{
+use jj_server::store::{
     BlobRecord, BlobStore, CompositeStore, GcsBlobStore, IMMUTABLE_CACHE_CONTROL,
     MemoryMetadataStore, MetadataStore, ReplicatedBlobStore, ReplicatedBlobStoreConfig,
     SpannerConnectConfig, SpannerMetadataStore, StoreError, StoreResult,
@@ -1534,7 +1534,7 @@ async fn collect_stream(
     while let Some(item) = rx.recv().await {
         let chunk = item?;
         assert!(
-            chunk.len() <= cc_common::FILE_STREAM_CHUNK_SIZE,
+            chunk.len() <= jj_server_common::FILE_STREAM_CHUNK_SIZE,
             "stream chunk {} exceeded FILE_STREAM_CHUNK_SIZE",
             chunk.len()
         );

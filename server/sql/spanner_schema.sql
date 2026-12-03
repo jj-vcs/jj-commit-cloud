@@ -12,7 +12,7 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
--- GoogleSQL DDL for jj-commit-cloud on Cloud Spanner and Spanner Omni.
+-- GoogleSQL DDL for jj-server on Cloud Spanner and Spanner Omni.
 -- Unbounded object and history tables (Commits, Trees, Symlinks, ProjectBlobs, Views,
 -- Operations) stay independent top-level tables with scope-first composite keys so Spanner
 -- splits large projects and repositories independently without oversized parent subtrees.

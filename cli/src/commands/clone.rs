@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `jj cc clone` command for attaching a new local workspace to a remote Commit Cloud repository.
+//! `jj server clone` command for attaching a new local workspace to a remote JJ Server repository.
 //!
 //! # Authority and Crash-Safety Ordering
 //! Validates CLI arguments, optional `--project-id` binding, workspace-name uniqueness, and any
@@ -28,11 +28,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cc_lib::cc_backend::CommitCloudBackend;
-use cc_lib::cc_index_store::CommitCloudIndexStore;
-use cc_lib::cc_op_heads_store::CommitCloudOpHeadsStore;
-use cc_lib::cc_op_store::CommitCloudOpStore;
-use cc_lib::cc_working_copy::{CommitCloudWorkingCopy, CommitCloudWorkingCopyFactory};
 use clap::Parser;
 use jj_cli::cli_util::{CommandHelper, RevisionArg};
 use jj_cli::command_error::{CommandError, cli_error, user_error};
@@ -51,10 +46,15 @@ use jj_lib::settings::UserSettings;
 use jj_lib::signing_factory::signer_from_settings;
 use jj_lib::working_copy::WorkingCopyFactory as _;
 use jj_lib::workspace::Workspace;
+use jj_server_lib::backend::JjServerBackend;
+use jj_server_lib::index_store::JjServerIndexStore;
+use jj_server_lib::op_heads_store::JjServerOpHeadsStore;
+use jj_server_lib::op_store::JjServerOpStore;
+use jj_server_lib::working_copy::{JjServerWorkingCopy, JjServerWorkingCopyFactory};
 use uuid::Uuid;
 
 #[derive(Parser, Clone, Debug)]
-pub struct CcCloneArgs {
+pub struct ServerCloneArgs {
     /// Remote gRPC server URL (e.g. http://127.0.0.1:8080)
     #[arg(long)]
     pub server: String,
@@ -66,7 +66,7 @@ pub struct CcCloneArgs {
     pub destination: Option<String>,
 
     /// Optional shared project ID to verify against the remote repository (pass when cloning a
-    /// multi-repo project to share local `jj-cc-daemon` L1/L2 cache entries across repositories)
+    /// multi-repo project to share local `jj-server-daemon` L1/L2 cache entries across repositories)
     #[arg(long)]
     pub project_id: Option<String>,
 
@@ -78,8 +78,8 @@ pub struct CcCloneArgs {
     #[arg(short = 'r', long)]
     pub revision: Option<String>,
 
-    /// Working copy implementation ("commit_cloud" syncs state to WorkspaceService, or "local")
-    #[arg(long, default_value = "commit_cloud")]
+    /// Working copy implementation ("jj_server" syncs state to WorkspaceService, or "local")
+    #[arg(long, default_value = "jj_server")]
     pub working_copy_type: String,
 }
 
@@ -154,7 +154,7 @@ pub(crate) fn create_workspace_dest_dir(
     }
 }
 
-/// Cleans up directories atomically created by a failed `jj cc init` or `jj cc clone` without
+/// Cleans up directories atomically created by a failed `jj server init` or `jj server clone` without
 /// deleting directories or `.jj` metadata owned by a pre-existing workspace or concurrent racer.
 pub(crate) fn cleanup_failed_workspace_dirs(
     dest_path: &Path,
@@ -187,12 +187,12 @@ pub(crate) async fn remote_workspace_exists(
     ws_name: &str,
     allow_missing_repo: bool,
 ) -> Result<bool, CommandError> {
-    let op_heads_store = CommitCloudOpHeadsStore::new(repo_id.to_string(), server_url.to_string());
-    let op_store = CommitCloudOpStore::new(repo_id.to_string(), server_url.to_string());
+    let op_heads_store = JjServerOpHeadsStore::new(repo_id.to_string(), server_url.to_string());
+    let op_store = JjServerOpStore::new(repo_id.to_string(), server_url.to_string());
     let heads = match op_heads_store.get_op_heads_without_reconciliation().await {
         Ok(heads) => heads,
         Err(jj_lib::op_heads_store::OpHeadsStoreError::Read(ref source))
-            if allow_missing_repo && cc_lib::util::is_grpc_not_found(source.as_ref()) =>
+            if allow_missing_repo && jj_server_lib::util::is_grpc_not_found(source.as_ref()) =>
         {
             return Ok(false);
         }
@@ -204,7 +204,7 @@ pub(crate) async fn remote_workspace_exists(
     };
     let ws_ref = WorkspaceName::new(ws_name);
     for head_id in heads {
-        if head_id.as_bytes() == cc_common::ROOT_OPERATION_ID_BYTES {
+        if head_id.as_bytes() == jj_server_common::ROOT_OPERATION_ID_BYTES {
             continue;
         }
         let op = op_store.read_operation(&head_id).await.map_err(|e| {
@@ -234,7 +234,7 @@ async fn delete_remote_workspace_records(
     expected_wc_commit_id: &CommitId,
     expected_op_id: Option<&OperationId>,
 ) {
-    if working_copy_type != CommitCloudWorkingCopy::name() {
+    if working_copy_type != JjServerWorkingCopy::name() {
         return;
     }
     let server_url = server_url.to_string();
@@ -242,10 +242,10 @@ async fn delete_remote_workspace_records(
     let ws_name_del = ws_name.to_string();
     let expected_commit_bytes = expected_wc_commit_id.as_bytes().to_vec();
     let expected_op_bytes = expected_op_id.map(|id| id.as_bytes().to_vec());
-    let _ = cc_lib::util::run_on_tokio(async move {
-        let mut client = cc_lib::util::connect_workspace_client(server_url).await?;
+    let _ = jj_server_lib::util::run_on_tokio(async move {
+        let mut client = jj_server_lib::util::connect_workspace_client(server_url).await?;
         let existing = client
-            .get_workspace(cc_common::workspace::GetWorkspaceRequest {
+            .get_workspace(jj_server_common::workspace::GetWorkspaceRequest {
                 repo_id: repo_id.clone(),
                 workspace_name: ws_name_del.clone(),
             })
@@ -263,7 +263,7 @@ async fn delete_remote_workspace_records(
             return Ok(());
         }
         let _ = client
-            .delete_workspace(cc_common::workspace::DeleteWorkspaceRequest {
+            .delete_workspace(jj_server_common::workspace::DeleteWorkspaceRequest {
                 repo_id,
                 workspace_name: ws_name_del,
             })
@@ -319,10 +319,10 @@ impl Drop for RollbackTempDirGuard {
     }
 }
 
-pub async fn cmd_cc_clone(
+pub async fn cmd_server_clone(
     ui: &mut Ui,
     command_helper: &CommandHelper,
-    args: &CcCloneArgs,
+    args: &ServerCloneArgs,
 ) -> Result<(), CommandError> {
     if command_helper.global_args().at_operation.is_some() {
         return Err(cli_error("--at-op is not respected"));
@@ -345,11 +345,11 @@ pub async fn cmd_cc_clone(
 
     let working_copy_factory: Box<dyn jj_lib::working_copy::WorkingCopyFactory> =
         match args.working_copy_type.as_str() {
-            "commit_cloud" => Box::new(CommitCloudWorkingCopyFactory::new()),
+            "jj_server" => Box::new(JjServerWorkingCopyFactory::new()),
             "local" => Box::new(jj_lib::local_working_copy::LocalWorkingCopyFactory {}),
             other => {
                 return Err(user_error(format!(
-                    "Unsupported working copy type '{other}' (expected 'commit_cloud' or 'local')"
+                    "Unsupported working copy type '{other}' (expected 'jj_server' or 'local')"
                 )));
             }
         };
@@ -429,7 +429,7 @@ pub async fn cmd_cc_clone(
     }
 
     let backend_initializer = move |_settings: &UserSettings, store_path: &Path| {
-        let backend = CommitCloudBackend::init_in_project(
+        let backend = JjServerBackend::init_in_project(
             store_path,
             &args.server,
             None,
@@ -443,7 +443,7 @@ pub async fn cmd_cc_clone(
 
     let op_store_initializer =
         |_settings: &UserSettings, store_path: &Path, _root_op_data: RootOperationData| {
-            let op_store = CommitCloudOpStore::load(store_path).map_err(BackendInitError)?;
+            let op_store = JjServerOpStore::load(store_path).map_err(BackendInitError)?;
             Ok(Box::new(op_store) as Box<dyn jj_lib::op_store::OpStore>)
         };
 
@@ -452,13 +452,13 @@ pub async fn cmd_cc_clone(
          store_path: &Path,
          _root_op_id: &jj_lib::op_store::OperationId| {
             let op_heads_store =
-                CommitCloudOpHeadsStore::load(store_path).map_err(BackendInitError)?;
+                JjServerOpHeadsStore::load(store_path).map_err(BackendInitError)?;
             Ok(Box::new(op_heads_store) as Box<dyn jj_lib::op_heads_store::OpHeadsStore>)
         };
 
     let index_store_initializer = |settings: &UserSettings, store_path: &Path| {
         let index_store =
-            CommitCloudIndexStore::init(settings, store_path).map_err(BackendInitError)?;
+            JjServerIndexStore::init(settings, store_path).map_err(BackendInitError)?;
         Ok(Box::new(index_store) as Box<dyn jj_lib::index_store::IndexStore>)
     };
 
@@ -725,7 +725,7 @@ pub async fn cmd_cc_clone(
     }
 
     println!(
-        "Cloned Commit Cloud repository {} into {}",
+        "Cloned JJ Server repository {} into {}",
         args.repo_id,
         dest_path.display()
     );
@@ -814,7 +814,7 @@ mod tests {
         let store_dir = dir.path().join("store");
         fs::create_dir_all(&store_dir).unwrap();
 
-        let backend = CommitCloudBackend::init_in_project(
+        let backend = JjServerBackend::init_in_project(
             &store_dir,
             server.url(),
             None,
@@ -839,11 +839,11 @@ mod tests {
             settings.merge_options().unwrap(),
         );
         let ws_store = default_workspace_store_initializer()(&settings, &ws_store_dir).unwrap();
-        let op_store = Arc::new(CommitCloudOpStore::new(
+        let op_store = Arc::new(JjServerOpStore::new(
             repo_id.clone(),
             server.url().to_string(),
         ));
-        let op_heads_store = Arc::new(CommitCloudOpHeadsStore::new(
+        let op_heads_store = Arc::new(JjServerOpHeadsStore::new(
             repo_id.clone(),
             server.url().to_string(),
         ));
@@ -886,19 +886,20 @@ mod tests {
         let repo_id_owned = repo_id.clone();
         let op_bytes = failed_op_id.as_bytes().to_vec();
         #[allow(deprecated)]
-        cc_lib::util::run_on_tokio(async move {
-            let mut client = cc_lib::util::connect_workspace_client(server_url_owned).await?;
+        jj_server_lib::util::run_on_tokio(async move {
+            let mut client =
+                jj_server_lib::util::connect_workspace_client(server_url_owned).await?;
             client
-                .update_workspace(cc_common::workspace::UpdateWorkspaceRequest {
-                    workspace: Some(cc_common::workspace::WorkspaceState {
+                .update_workspace(jj_server_common::workspace::UpdateWorkspaceRequest {
+                    workspace: Some(jj_server_common::workspace::WorkspaceState {
                         repo_id: repo_id_owned,
                         user: "alice@example.com".to_string(),
                         workspace_name: "failed-ws".to_string(),
                         commit_id: Vec::new(),
                         operation_id: op_bytes,
-                        tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                        tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
                         sparse_patterns: vec![String::new()],
-                        tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
                         conflict_labels: Vec::new(),
                         sparse_patterns_set: true,
                     }),
@@ -921,7 +922,7 @@ mod tests {
             server.url(),
             &repo_id,
             "failed-ws",
-            CommitCloudWorkingCopy::name(),
+            JjServerWorkingCopy::name(),
             "forget failed init workspace",
             failed_wc.id(),
             Some(&failed_op_id),
@@ -943,10 +944,11 @@ mod tests {
 
         let server_url_check = server.url().to_string();
         let repo_id_check = repo_id.clone();
-        let leaked_ws = cc_lib::util::run_on_tokio(async move {
-            let mut client = cc_lib::util::connect_workspace_client(server_url_check).await?;
+        let leaked_ws = jj_server_lib::util::run_on_tokio(async move {
+            let mut client =
+                jj_server_lib::util::connect_workspace_client(server_url_check).await?;
             Ok(client
-                .get_workspace(cc_common::workspace::GetWorkspaceRequest {
+                .get_workspace(jj_server_common::workspace::GetWorkspaceRequest {
                     repo_id: repo_id_check,
                     workspace_name: "failed-ws".to_string(),
                 })
@@ -972,7 +974,7 @@ mod tests {
             server.url(),
             &repo_id,
             "never-published-ws",
-            CommitCloudWorkingCopy::name(),
+            JjServerWorkingCopy::name(),
             "forget failed init workspace",
             failed_wc.id(),
             None,
@@ -1123,7 +1125,7 @@ mod tests {
         let store_dir = dir.path().join("store");
         fs::create_dir_all(&store_dir).unwrap();
 
-        let backend = CommitCloudBackend::init_in_project(
+        let backend = JjServerBackend::init_in_project(
             &store_dir,
             server.url(),
             None,
@@ -1148,14 +1150,11 @@ mod tests {
             settings.merge_options().unwrap(),
         );
         let ws_store = default_workspace_store_initializer()(&settings, &ws_store_dir).unwrap();
-        let op_store = Arc::new(CommitCloudOpStore::new(
+        let op_store = Arc::new(JjServerOpStore::new(
             repo_id.clone(),
             server.url().to_string(),
         ));
-        let op_heads_store = Arc::new(CommitCloudOpHeadsStore::new(
-            repo_id,
-            server.url().to_string(),
-        ));
+        let op_heads_store = Arc::new(JjServerOpHeadsStore::new(repo_id, server.url().to_string()));
         let loader = jj_lib::repo::RepoLoader::new(
             settings,
             store,
@@ -1244,7 +1243,7 @@ mod tests {
         let store_dir = dir.path().join("store");
         fs::create_dir_all(&store_dir).unwrap();
 
-        let backend = CommitCloudBackend::init_in_project(
+        let backend = JjServerBackend::init_in_project(
             &store_dir,
             server.url(),
             None,
@@ -1269,11 +1268,11 @@ mod tests {
             settings.merge_options().unwrap(),
         );
         let ws_store = default_workspace_store_initializer()(&settings, &ws_store_dir).unwrap();
-        let op_store = Arc::new(CommitCloudOpStore::new(
+        let op_store = Arc::new(JjServerOpStore::new(
             repo_id.clone(),
             server.url().to_string(),
         ));
-        let op_heads_store = Arc::new(CommitCloudOpHeadsStore::new(
+        let op_heads_store = Arc::new(JjServerOpHeadsStore::new(
             repo_id.clone(),
             server.url().to_string(),
         ));
@@ -1302,19 +1301,19 @@ mod tests {
         let repo_id_up = repo_id.clone();
         let op_a_bytes = op_a.as_bytes().to_vec();
         #[allow(deprecated)]
-        cc_lib::util::run_on_tokio(async move {
-            let mut client = cc_lib::util::connect_workspace_client(server_url_up).await?;
+        jj_server_lib::util::run_on_tokio(async move {
+            let mut client = jj_server_lib::util::connect_workspace_client(server_url_up).await?;
             client
-                .update_workspace(cc_common::workspace::UpdateWorkspaceRequest {
-                    workspace: Some(cc_common::workspace::WorkspaceState {
+                .update_workspace(jj_server_common::workspace::UpdateWorkspaceRequest {
+                    workspace: Some(jj_server_common::workspace::WorkspaceState {
                         repo_id: repo_id_up,
                         user: "ci@example.com".to_string(),
                         workspace_name: "ci".to_string(),
                         commit_id: Vec::new(),
                         operation_id: op_a_bytes,
-                        tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                        tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
                         sparse_patterns: vec![String::new()],
-                        tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
                         conflict_labels: Vec::new(),
                         sparse_patterns_set: true,
                     }),
@@ -1329,15 +1328,15 @@ mod tests {
         // A failing concurrent clone/init B rolling back with a different expected commit ID
         // (with or without an expected op ID) must preserve A's "ci" in both the shared view and
         // WorkspaceService.
-        let other_commit_id = CommitId::from_bytes(&[0xab; cc_common::COMMIT_ID_LENGTH]);
-        let other_op_id = OperationId::from_bytes(&[0xcd; cc_common::OPERATION_ID_LENGTH]);
+        let other_commit_id = CommitId::from_bytes(&[0xab; jj_server_common::COMMIT_ID_LENGTH]);
+        let other_op_id = OperationId::from_bytes(&[0xcd; jj_server_common::OPERATION_ID_LENGTH]);
         for expected_op in [None, Some(&other_op_id)] {
             rollback_created_remote_workspace(
                 &repo_a,
                 server.url(),
                 &repo_id,
                 "ci",
-                CommitCloudWorkingCopy::name(),
+                JjServerWorkingCopy::name(),
                 "forget failed clone workspace",
                 &other_commit_id,
                 expected_op,
@@ -1352,10 +1351,11 @@ mod tests {
             );
             let server_url_chk = server.url().to_string();
             let repo_id_chk = repo_id.clone();
-            let surviving = cc_lib::util::run_on_tokio(async move {
-                let mut client = cc_lib::util::connect_workspace_client(server_url_chk).await?;
+            let surviving = jj_server_lib::util::run_on_tokio(async move {
+                let mut client =
+                    jj_server_lib::util::connect_workspace_client(server_url_chk).await?;
                 Ok(client
-                    .get_workspace(cc_common::workspace::GetWorkspaceRequest {
+                    .get_workspace(jj_server_common::workspace::GetWorkspaceRequest {
                         repo_id: repo_id_chk,
                         workspace_name: "ci".to_string(),
                     })
@@ -1377,7 +1377,7 @@ mod tests {
             server.url(),
             &repo_id,
             "ci",
-            CommitCloudWorkingCopy::name(),
+            JjServerWorkingCopy::name(),
             "forget failed clone workspace",
             ci_wc_a.id(),
             Some(&op_a),
@@ -1391,10 +1391,10 @@ mod tests {
         );
         let server_url_chk2 = server.url().to_string();
         let repo_id_chk2 = repo_id.clone();
-        let deleted = cc_lib::util::run_on_tokio(async move {
-            let mut client = cc_lib::util::connect_workspace_client(server_url_chk2).await?;
+        let deleted = jj_server_lib::util::run_on_tokio(async move {
+            let mut client = jj_server_lib::util::connect_workspace_client(server_url_chk2).await?;
             Ok(client
-                .get_workspace(cc_common::workspace::GetWorkspaceRequest {
+                .get_workspace(jj_server_common::workspace::GetWorkspaceRequest {
                     repo_id: repo_id_chk2,
                     workspace_name: "ci".to_string(),
                 })

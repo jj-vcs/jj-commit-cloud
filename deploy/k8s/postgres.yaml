@@ -14,17 +14,17 @@
 
 # Local PostgreSQL 17 + MinIO (S3-compatible) manifest for Kubernetes
 # (`kubectl apply -f deploy/k8s/postgres.yaml`, then
-# `kubectl port-forward svc/jj-cc-server 8080:8080 50052:50052`) or Podman
+# `kubectl port-forward svc/jj-server 8080:8080 50052:50052`) or Podman
 # (`cargo xtask up k8s-postgres --k8s-provider podman-kube`, which binds 127.0.0.1:8080 and
-# 127.0.0.1:50052 via hostIP/hostPort, waits for Postgres initdb, and restarts jj-cc-server if
+# 127.0.0.1:50052 via hostIP/hostPort, waits for Postgres initdb, and restarts jj-server if
 # needed; with standalone `podman kube play deploy/k8s/postgres.yaml`, run
-# `podman start jj-cc-postgres-jj-cc-server` after Postgres initializes).
+# `podman start jj-server-postgres-jj-server` after Postgres initializes).
 apiVersion: v1
 kind: Pod
 metadata:
-  name: jj-cc-postgres
+  name: jj-server-postgres
   labels:
-    app: jj-cc-server
+    app: jj-server
     mode: postgres
 spec:
   restartPolicy: Always
@@ -37,7 +37,7 @@ spec:
         - name: POSTGRES_PASSWORD
           value: "jj"
         - name: POSTGRES_DB
-          value: "commit_cloud"
+          value: "jj_server"
       ports:
         - containerPort: 5432
       volumeMounts:
@@ -62,8 +62,8 @@ spec:
       volumeMounts:
         - name: minio-data
           mountPath: /data
-    - name: jj-cc-server
-      image: localhost/jj-cc-server:local
+    - name: jj-server
+      image: localhost/jj-server:local
       imagePullPolicy: IfNotPresent
       securityContext:
         runAsNonRoot: true
@@ -80,12 +80,12 @@ spec:
           value: "8080"
         - name: METRICS_LISTEN
           value: "0.0.0.0:50052"
-        - name: JJ_CC_ALLOW_UNAUTHENTICATED
+        - name: JJ_SERVER_ALLOW_UNAUTHENTICATED
           value: "true"
         - name: STORE_TYPE
           value: "postgres"
         - name: POSTGRES_URL
-          value: "postgres://jj:jj@127.0.0.1:5432/commit_cloud?sslmode=disable"
+          value: "postgres://jj:jj@127.0.0.1:5432/jj_server?sslmode=disable"
         - name: POSTGRES_AUTO_MIGRATE
           value: "true"
         - name: BLOB_STORE
@@ -142,11 +142,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: jj-cc-server
+  name: jj-server
 spec:
   type: ClusterIP
   selector:
-    app: jj-cc-server
+    app: jj-server
   ports:
     - name: grpc
       port: 8080

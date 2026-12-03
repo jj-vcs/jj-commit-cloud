@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use cc_common::op_store::op_store_service_server::{OpStoreService, OpStoreServiceServer};
+use jj_server_common::op_store::op_store_service_server::{OpStoreService, OpStoreServiceServer};
 use tonic::{Request, Response, Status};
 
 use super::*;
@@ -20,7 +20,7 @@ use crate::util::run_async;
 
 struct MockOpStoreServer {
     read_view_response_id: Option<Vec<u8>>,
-    read_op_response: Option<cc_common::op_store::Operation>,
+    read_op_response: Option<jj_server_common::op_store::Operation>,
     prefix_match_id: Option<Vec<u8>>,
 }
 
@@ -52,8 +52,8 @@ impl OpStoreService for MockOpStoreServer {
         match &self.read_view_response_id {
             Some(view_id) => Ok(Response::new(ReadViewResponse {
                 view_id: view_id.clone(),
-                view: Some(cc_common::op_store::View {
-                    head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                view: Some(jj_server_common::op_store::View {
+                    head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                     wc_commit_ids: HashMap::new(),
                     local_bookmarks: HashMap::new(),
                     remote_bookmarks: HashMap::new(),
@@ -126,13 +126,13 @@ fn spawn_mock_op_store(svc: MockOpStoreServer) -> String {
 
 #[test]
 fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
-    let valid_op = cc_common::op_store::Operation {
-        view_id: vec![0xaa; cc_common::VIEW_ID_LENGTH],
-        parents: vec![vec![0xbb; cc_common::OPERATION_ID_LENGTH]],
+    let valid_op = jj_server_common::op_store::Operation {
+        view_id: vec![0xaa; jj_server_common::VIEW_ID_LENGTH],
+        parents: vec![vec![0xbb; jj_server_common::OPERATION_ID_LENGTH]],
         metadata: None,
-        commit_predecessors: vec![cc_common::op_store::CommitPredecessors {
-            commit_id: vec![0xcc; cc_common::COMMIT_ID_LENGTH],
-            predecessor_ids: vec![vec![0xdd; cc_common::COMMIT_ID_LENGTH]],
+        commit_predecessors: vec![jj_server_common::op_store::CommitPredecessors {
+            commit_id: vec![0xcc; jj_server_common::COMMIT_ID_LENGTH],
+            predecessor_ids: vec![vec![0xdd; jj_server_common::COMMIT_ID_LENGTH]],
         }],
         commit_predecessors_set: true,
     };
@@ -153,20 +153,20 @@ fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
     let mut dup_parents = valid_op.clone();
     dup_parents
         .parents
-        .push(vec![0xbb; cc_common::OPERATION_ID_LENGTH]);
+        .push(vec![0xbb; jj_server_common::OPERATION_ID_LENGTH]);
     assert!(operation_from_proto(dup_parents).is_err());
 
     let mut mixed_root_parent = valid_op.clone();
     mixed_root_parent
         .parents
-        .push(cc_common::ROOT_OPERATION_ID_BYTES.to_vec());
+        .push(jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec());
     assert!(operation_from_proto(mixed_root_parent).is_err());
 
     let mut dup_pred_keys = valid_op.clone();
     dup_pred_keys
         .commit_predecessors
-        .push(cc_common::op_store::CommitPredecessors {
-            commit_id: vec![0xcc; cc_common::COMMIT_ID_LENGTH],
+        .push(jj_server_common::op_store::CommitPredecessors {
+            commit_id: vec![0xcc; jj_server_common::COMMIT_ID_LENGTH],
             predecessor_ids: vec![],
         });
     assert!(operation_from_proto(dup_pred_keys).is_err());
@@ -179,11 +179,11 @@ fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
     bad_pred.commit_predecessors[0].predecessor_ids = vec![vec![0xdd; 19]];
     assert!(operation_from_proto(bad_pred).is_err());
 
-    let valid_view = cc_common::op_store::View {
-        head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+    let valid_view = jj_server_common::op_store::View {
+        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         wc_commit_ids: HashMap::from([(
             "default".to_string(),
-            cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
         )]),
         local_bookmarks: HashMap::new(),
         remote_bookmarks: HashMap::new(),
@@ -205,18 +205,19 @@ fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
     assert!(view_from_proto(bad_wc).is_err());
 
     let mut empty_ws_name = valid_view.clone();
-    empty_ws_name
-        .wc_commit_ids
-        .insert(String::new(), cc_common::ROOT_COMMIT_ID_BYTES.to_vec());
+    empty_ws_name.wc_commit_ids.insert(
+        String::new(),
+        jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+    );
     assert!(view_from_proto(empty_ws_name).is_err());
 
     let mut empty_local_bm_name = valid_view.clone();
     empty_local_bm_name.local_bookmarks.insert(
         String::new(),
-        cc_common::op_store::RefTarget {
+        jj_server_common::op_store::RefTarget {
             removes: vec![],
-            adds: vec![cc_common::op_store::RefTargetTerm {
-                commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            adds: vec![jj_server_common::op_store::RefTargetTerm {
+                commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
             }],
         },
     );
@@ -225,7 +226,7 @@ fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
     let mut absent_local_bm = valid_view.clone();
     absent_local_bm.local_bookmarks.insert(
         "main".to_string(),
-        cc_common::op_store::RefTarget {
+        jj_server_common::op_store::RefTarget {
             removes: vec![],
             adds: vec![],
         },
@@ -235,12 +236,12 @@ fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
     let mut cancelling_local_bm = valid_view.clone();
     cancelling_local_bm.local_bookmarks.insert(
         "main".to_string(),
-        cc_common::op_store::RefTarget {
-            removes: vec![cc_common::op_store::RefTargetTerm {
-                commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        jj_server_common::op_store::RefTarget {
+            removes: vec![jj_server_common::op_store::RefTargetTerm {
+                commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
             }],
-            adds: vec![cc_common::op_store::RefTargetTerm {
-                commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            adds: vec![jj_server_common::op_store::RefTargetTerm {
+                commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
             }],
         },
     );
@@ -250,11 +251,11 @@ fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
         let mut bad_remote = valid_view.clone();
         bad_remote.remote_bookmarks.insert(
             bad_remote_key.to_string(),
-            cc_common::op_store::RemoteRef {
-                target: Some(cc_common::op_store::RefTarget {
+            jj_server_common::op_store::RemoteRef {
+                target: Some(jj_server_common::op_store::RefTarget {
                     removes: vec![],
-                    adds: vec![cc_common::op_store::RefTargetTerm {
-                        commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                    adds: vec![jj_server_common::op_store::RefTargetTerm {
+                        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
                     }],
                 }),
                 is_tracked: true,
@@ -270,8 +271,8 @@ fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
     let mut tracked_absent_remote = valid_view.clone();
     tracked_absent_remote.remote_bookmarks.insert(
         "main@origin".to_string(),
-        cc_common::op_store::RemoteRef {
-            target: Some(cc_common::op_store::RefTarget {
+        jj_server_common::op_store::RemoteRef {
+            target: Some(jj_server_common::op_store::RefTarget {
                 removes: vec![],
                 adds: vec![],
             }),
@@ -285,7 +286,7 @@ fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
         let mut missing_target_remote = valid_view.clone();
         missing_target_remote.remote_bookmarks.insert(
             "main@origin".to_string(),
-            cc_common::op_store::RemoteRef {
+            jj_server_common::op_store::RemoteRef {
                 target: None,
                 is_tracked,
             },
@@ -300,8 +301,8 @@ fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
     let mut absent_untracked_remote = valid_view.clone();
     absent_untracked_remote.remote_bookmarks.insert(
         "main@origin".to_string(),
-        cc_common::op_store::RemoteRef {
-            target: Some(cc_common::op_store::RefTarget {
+        jj_server_common::op_store::RemoteRef {
+            target: Some(jj_server_common::op_store::RefTarget {
                 removes: vec![],
                 adds: vec![],
             }),
@@ -313,13 +314,13 @@ fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
     let mut cancelling_untracked_remote = valid_view.clone();
     cancelling_untracked_remote.remote_bookmarks.insert(
         "main@origin".to_string(),
-        cc_common::op_store::RemoteRef {
-            target: Some(cc_common::op_store::RefTarget {
-                removes: vec![cc_common::op_store::RefTargetTerm {
-                    commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        jj_server_common::op_store::RemoteRef {
+            target: Some(jj_server_common::op_store::RefTarget {
+                removes: vec![jj_server_common::op_store::RefTargetTerm {
+                    commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
                 }],
-                adds: vec![cc_common::op_store::RefTargetTerm {
-                    commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                adds: vec![jj_server_common::op_store::RefTargetTerm {
+                    commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
                 }],
             }),
             is_tracked: false,
@@ -331,11 +332,11 @@ fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
     let mut present_untracked_remote = valid_view.clone();
     present_untracked_remote.remote_bookmarks.insert(
         "main@origin".to_string(),
-        cc_common::op_store::RemoteRef {
-            target: Some(cc_common::op_store::RefTarget {
+        jj_server_common::op_store::RemoteRef {
+            target: Some(jj_server_common::op_store::RefTarget {
                 removes: vec![],
-                adds: vec![cc_common::op_store::RefTargetTerm {
-                    commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                adds: vec![jj_server_common::op_store::RefTargetTerm {
+                    commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
                 }],
             }),
             is_tracked: false,
@@ -346,9 +347,9 @@ fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
     let mut bad_bm = valid_view;
     bad_bm.local_bookmarks.insert(
         "main".to_string(),
-        cc_common::op_store::RefTarget {
+        jj_server_common::op_store::RefTarget {
             removes: vec![],
-            adds: vec![cc_common::op_store::RefTargetTerm {
+            adds: vec![jj_server_common::op_store::RefTargetTerm {
                 commit_id: vec![0x33; 8],
             }],
         },
@@ -358,9 +359,9 @@ fn operation_and_view_from_proto_reject_malformed_ids_and_empty_heads() {
 
 #[test]
 fn verified_operation_from_proto_rejects_malformed_root_operation_payloads() {
-    let root_op_id = OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
-    let valid_root = cc_common::op_store::Operation {
-        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+    let root_op_id = OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
+    let valid_root = jj_server_common::op_store::Operation {
+        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
         parents: vec![],
         metadata: None,
         commit_predecessors: vec![],
@@ -370,7 +371,7 @@ fn verified_operation_from_proto_rejects_malformed_root_operation_payloads() {
 
     // Root operation with parents must be rejected.
     let mut root_with_parents = valid_root.clone();
-    root_with_parents.parents = vec![vec![0x11; cc_common::OPERATION_ID_LENGTH]];
+    root_with_parents.parents = vec![vec![0x11; jj_server_common::OPERATION_ID_LENGTH]];
     let err = verified_operation_from_proto(&root_op_id, root_with_parents)
         .expect_err("ROOT_OPERATION_ID with non-empty parents must be rejected");
     assert!(
@@ -380,7 +381,7 @@ fn verified_operation_from_proto_rejects_malformed_root_operation_payloads() {
 
     // Root operation pointing to a non-root view_id must be rejected.
     let mut root_with_non_root_view = valid_root;
-    root_with_non_root_view.view_id = vec![0x22; cc_common::VIEW_ID_LENGTH];
+    root_with_non_root_view.view_id = vec![0x22; jj_server_common::VIEW_ID_LENGTH];
     let err = verified_operation_from_proto(&root_op_id, root_with_non_root_view)
         .expect_err("ROOT_OPERATION_ID with non-ROOT_VIEW_ID must be rejected");
     assert!(
@@ -397,23 +398,27 @@ async fn read_maps_not_found_and_writes_validate_id_lengths() {
         prefix_match_id: None,
     });
 
-    let store = CommitCloudOpStore::new("repo-1".to_string(), url);
-    let missing_view = ViewId::from_bytes(&[0x11; cc_common::VIEW_ID_LENGTH]);
+    let store = JjServerOpStore::new("repo-1".to_string(), url);
+    let missing_view = ViewId::from_bytes(&[0x11; jj_server_common::VIEW_ID_LENGTH]);
     assert!(matches!(
         store.read_view(&missing_view).await,
         Err(OpStoreError::ObjectNotFound { object_type, .. }) if object_type == "view"
     ));
 
-    let missing_op = OperationId::from_bytes(&[0x22; cc_common::OPERATION_ID_LENGTH]);
+    let missing_op = OperationId::from_bytes(&[0x22; jj_server_common::OPERATION_ID_LENGTH]);
     assert!(matches!(
         store.read_operation(&missing_op).await,
         Err(OpStoreError::ObjectNotFound { object_type, .. }) if object_type == "operation"
     ));
 
-    let sample_view = View::make_root(CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES));
+    let sample_view = View::make_root(CommitId::from_bytes(
+        &jj_server_common::ROOT_COMMIT_ID_BYTES,
+    ));
     let sample_op = Operation {
-        view_id: ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES),
-        parents: vec![OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES)],
+        view_id: ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES),
+        parents: vec![OperationId::from_bytes(
+            &jj_server_common::ROOT_OPERATION_ID_BYTES,
+        )],
         metadata: OperationMetadata {
             time: TimestampRange {
                 start: Timestamp {
@@ -442,18 +447,18 @@ async fn read_maps_not_found_and_writes_validate_id_lengths() {
 async fn read_view_and_operation_validate_ids_and_non_root_parents() {
     // Mismatched ReadViewResponse.view_id must be rejected.
     let mismatched_view_url = spawn_mock_op_store(MockOpStoreServer {
-        read_view_response_id: Some(vec![0x99; cc_common::VIEW_ID_LENGTH]),
-        read_op_response: Some(cc_common::op_store::Operation {
-            view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        read_view_response_id: Some(vec![0x99; jj_server_common::VIEW_ID_LENGTH]),
+        read_op_response: Some(jj_server_common::op_store::Operation {
+            view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
             parents: vec![],
             metadata: None,
             commit_predecessors: vec![],
             commit_predecessors_set: true,
         }),
-        prefix_match_id: Some(vec![0x99; cc_common::OPERATION_ID_LENGTH]),
+        prefix_match_id: Some(vec![0x99; jj_server_common::OPERATION_ID_LENGTH]),
     });
-    let store = CommitCloudOpStore::new("repo-1".to_string(), mismatched_view_url);
-    let requested_view = ViewId::from_bytes(&[0x11; cc_common::VIEW_ID_LENGTH]);
+    let store = JjServerOpStore::new("repo-1".to_string(), mismatched_view_url);
+    let requested_view = ViewId::from_bytes(&[0x11; jj_server_common::VIEW_ID_LENGTH]);
     let err = store
         .read_view(&requested_view)
         .await
@@ -465,10 +470,10 @@ async fn read_view_and_operation_validate_ids_and_non_root_parents() {
 
     // Non-root operation with empty parents (even pointing to ROOT_VIEW_ID) must be rejected,
     // while the root operation itself succeeds with empty parents.
-    let root_op_id = OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
+    let root_op_id = OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
     assert!(store.read_operation(&root_op_id).await.is_ok());
 
-    let non_root_op_id = OperationId::from_bytes(&[0x22; cc_common::OPERATION_ID_LENGTH]);
+    let non_root_op_id = OperationId::from_bytes(&[0x22; jj_server_common::OPERATION_ID_LENGTH]);
     let err = store
         .read_operation(&non_root_op_id)
         .await
@@ -495,16 +500,18 @@ async fn read_view_and_operation_validate_ids_and_non_root_parents() {
         read_op_response: None,
         prefix_match_id: None,
     });
-    let compat_store = CommitCloudOpStore::new("repo-1".to_string(), empty_view_id_url);
+    let compat_store = JjServerOpStore::new("repo-1".to_string(), empty_view_id_url);
     assert!(compat_store.read_view(&requested_view).await.is_ok());
 }
 
 fn sample_commit_id(byte: u8) -> CommitId {
-    CommitId::from_bytes(&[byte; cc_common::COMMIT_ID_LENGTH])
+    CommitId::from_bytes(&[byte; jj_server_common::COMMIT_ID_LENGTH])
 }
 
 fn base_view() -> View {
-    View::make_root(CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES))
+    View::make_root(CommitId::from_bytes(
+        &jj_server_common::ROOT_COMMIT_ID_BYTES,
+    ))
 }
 
 #[test]
@@ -733,8 +740,8 @@ fn view_to_proto_rejects_empty_keys() {
 
 #[test]
 fn view_to_proto_validates_head_ids_commit_ids_and_absent_targets() {
-    let short_commit = CommitId::from_bytes(&[0xaa; cc_common::COMMIT_ID_LENGTH - 1]);
-    let long_commit = CommitId::from_bytes(&[0xaa; cc_common::COMMIT_ID_LENGTH + 1]);
+    let short_commit = CommitId::from_bytes(&[0xaa; jj_server_common::COMMIT_ID_LENGTH - 1]);
+    let long_commit = CommitId::from_bytes(&[0xaa; jj_server_common::COMMIT_ID_LENGTH + 1]);
     let good_a = sample_commit_id(0xbb);
     let good_b = sample_commit_id(0xcc);
     let canceling = RefTarget::from_legacy_form(vec![good_a.clone()], vec![good_a.clone()]);
@@ -847,25 +854,25 @@ fn view_from_proto_simplifies_canceling_rejects_bad_removes_and_roundtrips_confl
     let commit_a = sample_commit_id(0xaa);
     let commit_b = sample_commit_id(0xbb);
     let commit_c = sample_commit_id(0xcc);
-    let valid_head = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let valid_head = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
 
     // Tracked self-canceling remote bookmark decodes and simplifies cleanly to
     // RefTarget::absent() (not a conflict).
-    let canceling_proto = cc_common::op_store::RefTarget {
-        removes: vec![cc_common::op_store::RefTargetTerm {
+    let canceling_proto = jj_server_common::op_store::RefTarget {
+        removes: vec![jj_server_common::op_store::RefTargetTerm {
             commit_id: commit_c.as_bytes().to_vec(),
         }],
-        adds: vec![cc_common::op_store::RefTargetTerm {
+        adds: vec![jj_server_common::op_store::RefTargetTerm {
             commit_id: commit_c.as_bytes().to_vec(),
         }],
     };
-    let decoded_tracked_canceling = view_from_proto(cc_common::op_store::View {
+    let decoded_tracked_canceling = view_from_proto(jj_server_common::op_store::View {
         head_ids: vec![valid_head.clone()],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::new(),
         remote_bookmarks: HashMap::from([(
             "canceling@origin".to_string(),
-            cc_common::op_store::RemoteRef {
+            jj_server_common::op_store::RemoteRef {
                 target: Some(canceling_proto.clone()),
                 is_tracked: true,
             },
@@ -879,13 +886,13 @@ fn view_from_proto_simplifies_canceling_rejects_bad_removes_and_roundtrips_confl
     assert_eq!(tracked_ref.state, RemoteRefState::Tracked);
 
     // Untracked self-canceling remote bookmark is rejected.
-    let untracked_canceling_err = view_from_proto(cc_common::op_store::View {
+    let untracked_canceling_err = view_from_proto(jj_server_common::op_store::View {
         head_ids: vec![valid_head.clone()],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::new(),
         remote_bookmarks: HashMap::from([(
             "canceling@origin".to_string(),
-            cc_common::op_store::RemoteRef {
+            jj_server_common::op_store::RemoteRef {
                 target: Some(canceling_proto),
                 is_tracked: false,
             },
@@ -898,21 +905,21 @@ fn view_from_proto_simplifies_canceling_rejects_bad_removes_and_roundtrips_confl
 
     // Bad commit_id length inside RefTarget.removes is rejected for both local and
     // remote bookmarks (even when adds are valid).
-    let bad_removes_target = cc_common::op_store::RefTarget {
-        removes: vec![cc_common::op_store::RefTargetTerm {
-            commit_id: vec![0xdd; cc_common::COMMIT_ID_LENGTH - 1],
+    let bad_removes_target = jj_server_common::op_store::RefTarget {
+        removes: vec![jj_server_common::op_store::RefTargetTerm {
+            commit_id: vec![0xdd; jj_server_common::COMMIT_ID_LENGTH - 1],
         }],
         adds: vec![
-            cc_common::op_store::RefTargetTerm {
+            jj_server_common::op_store::RefTargetTerm {
                 commit_id: commit_a.as_bytes().to_vec(),
             },
-            cc_common::op_store::RefTargetTerm {
+            jj_server_common::op_store::RefTargetTerm {
                 commit_id: commit_b.as_bytes().to_vec(),
             },
         ],
     };
     assert!(matches!(
-        view_from_proto(cc_common::op_store::View {
+        view_from_proto(jj_server_common::op_store::View {
             head_ids: vec![valid_head.clone()],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::from([("main".to_string(), bad_removes_target.clone())]),
@@ -921,13 +928,13 @@ fn view_from_proto_simplifies_canceling_rejects_bad_removes_and_roundtrips_confl
         Err(OpStoreError::Other(_))
     ));
     assert!(matches!(
-        view_from_proto(cc_common::op_store::View {
+        view_from_proto(jj_server_common::op_store::View {
             head_ids: vec![valid_head.clone()],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::new(),
             remote_bookmarks: HashMap::from([(
                 "main@origin".to_string(),
-                cc_common::op_store::RemoteRef {
+                jj_server_common::op_store::RemoteRef {
                     target: Some(bad_removes_target),
                     is_tracked: true,
                 },
@@ -938,17 +945,17 @@ fn view_from_proto_simplifies_canceling_rejects_bad_removes_and_roundtrips_confl
 
     // Bad commit_id length inside RefTarget.adds for remote_bookmarks is also rejected.
     assert!(matches!(
-        view_from_proto(cc_common::op_store::View {
+        view_from_proto(jj_server_common::op_store::View {
             head_ids: vec![valid_head],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::new(),
             remote_bookmarks: HashMap::from([(
                 "main@origin".to_string(),
-                cc_common::op_store::RemoteRef {
-                    target: Some(cc_common::op_store::RefTarget {
+                jj_server_common::op_store::RemoteRef {
+                    target: Some(jj_server_common::op_store::RefTarget {
                         removes: vec![],
-                        adds: vec![cc_common::op_store::RefTargetTerm {
-                            commit_id: vec![0xee; cc_common::COMMIT_ID_LENGTH + 1],
+                        adds: vec![jj_server_common::op_store::RefTargetTerm {
+                            commit_id: vec![0xee; jj_server_common::COMMIT_ID_LENGTH + 1],
                         }],
                     }),
                     is_tracked: true,
@@ -1021,8 +1028,7 @@ fn view_from_proto_simplifies_canceling_rejects_bad_removes_and_roundtrips_confl
 #[tokio::test]
 async fn write_view_fails_closed_on_unsupported_view_fields() {
     // Unreachable URL proves validation fails client-side before any RPC is attempted.
-    let store =
-        CommitCloudOpStore::new("repo-fail-closed".to_string(), "http://127.0.0.1:1".into());
+    let store = JjServerOpStore::new("repo-fail-closed".to_string(), "http://127.0.0.1:1".into());
     let mut unsupported_view = base_view();
     unsupported_view.local_tags.insert(
         RefNameBuf::from("v1.0.0"),

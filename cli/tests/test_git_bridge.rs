@@ -18,10 +18,12 @@ use std::path::Path;
 use std::process::Command as StdCommand;
 
 use assert_cmd::Command;
-use cc_common::op_store::{ReadOperationRequest, ReadViewRequest, ReconcileOpHeadsRequest, View};
 use jj_lib::backend::CommitId;
 use jj_lib::git_backend::synthetic_change_id_from_git_commit_id;
 use jj_lib::object_id::ObjectId as _;
+use jj_server_common::op_store::{
+    ReadOperationRequest, ReadViewRequest, ReconcileOpHeadsRequest, View,
+};
 
 fn run_git(repo_dir: &Path, args: &[&str]) -> String {
     let out = StdCommand::new("git")
@@ -68,10 +70,10 @@ fn jj_cmd(cwd: &Path, xdg: &Path) -> Command {
     }
     cmd.current_dir(cwd)
         .env("XDG_CONFIG_HOME", xdg)
-        .env_remove("JJ_CC_DAEMON_SOCKET_DIR")
-        .env("JJ_CC_DAEMON_CONFIG", xdg.join("daemon.toml"))
-        .env("JJ_CC_USE_DAEMON", "0")
-        .env("JJ_USER", "Cloud Developer")
+        .env_remove("JJ_SERVER_DAEMON_SOCKET_DIR")
+        .env("JJ_SERVER_DAEMON_CONFIG", xdg.join("daemon.toml"))
+        .env("JJ_SERVER_USE_DAEMON", "0")
+        .env("JJ_USER", "Server Developer")
         .env("JJ_EMAIL", "dev@example.com");
     cmd
 }
@@ -98,8 +100,8 @@ fn git_init_with_ref_format(repo_dir: &Path, ref_format: &str) -> bool {
 async fn read_head_view(server_url: &str, repo_id: &str) -> View {
     let server_url = server_url.to_string();
     let repo_id = repo_id.to_string();
-    cc_lib::util::run_on_tokio(async move {
-        let mut client = cc_lib::util::connect_op_store_client(server_url).await?;
+    jj_server_lib::util::run_on_tokio(async move {
+        let mut client = jj_server_lib::util::connect_op_store_client(server_url).await?;
         let op_head = client
             .reconcile_op_heads(ReconcileOpHeadsRequest {
                 repo_id: repo_id.clone(),
@@ -194,7 +196,7 @@ async fn test_git_import_and_export_preserve_exact_sha1_commits_trees_blobs_syml
     let import_stdout = String::from_utf8(
         jj_cmd(dir.path(), &xdg)
             .args([
-                "cc",
+                "server",
                 "import-git",
                 "--server",
                 server.url(),
@@ -215,11 +217,11 @@ async fn test_git_import_and_export_preserve_exact_sha1_commits_trees_blobs_syml
     .unwrap();
     assert!(import_stdout.contains("Commits: 4"));
 
-    // Clone into a Commit Cloud workspace and verify exact Git SHA-1 preservation.
-    let ws = dir.path().join("cc_ws");
+    // Clone into a JJ Server workspace and verify exact Git SHA-1 preservation.
+    let ws = dir.path().join("server_ws");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             server.url(),
@@ -264,17 +266,17 @@ async fn test_git_import_and_export_preserve_exact_sha1_commits_trees_blobs_syml
         "pub fn auth() -> bool { true }\n"
     );
 
-    // Author a new Commit Cloud commit stacked on `main` and advance `main`.
-    fs::write(ws.join("src/cloud.rs"), "pub fn cloud() {}\n").unwrap();
+    // Author a new JJ Server commit stacked on `main` and advance `main`.
+    fs::write(ws.join("src/server.rs"), "pub fn server() {}\n").unwrap();
     jj_cmd(&ws, &xdg)
-        .args(["describe", "-m", "authored in Commit Cloud"])
+        .args(["describe", "-m", "authored in JJ Server"])
         .assert()
         .success();
     jj_cmd(&ws, &xdg)
         .args(["bookmark", "set", "main", "-r", "@"])
         .assert()
         .success();
-    let cc_new_head = String::from_utf8(
+    let server_new_head = String::from_utf8(
         jj_cmd(&ws, &xdg)
             .args(["log", "--no-graph", "-r", "main", "-T", "commit_id"])
             .assert()
@@ -291,7 +293,7 @@ async fn test_git_import_and_export_preserve_exact_sha1_commits_trees_blobs_syml
     let dst_git = dir.path().join("exported.git");
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -301,7 +303,10 @@ async fn test_git_import_and_export_preserve_exact_sha1_commits_trees_blobs_syml
         .success();
 
     run_git_bare(&dst_git, &["fsck", "--full"]);
-    assert_eq!(run_git_bare(&dst_git, &["rev-parse", "main"]), cc_new_head);
+    assert_eq!(
+        run_git_bare(&dst_git, &["rev-parse", "main"]),
+        server_new_head
+    );
     assert_eq!(
         run_git_bare(&dst_git, &["rev-parse", "main~1"]),
         git_main_merge
@@ -371,7 +376,7 @@ async fn test_git_import_and_export_roundtrip_submodule_gitlinks_and_external_id
 
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -389,10 +394,10 @@ async fn test_git_import_and_export_roundtrip_submodule_gitlinks_and_external_id
     // `Commit.external_ids["git-sha1"]` is recorded on import.
     let expected_commit_bytes = hex::decode(&expected_commit).unwrap();
     let server_url = server.url().to_string();
-    let stored_commit = cc_lib::util::run_on_tokio(async move {
-        let mut client = cc_lib::util::connect_backend_client(server_url).await?;
+    let stored_commit = jj_server_lib::util::run_on_tokio(async move {
+        let mut client = jj_server_lib::util::connect_backend_client(server_url).await?;
         let resp = client
-            .read_commit(cc_common::backend::ReadCommitRequest {
+            .read_commit(jj_server_common::backend::ReadCommitRequest {
                 project_id: "repo-submod".to_string(),
                 commit_id: expected_commit_bytes.clone(),
             })
@@ -411,7 +416,7 @@ async fn test_git_import_and_export_roundtrip_submodule_gitlinks_and_external_id
     let ws = dir.path().join("ws_submod");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             server.url(),
@@ -426,7 +431,7 @@ async fn test_git_import_and_export_roundtrip_submodule_gitlinks_and_external_id
     let exported_git = dir.path().join("exported_submod.git");
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -461,7 +466,7 @@ async fn test_export_git_skips_bookmarks_that_are_not_valid_git_branch_names() {
     let ws = dir.path().join("ws_names");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -514,7 +519,7 @@ async fn test_export_git_skips_bookmarks_that_are_not_valid_git_branch_names() {
     let export_stderr = String::from_utf8(
         jj_cmd(&ws, &xdg)
             .args([
-                "cc",
+                "server",
                 "export-git",
                 "--bare",
                 "--git-dir",
@@ -609,7 +614,7 @@ async fn test_import_git_reads_only_jj_visible_refs_and_leaves_source_untouched(
         let import_stdout = String::from_utf8(
             jj_cmd(dir.path(), &xdg)
                 .args([
-                    "cc",
+                    "server",
                     "import-git",
                     "--server",
                     server.url(),
@@ -666,7 +671,7 @@ async fn test_import_git_reads_only_jj_visible_refs_and_leaves_source_untouched(
         let ws = dir.path().join(format!("ws_{ref_format}"));
         jj_cmd(dir.path(), &xdg)
             .args([
-                "cc",
+                "server",
                 "clone",
                 "--server",
                 server.url(),
@@ -685,10 +690,10 @@ async fn test_import_git_reads_only_jj_visible_refs_and_leaves_source_untouched(
         // Commits without a `change-id` header get the same change ID as in jj's GitBackend.
         let server_url = server.url().to_string();
         let main_id = hex::decode(&main).unwrap();
-        let stored = cc_lib::util::run_on_tokio(async move {
-            let mut client = cc_lib::util::connect_backend_client(server_url).await?;
+        let stored = jj_server_lib::util::run_on_tokio(async move {
+            let mut client = jj_server_lib::util::connect_backend_client(server_url).await?;
             let resp = client
-                .read_commit(cc_common::backend::ReadCommitRequest {
+                .read_commit(jj_server_common::backend::ReadCommitRequest {
                     project_id: repo_id,
                     commit_id: main_id,
                 })
@@ -752,7 +757,7 @@ async fn test_import_git_from_jj_colocated_repo_excludes_keep_refs_and_fabricate
     let import_stdout = String::from_utf8(
         jj_cmd(dir.path(), &xdg)
             .args([
-                "cc",
+                "server",
                 "import-git",
                 "--server",
                 server.url(),
@@ -784,7 +789,7 @@ async fn test_import_git_from_jj_colocated_repo_excludes_keep_refs_and_fabricate
     let cloned = dir.path().join("cloned_colocated");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             server.url(),
@@ -809,7 +814,7 @@ async fn test_export_git_empty_commits_pass_fsck() {
     let ws = dir.path().join("ws_empty");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -862,7 +867,7 @@ async fn test_export_git_empty_commits_pass_fsck() {
     let dst_git = dir.path().join("exported_empty.git");
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -876,7 +881,7 @@ async fn test_export_git_empty_commits_pass_fsck() {
     assert_eq!(run_git_bare(&dst_git, &["rev-parse", "main~1"]), c1);
     assert_eq!(
         run_git_bare(&dst_git, &["rev-parse", "main^{tree}"]),
-        hex::encode(cc_common::EMPTY_TREE_ID_BYTES)
+        hex::encode(jj_server_common::EMPTY_TREE_ID_BYTES)
     );
 }
 
@@ -891,7 +896,7 @@ async fn test_export_git_preserves_unbookmarked_commit_beneath_empty_working_cop
     let ws = dir.path().join("ws_unbookmarked");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -927,7 +932,7 @@ async fn test_export_git_preserves_unbookmarked_commit_beneath_empty_working_cop
     let dst_git = dir.path().join("exported_unbookmarked.git");
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -982,7 +987,7 @@ async fn test_export_git_preserves_unbookmarked_commit_beneath_empty_working_cop
     let dst_merge = dir.path().join("exported_empty_merge.git");
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -1028,7 +1033,7 @@ async fn test_import_git_rejects_mismatched_project_id_and_unregistered_repo_wit
     let unreg_stderr = String::from_utf8(
         jj_cmd(dir.path(), &xdg)
             .args([
-                "cc",
+                "server",
                 "import-git",
                 "--server",
                 server.url(),
@@ -1049,10 +1054,10 @@ async fn test_import_git_rejects_mismatched_project_id_and_unregistered_repo_wit
         "unexpected stderr: {unreg_stderr}"
     );
     let server_url = server.url().to_string();
-    let missing_status = cc_lib::util::run_on_tokio(async move {
-        let mut client = cc_lib::util::connect_op_store_client(server_url).await?;
+    let missing_status = jj_server_lib::util::run_on_tokio(async move {
+        let mut client = jj_server_lib::util::connect_op_store_client(server_url).await?;
         let res = client
-            .get_op_heads(cc_common::op_store::GetOpHeadsRequest {
+            .get_op_heads(jj_server_common::op_store::GetOpHeadsRequest {
                 repo_id: "repo-missing".to_string(),
             })
             .await;
@@ -1064,7 +1069,7 @@ async fn test_import_git_rejects_mismatched_project_id_and_unregistered_repo_wit
 
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -1084,7 +1089,7 @@ async fn test_import_git_rejects_mismatched_project_id_and_unregistered_repo_wit
     let mismatch_stderr = String::from_utf8(
         jj_cmd(dir.path(), &xdg)
             .args([
-                "cc",
+                "server",
                 "import-git",
                 "--server",
                 server.url(),
@@ -1114,16 +1119,16 @@ async fn test_import_git_rejects_mismatched_project_id_and_unregistered_repo_wit
     assert_eq!(heads, HashSet::from([commit_a.clone()]));
     let server_url = server.url().to_string();
     let commit_b_bytes = hex::decode(&commit_b).unwrap();
-    let (in_proj_a, in_proj_b) = cc_lib::util::run_on_tokio(async move {
-        let mut client = cc_lib::util::connect_backend_client(server_url).await?;
+    let (in_proj_a, in_proj_b) = jj_server_lib::util::run_on_tokio(async move {
+        let mut client = jj_server_lib::util::connect_backend_client(server_url).await?;
         let res_a = client
-            .read_commit(cc_common::backend::ReadCommitRequest {
+            .read_commit(jj_server_common::backend::ReadCommitRequest {
                 project_id: "proj-a".to_string(),
                 commit_id: commit_b_bytes.clone(),
             })
             .await;
         let res_b = client
-            .read_commit(cc_common::backend::ReadCommitRequest {
+            .read_commit(jj_server_common::backend::ReadCommitRequest {
                 project_id: "proj-b".to_string(),
                 commit_id: commit_b_bytes,
             })
@@ -1138,7 +1143,7 @@ async fn test_import_git_rejects_mismatched_project_id_and_unregistered_repo_wit
     // Matching `--project-id proj-a` without `--create` succeeds.
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -1164,11 +1169,11 @@ async fn test_import_git_into_existing_repo_preserves_unrelated_commits_and_prun
     fs::create_dir_all(&xdg).unwrap();
     let server = testutils::spawn_server().await;
 
-    // Existing Commit Cloud repository with its own unrelated commit.
+    // Existing JJ Server repository with its own unrelated commit.
     let ws = dir.path().join("ws_existing");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -1179,16 +1184,21 @@ async fn test_import_git_into_existing_repo_preserves_unrelated_commits_and_prun
         ])
         .assert()
         .success();
-    fs::write(ws.join("cloud.txt"), "cloud\n").unwrap();
+    fs::write(
+        ws.join("server.txt"),
+        "server
+",
+    )
+    .unwrap();
     jj_cmd(&ws, &xdg)
-        .args(["describe", "-m", "cloud commit"])
+        .args(["describe", "-m", "server commit"])
         .assert()
         .success();
     jj_cmd(&ws, &xdg)
-        .args(["bookmark", "create", "cc-main", "-r", "@"])
+        .args(["bookmark", "create", "server-main", "-r", "@"])
         .assert()
         .success();
-    let cc_commit = String::from_utf8(
+    let server_commit = String::from_utf8(
         jj_cmd(&ws, &xdg)
             .args(["log", "--no-graph", "-r", "@", "-T", "commit_id"])
             .assert()
@@ -1216,7 +1226,7 @@ async fn test_import_git_into_existing_repo_preserves_unrelated_commits_and_prun
 
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -1230,8 +1240,8 @@ async fn test_import_git_into_existing_repo_preserves_unrelated_commits_and_prun
 
     let view1 = read_head_view(server.url(), "repo-existing").await;
     let heads1: HashSet<String> = view1.head_ids.iter().map(hex::encode).collect();
-    assert_eq!(heads1, HashSet::from([cc_commit.clone(), g2.clone()]));
-    assert!(view1.local_bookmarks.contains_key("cc-main"));
+    assert_eq!(heads1, HashSet::from([server_commit.clone(), g2.clone()]));
+    assert!(view1.local_bookmarks.contains_key("server-main"));
     assert!(view1.local_bookmarks.contains_key("git-old"));
     assert!(view1.local_bookmarks.contains_key("git-main"));
 
@@ -1243,7 +1253,7 @@ async fn test_import_git_into_existing_repo_preserves_unrelated_commits_and_prun
 
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -1257,15 +1267,15 @@ async fn test_import_git_into_existing_repo_preserves_unrelated_commits_and_prun
 
     let view2 = read_head_view(server.url(), "repo-existing").await;
     let heads2: HashSet<String> = view2.head_ids.iter().map(hex::encode).collect();
-    assert_eq!(heads2, HashSet::from([cc_commit.clone(), g3.clone()]));
+    assert_eq!(heads2, HashSet::from([server_commit.clone(), g3.clone()]));
 
-    // Author a Commit Cloud commit on top of `g3`, then re-import the older Git tip `g3`:
-    // `g3` must NOT be re-added to `view.head_ids` because it is now an ancestor of `cc_on_g3`.
+    // Author a JJ Server commit on top of `g3`, then re-import the older Git tip `g3`:
+    // `g3` must NOT be re-added to `view.head_ids` because it is now an ancestor of `server_on_g3`.
     jj_cmd(&ws, &xdg)
-        .args(["new", "git-main", "-m", "cloud child of g3"])
+        .args(["new", "git-main", "-m", "server child of g3"])
         .assert()
         .success();
-    let cc_on_g3 = String::from_utf8(
+    let server_on_g3 = String::from_utf8(
         jj_cmd(&ws, &xdg)
             .args(["log", "--no-graph", "-r", "@", "-T", "commit_id"])
             .assert()
@@ -1280,7 +1290,7 @@ async fn test_import_git_into_existing_repo_preserves_unrelated_commits_and_prun
 
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -1294,7 +1304,7 @@ async fn test_import_git_into_existing_repo_preserves_unrelated_commits_and_prun
 
     let view3 = read_head_view(server.url(), "repo-existing").await;
     let heads3: HashSet<String> = view3.head_ids.iter().map(hex::encode).collect();
-    assert_eq!(heads3, HashSet::from([cc_commit, cc_on_g3]));
+    assert_eq!(heads3, HashSet::from([server_commit, server_on_g3]));
     assert!(
         !heads3.contains(&g3),
         "ancestor g3 must not be re-added as a head"
@@ -1353,7 +1363,7 @@ async fn test_import_and_export_preserve_non_utc_timezones_and_change_id_header(
 
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -1368,10 +1378,10 @@ async fn test_import_and_export_preserve_non_utc_timezones_and_change_id_header(
 
     let server_url = server.url().to_string();
     let commit_bytes = hex::decode(&commit_hex).unwrap();
-    let stored = cc_lib::util::run_on_tokio(async move {
-        let mut client = cc_lib::util::connect_backend_client(server_url).await?;
+    let stored = jj_server_lib::util::run_on_tokio(async move {
+        let mut client = jj_server_lib::util::connect_backend_client(server_url).await?;
         let resp = client
-            .read_commit(cc_common::backend::ReadCommitRequest {
+            .read_commit(jj_server_common::backend::ReadCommitRequest {
                 project_id: "repo-tz".to_string(),
                 commit_id: commit_bytes,
             })
@@ -1408,7 +1418,7 @@ async fn test_import_and_export_preserve_non_utc_timezones_and_change_id_header(
     let dst_git = dir.path().join("exported_tz.git");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--server",
             server.url(),
@@ -1523,10 +1533,10 @@ async fn test_roundtrip_conflicted_jj_commit_with_synthetic_tree_passes_fsck_and
         "expected synthetic `.jjconflict` tree {git_tree_header} distinct from jj:trees {jj_tree_tokens:?}"
     );
 
-    // Import into Commit Cloud and verify `root_tree_id` + `raw_git_commit`.
+    // Import into JJ Server and verify `root_tree_id` + `raw_git_commit`.
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -1541,10 +1551,10 @@ async fn test_roundtrip_conflicted_jj_commit_with_synthetic_tree_passes_fsck_and
 
     let server_url = server.url().to_string();
     let conflicted_bytes = hex::decode(&conflicted_commit).unwrap();
-    let stored = cc_lib::util::run_on_tokio(async move {
-        let mut client = cc_lib::util::connect_backend_client(server_url).await?;
+    let stored = jj_server_lib::util::run_on_tokio(async move {
+        let mut client = jj_server_lib::util::connect_backend_client(server_url).await?;
         let resp = client
-            .read_commit(cc_common::backend::ReadCommitRequest {
+            .read_commit(jj_server_common::backend::ReadCommitRequest {
                 project_id: "repo-conflict".to_string(),
                 commit_id: conflicted_bytes,
             })
@@ -1563,8 +1573,8 @@ async fn test_roundtrip_conflicted_jj_commit_with_synthetic_tree_passes_fsck_and
     let base_bytes = hex::decode(&base_id).unwrap();
     let left_bytes = hex::decode(&left_id).unwrap();
     let right_bytes = hex::decode(&right_id).unwrap();
-    cc_lib::util::run_on_tokio(async move {
-        let mut op_client = cc_lib::util::connect_op_store_client(server_url).await?;
+    jj_server_lib::util::run_on_tokio(async move {
+        let mut op_client = jj_server_lib::util::connect_op_store_client(server_url).await?;
         let op_head = op_client
             .reconcile_op_heads(ReconcileOpHeadsRequest {
                 repo_id: "repo-conflict".to_string(),
@@ -1592,28 +1602,28 @@ async fn test_roundtrip_conflicted_jj_commit_with_synthetic_tree_passes_fsck_and
             .unwrap();
         view.local_bookmarks.insert(
             "diverge".to_string(),
-            cc_common::op_store::RefTarget {
-                removes: vec![cc_common::op_store::RefTargetTerm {
+            jj_server_common::op_store::RefTarget {
+                removes: vec![jj_server_common::op_store::RefTargetTerm {
                     commit_id: base_bytes,
                 }],
                 adds: vec![
-                    cc_common::op_store::RefTargetTerm {
+                    jj_server_common::op_store::RefTargetTerm {
                         commit_id: left_bytes,
                     },
-                    cc_common::op_store::RefTargetTerm {
+                    jj_server_common::op_store::RefTargetTerm {
                         commit_id: right_bytes,
                     },
                 ],
             },
         );
         op_client
-            .publish_operation(cc_common::op_store::PublishOperationRequest {
+            .publish_operation(jj_server_common::op_store::PublishOperationRequest {
                 repo_id: "repo-conflict".to_string(),
                 view: Some(view),
-                operation: Some(cc_common::op_store::Operation {
+                operation: Some(jj_server_common::op_store::Operation {
                     view_id: Vec::new(),
                     parents: vec![op_head.clone()],
-                    metadata: Some(cc_common::op_store::OperationMetadata {
+                    metadata: Some(jj_server_common::op_store::OperationMetadata {
                         description: "add conflicted bookmark".to_string(),
                         ..Default::default()
                     }),
@@ -1634,7 +1644,7 @@ async fn test_roundtrip_conflicted_jj_commit_with_synthetic_tree_passes_fsck_and
     let export_stderr = String::from_utf8(
         jj_cmd(dir.path(), &xdg)
             .args([
-                "cc",
+                "server",
                 "export-git",
                 "--server",
                 server.url(),
@@ -1691,7 +1701,7 @@ async fn test_import_git_reftable_relative_git_dir_and_linked_worktree() {
     // Import using a relative `--git-dir` path (`reftable_rel`) from its parent directory.
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -1729,7 +1739,7 @@ async fn test_import_git_reftable_relative_git_dir_and_linked_worktree() {
 
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -1763,7 +1773,7 @@ async fn test_export_git_does_not_synthesize_main_when_only_bookmark_is_conflict
     let ws = dir.path().join("ws_conflicted_main");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -1834,8 +1844,8 @@ async fn test_export_git_does_not_synthesize_main_when_only_bookmark_is_conflict
     let base_bytes = hex::decode(&base_id).unwrap();
     let left_bytes = hex::decode(&left_id).unwrap();
     let right_bytes = hex::decode(&right_id).unwrap();
-    cc_lib::util::run_on_tokio(async move {
-        let mut op_client = cc_lib::util::connect_op_store_client(server_url).await?;
+    jj_server_lib::util::run_on_tokio(async move {
+        let mut op_client = jj_server_lib::util::connect_op_store_client(server_url).await?;
         let op_head = op_client
             .reconcile_op_heads(ReconcileOpHeadsRequest {
                 repo_id: "repo-conflicted-main".to_string(),
@@ -1864,28 +1874,28 @@ async fn test_export_git_does_not_synthesize_main_when_only_bookmark_is_conflict
         view.local_bookmarks.clear();
         view.local_bookmarks.insert(
             "main".to_string(),
-            cc_common::op_store::RefTarget {
-                removes: vec![cc_common::op_store::RefTargetTerm {
+            jj_server_common::op_store::RefTarget {
+                removes: vec![jj_server_common::op_store::RefTargetTerm {
                     commit_id: base_bytes,
                 }],
                 adds: vec![
-                    cc_common::op_store::RefTargetTerm {
+                    jj_server_common::op_store::RefTargetTerm {
                         commit_id: left_bytes,
                     },
-                    cc_common::op_store::RefTargetTerm {
+                    jj_server_common::op_store::RefTargetTerm {
                         commit_id: right_bytes,
                     },
                 ],
             },
         );
         op_client
-            .publish_operation(cc_common::op_store::PublishOperationRequest {
+            .publish_operation(jj_server_common::op_store::PublishOperationRequest {
                 repo_id: "repo-conflicted-main".to_string(),
                 view: Some(view),
-                operation: Some(cc_common::op_store::Operation {
+                operation: Some(jj_server_common::op_store::Operation {
                     view_id: Vec::new(),
                     parents: vec![op_head.clone()],
-                    metadata: Some(cc_common::op_store::OperationMetadata {
+                    metadata: Some(jj_server_common::op_store::OperationMetadata {
                         description: "add conflicted main bookmark".to_string(),
                         ..Default::default()
                     }),
@@ -1904,7 +1914,7 @@ async fn test_export_git_does_not_synthesize_main_when_only_bookmark_is_conflict
     let export_stderr = String::from_utf8(
         jj_cmd(&ws, &xdg)
             .args([
-                "cc",
+                "server",
                 "export-git",
                 "--bare",
                 "--git-dir",
@@ -1942,7 +1952,7 @@ async fn test_import_git_concurrent_workspace_op_reconciles_automatically() {
     let ws = dir.path().join("ws_race");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -1955,11 +1965,11 @@ async fn test_import_git_concurrent_workspace_op_reconciles_automatically() {
         .success();
     fs::write(ws.join("base.txt"), "base\n").unwrap();
     jj_cmd(&ws, &xdg)
-        .args(["describe", "-m", "initial cloud commit"])
+        .args(["describe", "-m", "initial server commit"])
         .assert()
         .success();
     jj_cmd(&ws, &xdg)
-        .args(["bookmark", "create", "cc-main", "-r", "@"])
+        .args(["bookmark", "create", "server-main", "-r", "@"])
         .assert()
         .success();
     let base_commit_hex = String::from_utf8(
@@ -1977,10 +1987,10 @@ async fn test_import_git_concurrent_workspace_op_reconciles_automatically() {
 
     // Snapshot the pre-import op head (`op0`) and view (`view0`).
     let server_url = server.url().to_string();
-    let (op0, view0) = cc_lib::util::run_on_tokio(async move {
-        let mut op_client = cc_lib::util::connect_op_store_client(server_url).await?;
+    let (op0, view0) = jj_server_lib::util::run_on_tokio(async move {
+        let mut op_client = jj_server_lib::util::connect_op_store_client(server_url).await?;
         let heads = op_client
-            .get_op_heads(cc_common::op_store::GetOpHeadsRequest {
+            .get_op_heads(jj_server_common::op_store::GetOpHeadsRequest {
                 repo_id: "repo-race".to_string(),
             })
             .await?
@@ -2022,7 +2032,7 @@ async fn test_import_git_concurrent_workspace_op_reconciles_automatically() {
 
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -2038,12 +2048,13 @@ async fn test_import_git_concurrent_workspace_op_reconciles_automatically() {
     // verify `ReconcileOpHeads` merges both branches automatically.
     let server_url = server.url().to_string();
     let base_commit_bytes = hex::decode(&base_commit_hex).unwrap();
-    let (reconciled_resp, ws_commit_hex) = cc_lib::util::run_on_tokio(async move {
-        let mut backend_client = cc_lib::util::connect_backend_client(server_url.clone()).await?;
-        let mut op_client = cc_lib::util::connect_op_store_client(server_url).await?;
+    let (reconciled_resp, ws_commit_hex) = jj_server_lib::util::run_on_tokio(async move {
+        let mut backend_client =
+            jj_server_lib::util::connect_backend_client(server_url.clone()).await?;
+        let mut op_client = jj_server_lib::util::connect_op_store_client(server_url).await?;
 
         let after_import_heads = op_client
-            .get_op_heads(cc_common::op_store::GetOpHeadsRequest {
+            .get_op_heads(jj_server_common::op_store::GetOpHeadsRequest {
                 repo_id: "repo-race".to_string(),
             })
             .await?
@@ -2065,26 +2076,26 @@ async fn test_import_git_concurrent_workspace_op_reconciles_automatically() {
         );
 
         let ws_commit_id = backend_client
-            .write_commit(cc_common::backend::WriteCommitRequest {
+            .write_commit(jj_server_common::backend::WriteCommitRequest {
                 project_id: "repo-race".to_string(),
-                commit: Some(cc_common::backend::Commit {
+                commit: Some(jj_server_common::backend::Commit {
                     commit_id: Vec::new(),
-                    change_id: vec![0x42; cc_common::CHANGE_ID_LENGTH],
+                    change_id: vec![0x42; jj_server_common::CHANGE_ID_LENGTH],
                     parent_commit_ids: vec![base_commit_bytes.clone()],
-                    root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                    root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
                     description: "concurrent workspace commit\n".to_string(),
-                    author: Some(cc_common::backend::Signature {
-                        name: "Cloud Developer".to_string(),
+                    author: Some(jj_server_common::backend::Signature {
+                        name: "Server Developer".to_string(),
                         email: "dev@example.com".to_string(),
-                        timestamp: Some(cc_common::backend::Timestamp {
+                        timestamp: Some(jj_server_common::backend::Timestamp {
                             millis_since_epoch: 1_730_000_200_000,
                             tz_offset: 0,
                         }),
                     }),
-                    committer: Some(cc_common::backend::Signature {
-                        name: "Cloud Developer".to_string(),
+                    committer: Some(jj_server_common::backend::Signature {
+                        name: "Server Developer".to_string(),
                         email: "dev@example.com".to_string(),
-                        timestamp: Some(cc_common::backend::Timestamp {
+                        timestamp: Some(jj_server_common::backend::Timestamp {
                             millis_since_epoch: 1_730_000_200_000,
                             tz_offset: 0,
                         }),
@@ -2105,9 +2116,9 @@ async fn test_import_git_concurrent_workspace_op_reconciles_automatically() {
         view_ws.head_ids.push(ws_commit_id.clone());
         view_ws.local_bookmarks.insert(
             "ws-branch".to_string(),
-            cc_common::op_store::RefTarget {
+            jj_server_common::op_store::RefTarget {
                 removes: Vec::new(),
-                adds: vec![cc_common::op_store::RefTargetTerm {
+                adds: vec![jj_server_common::op_store::RefTargetTerm {
                     commit_id: ws_commit_id.clone(),
                 }],
             },
@@ -2117,18 +2128,18 @@ async fn test_import_git_concurrent_workspace_op_reconciles_automatically() {
             .insert("other-ws".to_string(), ws_commit_id.clone());
 
         let pub_resp = op_client
-            .publish_operation(cc_common::op_store::PublishOperationRequest {
+            .publish_operation(jj_server_common::op_store::PublishOperationRequest {
                 repo_id: "repo-race".to_string(),
                 view: Some(view_ws),
-                operation: Some(cc_common::op_store::Operation {
+                operation: Some(jj_server_common::op_store::Operation {
                     view_id: Vec::new(),
                     parents: vec![op0.clone()],
-                    metadata: Some(cc_common::op_store::OperationMetadata {
+                    metadata: Some(jj_server_common::op_store::OperationMetadata {
                         description: "concurrent workspace op".to_string(),
                         workspace_name: Some("other-ws".to_string()),
                         ..Default::default()
                     }),
-                    commit_predecessors: vec![cc_common::op_store::CommitPredecessors {
+                    commit_predecessors: vec![jj_server_common::op_store::CommitPredecessors {
                         commit_id: ws_commit_id.clone(),
                         predecessor_ids: Vec::new(),
                     }],
@@ -2175,7 +2186,7 @@ async fn test_import_git_concurrent_workspace_op_reconciles_automatically() {
         ws_commit_hex
     );
     assert_eq!(
-        hex::encode(&merged_view.local_bookmarks["cc-main"].adds[0].commit_id),
+        hex::encode(&merged_view.local_bookmarks["server-main"].adds[0].commit_id),
         base_commit_hex
     );
 
@@ -2192,7 +2203,7 @@ async fn test_import_git_rejects_non_utf8_tree_filename_before_uploads() {
     let ws = dir.path().join("ws_utf8");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -2247,7 +2258,7 @@ async fn test_import_git_rejects_non_utf8_tree_filename_before_uploads() {
     let stderr = String::from_utf8(
         jj_cmd(dir.path(), &xdg)
             .args([
-                "cc",
+                "server",
                 "import-git",
                 "--server",
                 server.url(),
@@ -2274,10 +2285,10 @@ async fn test_import_git_rejects_non_utf8_tree_filename_before_uploads() {
 
     // Validation must run before issuing any upload RPCs, so the blob must not exist on the server.
     let server_url = server.url().to_string();
-    let blob_status = cc_lib::util::run_on_tokio(async move {
-        let mut client = cc_lib::util::connect_backend_client(server_url).await?;
+    let blob_status = jj_server_lib::util::run_on_tokio(async move {
+        let mut client = jj_server_lib::util::connect_backend_client(server_url).await?;
         let res = client
-            .read_file(cc_common::backend::ReadFileRequest {
+            .read_file(jj_server_common::backend::ReadFileRequest {
                 project_id: "repo-non-utf8".to_string(),
                 file_id: blob_bytes,
                 offset: 0,
@@ -2320,7 +2331,7 @@ async fn test_cli_rejects_blank_ids_and_export_verifies_project_binding() {
         let import_stderr = String::from_utf8(
             jj_cmd(dir.path(), &xdg)
                 .args([
-                    "cc",
+                    "server",
                     "import-git",
                     "--server",
                     server.url(),
@@ -2344,7 +2355,7 @@ async fn test_cli_rejects_blank_ids_and_export_verifies_project_binding() {
 
         let unused_git = dir.path().join("unused.git");
         let mut export_args = vec![
-            "cc",
+            "server",
             "export-git",
             "--server",
             server.url(),
@@ -2375,7 +2386,7 @@ async fn test_cli_rejects_blank_ids_and_export_verifies_project_binding() {
 
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -2396,7 +2407,7 @@ async fn test_cli_rejects_blank_ids_and_export_verifies_project_binding() {
     let mismatch_stderr = String::from_utf8(
         jj_cmd(dir.path(), &xdg)
             .args([
-                "cc",
+                "server",
                 "export-git",
                 "--server",
                 server.url(),
@@ -2428,7 +2439,7 @@ async fn test_cli_rejects_blank_ids_and_export_verifies_project_binding() {
     let good_dst = dir.path().join("good_proj_export.git");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--server",
             server.url(),
@@ -2444,13 +2455,13 @@ async fn test_cli_rejects_blank_ids_and_export_verifies_project_binding() {
         .success();
     run_git_bare(&good_dst, &["fsck", "--full"]);
 
-    // Inside a cloned workspace configured with `project_id`, `jj cc export-git` (without an
+    // Inside a cloned workspace configured with `project_id`, `jj server export-git` (without an
     // explicit `--project-id` flag) must NOT call `RegisterRepository` via the workspace config
     // fallback and must instead let the server resolve `repo-proj-a`'s bound project read-only.
     let ws = dir.path().join("ws_proj_export");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             server.url(),
@@ -2470,7 +2481,7 @@ async fn test_cli_rejects_blank_ids_and_export_verifies_project_binding() {
     let ws_dst = dir.path().join("ws_export.git");
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -2487,7 +2498,7 @@ async fn test_cli_rejects_blank_ids_and_export_verifies_project_binding() {
     let ws_ro_dst = dir.path().join("ws_ro_export.git");
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -2508,7 +2519,7 @@ async fn test_export_git_non_bare_checks_out_worktree_and_refuses_checked_out_br
     let ws = dir.path().join("ws_nonbare");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -2543,11 +2554,11 @@ async fn test_export_git_non_bare_checks_out_worktree_and_refuses_checked_out_br
     .trim()
     .to_string();
 
-    // Default non-bare `jj cc export-git` materializes the checked-out worktree and clean index.
+    // Default non-bare `jj server export-git` materializes the checked-out worktree and clean index.
     let dst_nonbare = dir.path().join("exported_nonbare");
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--git-dir",
             dst_nonbare.to_str().unwrap(),
@@ -2575,7 +2586,7 @@ async fn test_export_git_non_bare_checks_out_worktree_and_refuses_checked_out_br
         "# Exported\n"
     );
 
-    // Advance `main` in Commit Cloud and try to re-export into the existing non-bare repo while
+    // Advance `main` in JJ Server and try to re-export into the existing non-bare repo while
     // `main` is checked out: must fail without modifying `main` or desynchronizing the worktree.
     jj_cmd(&ws, &xdg)
         .args(["new", "-m", "v2"])
@@ -2602,7 +2613,7 @@ async fn test_export_git_non_bare_checks_out_worktree_and_refuses_checked_out_br
     let refuse_stderr = String::from_utf8(
         jj_cmd(&ws, &xdg)
             .args([
-                "cc",
+                "server",
                 "export-git",
                 "--git-dir",
                 dst_nonbare.to_str().unwrap(),
@@ -2629,7 +2640,7 @@ async fn test_export_git_non_bare_checks_out_worktree_and_refuses_checked_out_br
     run_git(&dst_nonbare, &["checkout", "--detach", "HEAD"]);
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--git-dir",
             dst_nonbare.to_str().unwrap(),
@@ -2651,7 +2662,7 @@ async fn test_import_git_rejects_commit_with_missing_timestamp() {
     let ws = dir.path().join("ws_bad_ts");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -2718,7 +2729,7 @@ async fn test_import_git_rejects_commit_with_missing_timestamp() {
     let stderr = String::from_utf8(
         jj_cmd(dir.path(), &xdg)
             .args([
-                "cc",
+                "server",
                 "import-git",
                 "--git-dir",
                 src_git.to_str().unwrap(),
@@ -2831,7 +2842,7 @@ async fn test_roundtrip_gpg_and_ssh_signed_commits_preserve_signature_and_sha1()
 
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -2848,10 +2859,10 @@ async fn test_roundtrip_gpg_and_ssh_signed_commits_preserve_signature_and_sha1()
     let server_url = server.url().to_string();
     let pgp_bytes = hex::decode(&pgp_commit).unwrap();
     let ssh_bytes = hex::decode(&ssh_commit).unwrap();
-    let (stored_pgp, stored_ssh) = cc_lib::util::run_on_tokio(async move {
-        let mut client = cc_lib::util::connect_backend_client(server_url).await?;
+    let (stored_pgp, stored_ssh) = jj_server_lib::util::run_on_tokio(async move {
+        let mut client = jj_server_lib::util::connect_backend_client(server_url).await?;
         let pgp = client
-            .read_commit(cc_common::backend::ReadCommitRequest {
+            .read_commit(jj_server_common::backend::ReadCommitRequest {
                 project_id: "repo-signed".to_string(),
                 commit_id: pgp_bytes,
             })
@@ -2860,7 +2871,7 @@ async fn test_roundtrip_gpg_and_ssh_signed_commits_preserve_signature_and_sha1()
             .commit
             .unwrap();
         let ssh = client
-            .read_commit(cc_common::backend::ReadCommitRequest {
+            .read_commit(jj_server_common::backend::ReadCommitRequest {
                 project_id: "repo-signed".to_string(),
                 commit_id: ssh_bytes,
             })
@@ -2885,7 +2896,7 @@ async fn test_roundtrip_gpg_and_ssh_signed_commits_preserve_signature_and_sha1()
     let dst_git = dir.path().join("exported_signed.git");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--server",
             server.url(),
@@ -2912,17 +2923,17 @@ async fn test_roundtrip_gpg_and_ssh_signed_commits_preserve_signature_and_sha1()
 }
 
 #[tokio::test]
-async fn test_roundtrip_natively_authored_conflicted_commit_cloud_commit() {
+async fn test_roundtrip_natively_authored_conflicted_jj_server_commit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let xdg = dir.path().join("xdg");
     fs::create_dir_all(&xdg).unwrap();
     let server = testutils::spawn_server().await;
 
-    // Author a 3-way conflicted merge commit natively in Commit Cloud (empty `raw_git_commit`).
+    // Author a 3-way conflicted merge commit natively in JJ Server (empty `raw_git_commit`).
     let ws = dir.path().join("ws_native_conflict");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -2989,7 +3000,7 @@ async fn test_roundtrip_natively_authored_conflicted_commit_cloud_commit() {
     .to_string();
 
     jj_cmd(&ws, &xdg)
-        .args(["new", &left_id, &right_id, "-m", "native cloud conflict"])
+        .args(["new", &left_id, &right_id, "-m", "native server conflict"])
         .assert()
         .success();
     jj_cmd(&ws, &xdg)
@@ -3011,10 +3022,10 @@ async fn test_roundtrip_natively_authored_conflicted_commit_cloud_commit() {
 
     let server_url = server.url().to_string();
     let conflict_bytes = hex::decode(&native_conflict_id).unwrap();
-    let stored = cc_lib::util::run_on_tokio(async move {
-        let mut client = cc_lib::util::connect_backend_client(server_url).await?;
+    let stored = jj_server_lib::util::run_on_tokio(async move {
+        let mut client = jj_server_lib::util::connect_backend_client(server_url).await?;
         let resp = client
-            .read_commit(cc_common::backend::ReadCommitRequest {
+            .read_commit(jj_server_common::backend::ReadCommitRequest {
                 project_id: "repo-native-conflict".to_string(),
                 commit_id: conflict_bytes,
             })
@@ -3026,7 +3037,7 @@ async fn test_roundtrip_natively_authored_conflicted_commit_cloud_commit() {
     .unwrap();
     assert!(
         stored.raw_git_commit.is_empty(),
-        "natively authored Commit Cloud commit should not have raw_git_commit"
+        "natively authored JJ Server commit should not have raw_git_commit"
     );
     assert_eq!(stored.root_tree_id.len(), 3);
     assert_eq!(stored.conflict_labels.len(), 3);
@@ -3041,7 +3052,7 @@ async fn test_roundtrip_natively_authored_conflicted_commit_cloud_commit() {
     let dst_git = dir.path().join("exported_native_conflict.git");
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -3071,11 +3082,11 @@ async fn test_roundtrip_natively_authored_conflicted_commit_cloud_commit() {
         "expected jj:conflict-labels header in exported commit:\n{exported_raw}"
     );
 
-    // Round-trip back into a second Commit Cloud repository and verify exact commit ID,
+    // Round-trip back into a second JJ Server repository and verify exact commit ID,
     // 3-term `root_tree_id`, `conflict_labels`, and materialized conflict markers on clone.
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -3090,10 +3101,10 @@ async fn test_roundtrip_natively_authored_conflicted_commit_cloud_commit() {
 
     let server_url = server.url().to_string();
     let conflict_bytes = hex::decode(&native_conflict_id).unwrap();
-    let reimported = cc_lib::util::run_on_tokio(async move {
-        let mut client = cc_lib::util::connect_backend_client(server_url).await?;
+    let reimported = jj_server_lib::util::run_on_tokio(async move {
+        let mut client = jj_server_lib::util::connect_backend_client(server_url).await?;
         let resp = client
-            .read_commit(cc_common::backend::ReadCommitRequest {
+            .read_commit(jj_server_common::backend::ReadCommitRequest {
                 project_id: "repo-native-conflict-rt".to_string(),
                 commit_id: conflict_bytes,
             })
@@ -3110,7 +3121,7 @@ async fn test_roundtrip_natively_authored_conflicted_commit_cloud_commit() {
     let ws_rt = dir.path().join("ws_native_conflict_rt");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             server.url(),
@@ -3160,7 +3171,7 @@ async fn test_export_git_non_bare_refuses_existing_non_empty_non_git_dir() {
     let ws = dir.path().join("ws_nonempty_guard");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -3171,9 +3182,14 @@ async fn test_export_git_non_bare_refuses_existing_non_empty_non_git_dir() {
         ])
         .assert()
         .success();
-    fs::write(ws.join("important.txt"), "from cloud\n").unwrap();
+    fs::write(
+        ws.join("important.txt"),
+        "from server
+",
+    )
+    .unwrap();
     jj_cmd(&ws, &xdg)
-        .args(["describe", "-m", "cloud commit"])
+        .args(["describe", "-m", "server commit"])
         .assert()
         .success();
     jj_cmd(&ws, &xdg)
@@ -3191,7 +3207,7 @@ async fn test_export_git_non_bare_refuses_existing_non_empty_non_git_dir() {
     let stderr = String::from_utf8(
         jj_cmd(&ws, &xdg)
             .args([
-                "cc",
+                "server",
                 "export-git",
                 "--git-dir",
                 existing_dir.to_str().unwrap(),
@@ -3225,7 +3241,7 @@ async fn test_export_git_non_bare_refuses_existing_non_empty_non_git_dir() {
     fs::write(&existing_file, "file contents\n").unwrap();
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--git-dir",
             existing_file.to_str().unwrap(),
@@ -3241,12 +3257,18 @@ async fn test_export_git_non_bare_refuses_existing_non_empty_non_git_dir() {
     let empty_dir = dir.path().join("empty_dst");
     fs::create_dir_all(&empty_dir).unwrap();
     jj_cmd(&ws, &xdg)
-        .args(["cc", "export-git", "--git-dir", empty_dir.to_str().unwrap()])
+        .args([
+            "server",
+            "export-git",
+            "--git-dir",
+            empty_dir.to_str().unwrap(),
+        ])
         .assert()
         .success();
     assert_eq!(
         fs::read_to_string(empty_dir.join("important.txt")).unwrap(),
-        "from cloud\n"
+        "from server
+"
     );
     assert_eq!(run_git(&empty_dir, &["status", "--porcelain"]), "");
 }
@@ -3261,7 +3283,7 @@ async fn test_export_git_non_bare_scrubs_ambient_git_env_vars() {
     let ws = dir.path().join("ws_env_scrub");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -3274,7 +3296,7 @@ async fn test_export_git_non_bare_scrubs_ambient_git_env_vars() {
         .success();
     fs::write(ws.join("exported.txt"), "exported payload\n").unwrap();
     jj_cmd(&ws, &xdg)
-        .args(["describe", "-m", "cloud commit for env test"])
+        .args(["describe", "-m", "server commit for env test"])
         .assert()
         .success();
     jj_cmd(&ws, &xdg)
@@ -3309,7 +3331,7 @@ async fn test_export_git_non_bare_scrubs_ambient_git_env_vars() {
     fs::write(sibling.join("untracked.txt"), "untracked sibling note\n").unwrap();
     let sibling_status_before = run_git(&sibling, &["status", "--porcelain"]);
 
-    // Run non-bare `jj cc export-git` with ambient GIT_* env vars pointing at the dirty sibling
+    // Run non-bare `jj server export-git` with ambient GIT_* env vars pointing at the dirty sibling
     // plus an ambient `GIT_NAMESPACE` and `GIT_CONFIG_COUNT` override.
     let dst = dir.path().join("clean_export_dst");
     jj_cmd(&ws, &xdg)
@@ -3320,7 +3342,7 @@ async fn test_export_git_non_bare_scrubs_ambient_git_env_vars() {
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "init.defaultBranch")
         .env("GIT_CONFIG_VALUE_0", "poisoned")
-        .args(["cc", "export-git", "--git-dir", dst.to_str().unwrap()])
+        .args(["server", "export-git", "--git-dir", dst.to_str().unwrap()])
         .assert()
         .success();
 
@@ -3364,7 +3386,7 @@ async fn test_export_git_non_bare_scrubs_ambient_git_env_vars() {
         .env("GIT_INDEX_FILE", sibling.join(".git/index"))
         .env("GIT_NAMESPACE", "ambient-ns")
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -3421,13 +3443,13 @@ async fn test_reimport_git_merges_local_bookmarks_without_rewinding_or_clobberin
     let server = testutils::spawn_sqlite_server(&dir.path().join("reimport_bookmarks.db")).await;
 
     // Seed a Git repo with 4 branches all starting at `base`:
-    // - `cc-ahead`: will advance in Commit Cloud while Git stays at `base`
-    // - `git-ff`: will fast-forward in Git while Commit Cloud stays at `base`
+    // - `server-ahead`: will advance in JJ Server while Git stays at `base`
+    // - `git-ff`: will fast-forward in Git while JJ Server stays at `base`
     // - `diverged`: will advance on both sides independently
-    // - `already-conflicted`: will already be conflicted in Commit Cloud before re-import
+    // - `already-conflicted`: will already be conflicted in JJ Server before re-import
     let src_git = dir.path().join("src_git");
     fs::create_dir_all(&src_git).unwrap();
-    run_git(&src_git, &["init", "-b", "cc-ahead"]);
+    run_git(&src_git, &["init", "-b", "server-ahead"]);
     fs::write(src_git.join("base.txt"), "base\n").unwrap();
     run_git(&src_git, &["add", "."]);
     run_git(&src_git, &["commit", "-m", "base"]);
@@ -3438,7 +3460,7 @@ async fn test_reimport_git_merges_local_bookmarks_without_rewinding_or_clobberin
 
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -3451,35 +3473,40 @@ async fn test_reimport_git_merges_local_bookmarks_without_rewinding_or_clobberin
         .assert()
         .success();
 
-    // Clone into Commit Cloud, advance `cc-ahead` and `diverged`, and create two diverged
+    // Clone into JJ Server, advance `server-ahead` and `diverged`, and create two diverged
     // commits so `already-conflicted` is a conflicted bookmark in the View.
-    let ws = dir.path().join("cc_ws");
+    let ws = dir.path().join("server_ws");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             server.url(),
             "-r",
-            "cc-ahead",
+            "server-ahead",
             "repo-reimport-bm",
             ws.to_str().unwrap(),
         ])
         .assert()
         .success();
 
-    fs::write(ws.join("cc_ahead.txt"), "cloud ahead\n").unwrap();
+    fs::write(
+        ws.join("server_ahead.txt"),
+        "server ahead
+",
+    )
+    .unwrap();
     jj_cmd(&ws, &xdg)
-        .args(["describe", "-m", "cloud ahead commit"])
+        .args(["describe", "-m", "server ahead commit"])
         .assert()
         .success();
     jj_cmd(&ws, &xdg)
-        .args(["bookmark", "set", "cc-ahead", "-r", "@"])
+        .args(["bookmark", "set", "server-ahead", "-r", "@"])
         .assert()
         .success();
-    let cc_ahead_hex = String::from_utf8(
+    let server_ahead_hex = String::from_utf8(
         jj_cmd(&ws, &xdg)
-            .args(["log", "--no-graph", "-r", "cc-ahead", "-T", "commit_id"])
+            .args(["log", "--no-graph", "-r", "server-ahead", "-T", "commit_id"])
             .assert()
             .success()
             .get_output()
@@ -3491,15 +3518,20 @@ async fn test_reimport_git_merges_local_bookmarks_without_rewinding_or_clobberin
     .to_string();
 
     jj_cmd(&ws, &xdg)
-        .args(["new", "diverged", "-m", "cloud diverged commit"])
+        .args(["new", "diverged", "-m", "server diverged commit"])
         .assert()
         .success();
-    fs::write(ws.join("cc_div.txt"), "cloud side\n").unwrap();
+    fs::write(
+        ws.join("server_div.txt"),
+        "server side
+",
+    )
+    .unwrap();
     jj_cmd(&ws, &xdg)
         .args(["bookmark", "set", "diverged", "-r", "@"])
         .assert()
         .success();
-    let cc_div_hex = String::from_utf8(
+    let server_div_hex = String::from_utf8(
         jj_cmd(&ws, &xdg)
             .args(["log", "--no-graph", "-r", "diverged", "-T", "commit_id"])
             .assert()
@@ -3553,8 +3585,8 @@ async fn test_reimport_git_merges_local_bookmarks_without_rewinding_or_clobberin
         let base_bytes = hex::decode(&base_hex).unwrap();
         let conf1_bytes = hex::decode(&conf1_hex).unwrap();
         let conf2_bytes = hex::decode(&conf2_hex).unwrap();
-        cc_lib::util::run_on_tokio(async move {
-            let mut op_client = cc_lib::util::connect_op_store_client(server_url).await?;
+        jj_server_lib::util::run_on_tokio(async move {
+            let mut op_client = jj_server_lib::util::connect_op_store_client(server_url).await?;
             let head = op_client
                 .reconcile_op_heads(ReconcileOpHeadsRequest {
                     repo_id: "repo-reimport-bm".to_string(),
@@ -3582,28 +3614,28 @@ async fn test_reimport_git_merges_local_bookmarks_without_rewinding_or_clobberin
                 .unwrap();
             view.local_bookmarks.insert(
                 "already-conflicted".to_string(),
-                cc_common::op_store::RefTarget {
-                    removes: vec![cc_common::op_store::RefTargetTerm {
+                jj_server_common::op_store::RefTarget {
+                    removes: vec![jj_server_common::op_store::RefTargetTerm {
                         commit_id: base_bytes,
                     }],
                     adds: vec![
-                        cc_common::op_store::RefTargetTerm {
+                        jj_server_common::op_store::RefTargetTerm {
                             commit_id: conf1_bytes,
                         },
-                        cc_common::op_store::RefTargetTerm {
+                        jj_server_common::op_store::RefTargetTerm {
                             commit_id: conf2_bytes,
                         },
                     ],
                 },
             );
             op_client
-                .publish_operation(cc_common::op_store::PublishOperationRequest {
+                .publish_operation(jj_server_common::op_store::PublishOperationRequest {
                     repo_id: "repo-reimport-bm".to_string(),
                     view: Some(view),
-                    operation: Some(cc_common::op_store::Operation {
+                    operation: Some(jj_server_common::op_store::Operation {
                         view_id: Vec::new(),
                         parents: vec![head.clone()],
-                        metadata: Some(cc_common::op_store::OperationMetadata {
+                        metadata: Some(jj_server_common::op_store::OperationMetadata {
                             description: "seed conflicted bookmark".to_string(),
                             ..Default::default()
                         }),
@@ -3619,7 +3651,7 @@ async fn test_reimport_git_merges_local_bookmarks_without_rewinding_or_clobberin
         .unwrap();
     }
 
-    // Advance `git-ff` and `diverged` in the Git repo (while leaving `cc-ahead` and
+    // Advance `git-ff` and `diverged` in the Git repo (while leaving `server-ahead` and
     // `already-conflicted` at `base`).
     run_git(&src_git, &["checkout", "git-ff"]);
     fs::write(src_git.join("git_ff.txt"), "git fast forward\n").unwrap();
@@ -3635,7 +3667,7 @@ async fn test_reimport_git_merges_local_bookmarks_without_rewinding_or_clobberin
 
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -3649,11 +3681,11 @@ async fn test_reimport_git_merges_local_bookmarks_without_rewinding_or_clobberin
 
     let view = read_head_view(server.url(), "repo-reimport-bm").await;
 
-    // `cc-ahead` must remain at Commit Cloud's commit (NOT rewound to `base`).
-    let bm_ahead = &view.local_bookmarks["cc-ahead"];
+    // `server-ahead` must remain at JJ Server's commit (NOT rewound to `base`).
+    let bm_ahead = &view.local_bookmarks["server-ahead"];
     assert!(bm_ahead.removes.is_empty());
     assert_eq!(bm_ahead.adds.len(), 1);
-    assert_eq!(hex::encode(&bm_ahead.adds[0].commit_id), cc_ahead_hex);
+    assert_eq!(hex::encode(&bm_ahead.adds[0].commit_id), server_ahead_hex);
 
     // `git-ff` must fast-forward to Git's newer commit.
     let bm_ff = &view.local_bookmarks["git-ff"];
@@ -3661,14 +3693,14 @@ async fn test_reimport_git_merges_local_bookmarks_without_rewinding_or_clobberin
     assert_eq!(bm_ff.adds.len(), 1);
     assert_eq!(hex::encode(&bm_ff.adds[0].commit_id), git_ff_hex);
 
-    // `diverged` must be conflicted and preserve both Commit Cloud and Git tips.
+    // `diverged` must be conflicted and preserve both JJ Server and Git tips.
     let bm_div = &view.local_bookmarks["diverged"];
     let div_adds: HashSet<String> = bm_div
         .adds
         .iter()
         .map(|t| hex::encode(&t.commit_id))
         .collect();
-    assert_eq!(div_adds, HashSet::from([cc_div_hex, git_div_hex]));
+    assert_eq!(div_adds, HashSet::from([server_div_hex, git_div_hex]));
 
     // `already-conflicted` must remain conflicted without erasing prior sides.
     let bm_conf = &view.local_bookmarks["already-conflicted"];
@@ -3712,7 +3744,7 @@ async fn test_export_git_non_bare_cleans_up_new_destination_on_failure_and_retri
     let ws = dir.path().join("ws_export_rollback");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -3756,7 +3788,7 @@ async fn test_export_git_non_bare_cleans_up_new_destination_on_failure_and_retri
     let df_stderr = String::from_utf8(
         jj_cmd(&ws, &xdg)
             .args([
-                "cc",
+                "server",
                 "export-git",
                 "--git-dir",
                 nested_df_dst.to_str().unwrap(),
@@ -3781,7 +3813,7 @@ async fn test_export_git_non_bare_cleans_up_new_destination_on_failure_and_retri
     fs::create_dir_all(&empty_df_dst).unwrap();
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--git-dir",
             empty_df_dst.to_str().unwrap(),
@@ -3801,7 +3833,7 @@ async fn test_export_git_non_bare_cleans_up_new_destination_on_failure_and_retri
         .success();
     for dst in [&nested_df_dst, &empty_df_dst] {
         jj_cmd(&ws, &xdg)
-            .args(["cc", "export-git", "--git-dir", dst.to_str().unwrap()])
+            .args(["server", "export-git", "--git-dir", dst.to_str().unwrap()])
             .assert()
             .success();
         run_git(dst, &["fsck", "--full"]);
@@ -3825,7 +3857,7 @@ async fn test_export_git_non_bare_cleans_up_new_destination_on_failure_and_retri
         jj_cmd(&ws, &xdg)
             .env("PATH", &empty_bin)
             .args([
-                "cc",
+                "server",
                 "export-git",
                 "--git-dir",
                 nested_post_dst.to_str().unwrap(),
@@ -3851,7 +3883,7 @@ async fn test_export_git_non_bare_cleans_up_new_destination_on_failure_and_retri
     jj_cmd(&ws, &xdg)
         .env("PATH", &empty_bin)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--git-dir",
             empty_post_dst.to_str().unwrap(),
@@ -3878,7 +3910,7 @@ async fn test_export_git_non_bare_cleans_up_new_destination_on_failure_and_retri
     let existing_head = run_git(&existing_git, &["rev-parse", "HEAD"]);
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--git-dir",
             existing_git.to_str().unwrap(),
@@ -3897,7 +3929,7 @@ async fn test_export_git_non_bare_cleans_up_new_destination_on_failure_and_retri
     // Retrying both rolled-back destinations with a working `PATH` must succeed.
     for dst in [&nested_post_dst, &empty_post_dst] {
         jj_cmd(&ws, &xdg)
-            .args(["cc", "export-git", "--git-dir", dst.to_str().unwrap()])
+            .args(["server", "export-git", "--git-dir", dst.to_str().unwrap()])
             .assert()
             .success();
         run_git(dst, &["fsck", "--full"]);
@@ -3920,7 +3952,7 @@ async fn test_export_git_isolates_global_gitconfig_hooks_and_rejects_missing_dot
     let ws = dir.path().join("ws_hooks_and_dotdot");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -3983,7 +4015,7 @@ async fn test_export_git_isolates_global_gitconfig_hooks_and_rejects_missing_dot
             .env("GIT_SHALLOW_FILE", dir.path().join("nonexistent-shallow"))
             .env("GIT_REPLACE_REF_BASE", "refs/poisoned-replace/")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .args(["cc", "export-git", "--git-dir", dst.to_str().unwrap()])
+            .args(["server", "export-git", "--git-dir", dst.to_str().unwrap()])
             .assert()
             .success()
             .get_output()
@@ -4022,7 +4054,7 @@ async fn test_export_git_isolates_global_gitconfig_hooks_and_rejects_missing_dot
     let bypass_path = existing_non_empty.join("missing/..");
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--git-dir",
             bypass_path.to_str().unwrap(),
@@ -4045,9 +4077,9 @@ async fn test_export_git_isolates_global_gitconfig_hooks_and_rejects_missing_dot
 
 #[tokio::test]
 async fn test_rejects_merge_commit_with_root_commit_as_parent() {
-    use cc_common::backend::backend_service_client::BackendServiceClient;
-    use cc_common::backend::{Commit, WriteCommitRequest};
-    use cc_common::{EMPTY_TREE_ID_BYTES, ROOT_CHANGE_ID_BYTES, ROOT_COMMIT_ID_BYTES};
+    use jj_server_common::backend::backend_service_client::BackendServiceClient;
+    use jj_server_common::backend::{Commit, WriteCommitRequest};
+    use jj_server_common::{EMPTY_TREE_ID_BYTES, ROOT_CHANGE_ID_BYTES, ROOT_COMMIT_ID_BYTES};
 
     let ws = testutils::TestWorkspace::init().await;
     let config_path = ws.repo_path().join(".jj/repo/store/config.toml");
@@ -4103,7 +4135,7 @@ async fn test_rejects_merge_commit_with_root_commit_as_parent() {
 #[tokio::test]
 async fn test_export_git_rejects_divergent_op_heads_without_reconciling_and_succeeds_after_op_log()
 {
-    use cc_common::op_store::{
+    use jj_server_common::op_store::{
         GetOpHeadsRequest, Operation, OperationMetadata, UpdateOpHeadsRequest,
         WriteOperationRequest,
     };
@@ -4116,7 +4148,7 @@ async fn test_export_git_rejects_divergent_op_heads_without_reconciling_and_succ
     let ws = dir.path().join("ws_div_export");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -4152,8 +4184,8 @@ async fn test_export_git_rejects_divergent_op_heads_without_reconciling_and_succ
 
     // Seed two concurrent sibling operation heads off the current head so `GetOpHeads` returns 2.
     let server_url = server.url().to_string();
-    let (op_a, op_b) = cc_lib::util::run_on_tokio(async move {
-        let mut op_client = cc_lib::util::connect_op_store_client(server_url).await?;
+    let (op_a, op_b) = jj_server_lib::util::run_on_tokio(async move {
+        let mut op_client = jj_server_lib::util::connect_op_store_client(server_url).await?;
         let heads = op_client
             .get_op_heads(GetOpHeadsRequest {
                 repo_id: "repo-div-export".to_string(),
@@ -4227,12 +4259,12 @@ async fn test_export_git_rejects_divergent_op_heads_without_reconciling_and_succ
     .await
     .unwrap();
 
-    // `jj cc export-git` must fail cleanly without reconciling or creating the target Git dir.
+    // `jj server export-git` must fail cleanly without reconciling or creating the target Git dir.
     let dst_divergent = dir.path().join("divergent_export.git");
     let stderr = String::from_utf8(
         jj_cmd(&ws, &xdg)
             .args([
-                "cc",
+                "server",
                 "export-git",
                 "--bare",
                 "--git-dir",
@@ -4250,7 +4282,7 @@ async fn test_export_git_rejects_divergent_op_heads_without_reconciling_and_succ
             && stderr.contains("2 divergent operation heads")
             && stderr.contains("write credentials")
             && stderr.contains("jj op log")
-            && stderr.contains("jj cc export-git"),
+            && stderr.contains("jj server export-git"),
         "expected actionable divergent-heads error, got: {stderr}"
     );
     assert!(
@@ -4260,31 +4292,32 @@ async fn test_export_git_rejects_divergent_op_heads_without_reconciling_and_succ
 
     // Server op heads must remain completely untouched (still both `op_a` and `op_b`).
     let server_url = server.url().to_string();
-    let heads_after_failed_export: HashSet<Vec<u8>> = cc_lib::util::run_on_tokio(async move {
-        let mut op_client = cc_lib::util::connect_op_store_client(server_url).await?;
-        let heads = op_client
-            .get_op_heads(GetOpHeadsRequest {
-                repo_id: "repo-div-export".to_string(),
-            })
-            .await?
-            .into_inner()
-            .op_head_ids;
-        Ok(heads.into_iter().collect())
-    })
-    .await
-    .unwrap();
+    let heads_after_failed_export: HashSet<Vec<u8>> =
+        jj_server_lib::util::run_on_tokio(async move {
+            let mut op_client = jj_server_lib::util::connect_op_store_client(server_url).await?;
+            let heads = op_client
+                .get_op_heads(GetOpHeadsRequest {
+                    repo_id: "repo-div-export".to_string(),
+                })
+                .await?
+                .into_inner()
+                .op_head_ids;
+            Ok(heads.into_iter().collect())
+        })
+        .await
+        .unwrap();
     assert_eq!(
         heads_after_failed_export,
         HashSet::from([op_a, op_b]),
-        "read-only `jj cc export-git` must not reconcile or mutate server op heads"
+        "read-only `jj server export-git` must not reconcile or mutate server op heads"
     );
 
-    // Reconcile with write credentials via `jj op log`, then retry `jj cc export-git`.
+    // Reconcile with write credentials via `jj op log`, then retry `jj server export-git`.
     jj_cmd(&ws, &xdg).args(["op", "log"]).assert().success();
 
     let server_url = server.url().to_string();
-    let heads_after_reconcile: Vec<Vec<u8>> = cc_lib::util::run_on_tokio(async move {
-        let mut op_client = cc_lib::util::connect_op_store_client(server_url).await?;
+    let heads_after_reconcile: Vec<Vec<u8>> = jj_server_lib::util::run_on_tokio(async move {
+        let mut op_client = jj_server_lib::util::connect_op_store_client(server_url).await?;
         Ok(op_client
             .get_op_heads(GetOpHeadsRequest {
                 repo_id: "repo-div-export".to_string(),
@@ -4304,7 +4337,7 @@ async fn test_export_git_rejects_divergent_op_heads_without_reconciling_and_succ
     let dst_reconciled = dir.path().join("reconciled_export.git");
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -4329,7 +4362,7 @@ async fn test_export_git_fast_forward_check_and_force_in_bare_and_non_bare_repos
     let ws = dir.path().join("ws_ff");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -4368,7 +4401,7 @@ async fn test_export_git_fast_forward_check_and_force_in_bare_and_non_bare_repos
     let dst_bare = dir.path().join("ff_bare.git");
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -4381,7 +4414,7 @@ async fn test_export_git_fast_forward_check_and_force_in_bare_and_non_bare_repos
     let dst_nonbare = dir.path().join("ff_nonbare");
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--git-dir",
             dst_nonbare.to_str().unwrap(),
@@ -4418,7 +4451,7 @@ async fn test_export_git_fast_forward_check_and_force_in_bare_and_non_bare_repos
     // 1. Fast-forward updates into both existing bare and non-bare repos succeed WITHOUT `--force`.
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -4430,7 +4463,7 @@ async fn test_export_git_fast_forward_check_and_force_in_bare_and_non_bare_repos
 
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--git-dir",
             dst_nonbare.to_str().unwrap(),
@@ -4439,7 +4472,7 @@ async fn test_export_git_fast_forward_check_and_force_in_bare_and_non_bare_repos
         .success();
     assert_eq!(run_git(&dst_nonbare, &["rev-parse", "main"]), c2);
 
-    // Diverge `main` in Commit Cloud to C3 (sibling of C2 with parent C1).
+    // Diverge `main` in JJ Server to C3 (sibling of C2 with parent C1).
     jj_cmd(&ws, &xdg)
         .args(["new", &c1, "-m", "c3 diverged"])
         .assert()
@@ -4467,7 +4500,7 @@ async fn test_export_git_fast_forward_check_and_force_in_bare_and_non_bare_repos
     let bare_err = String::from_utf8(
         jj_cmd(&ws, &xdg)
             .args([
-                "cc",
+                "server",
                 "export-git",
                 "--bare",
                 "--git-dir",
@@ -4496,7 +4529,7 @@ async fn test_export_git_fast_forward_check_and_force_in_bare_and_non_bare_repos
     let nonbare_err = String::from_utf8(
         jj_cmd(&ws, &xdg)
             .args([
-                "cc",
+                "server",
                 "export-git",
                 "--git-dir",
                 dst_nonbare.to_str().unwrap(),
@@ -4524,7 +4557,7 @@ async fn test_export_git_fast_forward_check_and_force_in_bare_and_non_bare_repos
     // 3. Re-running with `--force` succeeds and updates the diverged branch in both repos.
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--force",
@@ -4538,7 +4571,7 @@ async fn test_export_git_fast_forward_check_and_force_in_bare_and_non_bare_repos
 
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--force",
             "--git-dir",
@@ -4589,11 +4622,11 @@ async fn test_export_git_preserves_existing_bare_repo_head() {
         "refs/heads/master"
     );
 
-    // Import into Commit Cloud, advance `master`, and add a `develop` bookmark (alphabetically
+    // Import into JJ Server, advance `master`, and add a `develop` bookmark (alphabetically
     // before `master`, with no `main` bookmark anywhere).
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -4609,7 +4642,7 @@ async fn test_export_git_preserves_existing_bare_repo_head() {
     let ws = dir.path().join("ws_preserve_head");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "clone",
             "--server",
             server.url(),
@@ -4669,7 +4702,7 @@ async fn test_export_git_preserves_existing_bare_repo_head() {
     // from `refs/heads/master` to `refs/heads/develop`.
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -4709,7 +4742,7 @@ async fn test_export_git_preserves_existing_bare_repo_head() {
     );
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -4741,7 +4774,7 @@ async fn test_export_git_preserves_existing_bare_repo_head() {
     );
     jj_cmd(&ws, &xdg)
         .args([
-            "cc",
+            "server",
             "export-git",
             "--bare",
             "--git-dir",
@@ -4763,11 +4796,11 @@ async fn test_export_git_warns_on_unbookmarked_heads_and_remote_bookmarks() {
     fs::create_dir_all(&xdg).unwrap();
     let server = testutils::spawn_server().await;
 
-    // Create a Commit Cloud repo with two unbookmarked heads and zero local bookmarks.
+    // Create a JJ Server repo with two unbookmarked heads and zero local bookmarks.
     let ws = dir.path().join("ws_unbm_warn");
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server.url(),
@@ -4825,7 +4858,7 @@ async fn test_export_git_warns_on_unbookmarked_heads_and_remote_bookmarks() {
     let export_stderr = String::from_utf8(
         jj_cmd(&ws, &xdg)
             .args([
-                "cc",
+                "server",
                 "export-git",
                 "--bare",
                 "--git-dir",
@@ -4883,7 +4916,7 @@ async fn test_export_git_warns_on_unbookmarked_heads_and_remote_bookmarks() {
 
     jj_cmd(dir.path(), &xdg)
         .args([
-            "cc",
+            "server",
             "import-git",
             "--server",
             server.url(),
@@ -4900,7 +4933,7 @@ async fn test_export_git_warns_on_unbookmarked_heads_and_remote_bookmarks() {
     let remote_stderr = String::from_utf8(
         jj_cmd(dir.path(), &xdg)
             .args([
-                "cc",
+                "server",
                 "export-git",
                 "--server",
                 server.url(),

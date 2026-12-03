@@ -16,7 +16,7 @@
 //! remote `WorkspaceService`.
 //!
 //! # Authority and Crash-Safety Ordering
-//! `LockedCommitCloudWorkingCopy::finish` completes `LocalWorkingCopy::finish` before
+//! `LockedJjServerWorkingCopy::finish` completes `LocalWorkingCopy::finish` before
 //! publishing `WorkspaceState` (`commit_id`, `operation_id`, `tree_id`/`tree_ids`, and
 //! `sparse_patterns`) to `WorkspaceService`. Explicit commit IDs live only in memory on
 //! the locked handle so dropped locks leave zero stale state; when `operation_id` advances,
@@ -27,7 +27,7 @@
 //! Keyed by `(repo_id, workspace_name)` with `user` stored as a mutable non-key attribute.
 //! `start_mutation()` reloads the workspace name after `working_copy.lock` is acquired.
 //! `finish()` persists local state and unlocks `working_copy.lock` first, then acquires
-//! `cc_sync.lock` off-executor and reloads on-disk state before issuing bounded
+//! `jj_server_sync.lock` off-executor and reloads on-disk state before issuing bounded
 //! (`WORKSPACE_SYNC_TIMEOUT`) `UpdateWorkspace` and rename `DeleteWorkspace` RPCs. Superseded
 //! publishes are skipped (while still deleting stale renamed names absent from disk); extract,
 //! lock, reload, or RPC errors warn without aborting local persistence. Conflicted checkouts
@@ -43,7 +43,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cc_common::workspace::{DeleteWorkspaceRequest, UpdateWorkspaceRequest, WorkspaceState};
 use jj_lib::commit::Commit;
 use jj_lib::local_working_copy::{LocalWorkingCopy, LocalWorkingCopyFactory};
 use jj_lib::lock::FileLock;
@@ -58,8 +57,9 @@ use jj_lib::working_copy::{
     CheckoutError, CheckoutStats, LockedWorkingCopy, ResetError, SnapshotError, SnapshotOptions,
     SnapshotStats, WorkingCopy, WorkingCopyFactory, WorkingCopyStateError,
 };
+use jj_server_common::workspace::{DeleteWorkspaceRequest, UpdateWorkspaceRequest, WorkspaceState};
 
-use crate::util::{CommitCloudConfig, connect_workspace_client, run_async, run_on_tokio};
+use crate::util::{JjServerConfig, connect_workspace_client, run_async, run_on_tokio};
 
 pub const WORKSPACE_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -70,23 +70,23 @@ struct LocalReloadContext {
     settings: UserSettings,
 }
 
-pub struct CommitCloudWorkingCopy {
+pub struct JjServerWorkingCopy {
     inner: Box<dyn WorkingCopy>,
-    config: CommitCloudConfig,
+    config: JjServerConfig,
     state_path: PathBuf,
     user: String,
     reload_context: Option<LocalReloadContext>,
     sync_timeout: Duration,
 }
 
-impl CommitCloudWorkingCopy {
+impl JjServerWorkingCopy {
     pub fn name() -> &'static str {
-        "commit_cloud"
+        "jj_server"
     }
 
     pub fn new(
         inner: Box<dyn WorkingCopy>,
-        config: CommitCloudConfig,
+        config: JjServerConfig,
         state_path: PathBuf,
         user: String,
     ) -> Self {
@@ -102,7 +102,7 @@ impl CommitCloudWorkingCopy {
 
     fn with_reload_context(
         inner: Box<dyn WorkingCopy>,
-        config: CommitCloudConfig,
+        config: JjServerConfig,
         state_path: PathBuf,
         user: String,
         reload_context: Option<LocalReloadContext>,
@@ -124,7 +124,7 @@ impl CommitCloudWorkingCopy {
         self
     }
 
-    pub fn config(&self) -> &CommitCloudConfig {
+    pub fn config(&self) -> &JjServerConfig {
         &self.config
     }
 
@@ -134,7 +134,7 @@ impl CommitCloudWorkingCopy {
 }
 
 #[async_trait(?Send)]
-impl WorkingCopy for CommitCloudWorkingCopy {
+impl WorkingCopy for JjServerWorkingCopy {
     fn name(&self) -> &str {
         Self::name()
     }
@@ -169,7 +169,7 @@ impl WorkingCopy for CommitCloudWorkingCopy {
             .to_string(),
             None => self.inner.workspace_name().as_str().to_string(),
         };
-        Ok(Box::new(LockedCommitCloudWorkingCopy {
+        Ok(Box::new(LockedJjServerWorkingCopy {
             locked_inner,
             config: self.config.clone(),
             state_path: self.state_path.clone(),
@@ -183,9 +183,9 @@ impl WorkingCopy for CommitCloudWorkingCopy {
     }
 }
 
-pub struct LockedCommitCloudWorkingCopy {
+pub struct LockedJjServerWorkingCopy {
     locked_inner: Box<dyn LockedWorkingCopy>,
-    config: CommitCloudConfig,
+    config: JjServerConfig,
     state_path: PathBuf,
     user: String,
     reload_context: Option<LocalReloadContext>,
@@ -196,7 +196,7 @@ pub struct LockedCommitCloudWorkingCopy {
 }
 
 #[async_trait]
-impl LockedWorkingCopy for LockedCommitCloudWorkingCopy {
+impl LockedWorkingCopy for LockedJjServerWorkingCopy {
     fn old_operation_id(&self) -> &OperationId {
         self.locked_inner.old_operation_id()
     }
@@ -265,7 +265,7 @@ impl LockedWorkingCopy for LockedCommitCloudWorkingCopy {
         let current_commit_id = self.current_commit_id;
         let renamed_from = self.renamed_from;
         // Persist local `.jj/working_copy/tree_state` + `checkout` and release
-        // `working_copy.lock` before waiting on `cc_sync.lock` or any remote RPC.
+        // `working_copy.lock` before waiting on `jj_server_sync.lock` or any remote RPC.
         let finished_inner = self.locked_inner.finish(new_operation_id.clone()).await?;
 
         let ws_name = finished_inner.workspace_name().as_str().to_string();
@@ -328,7 +328,7 @@ impl LockedWorkingCopy for LockedCommitCloudWorkingCopy {
                     };
                     if let Err(err) = sync_workspace_state(payload).await {
                         emit_warning(&format_remote_sync_warning(
-                            "failed to sync working-copy `@` state to Commit Cloud",
+                            "failed to sync working-copy `@` state to JJ Server",
                             &err,
                             rename_source.as_deref(),
                         ));
@@ -354,7 +354,7 @@ impl LockedWorkingCopy for LockedCommitCloudWorkingCopy {
             }
         }
 
-        Ok(Box::new(CommitCloudWorkingCopy::with_reload_context(
+        Ok(Box::new(JjServerWorkingCopy::with_reload_context(
             finished_inner,
             config,
             state_path,
@@ -366,7 +366,7 @@ impl LockedWorkingCopy for LockedCommitCloudWorkingCopy {
 }
 
 struct WorkspaceSyncPayload {
-    config: CommitCloudConfig,
+    config: JjServerConfig,
     user: String,
     ws_name: String,
     commit_id_bytes: Vec<u8>,
@@ -433,19 +433,19 @@ fn format_remote_sync_warning(
     match renamed_from {
         Some(old_name) => format!(
             "Warning: {context}: {err}\n\
-             Hint: Your local working-copy state was saved, but the remote `@` state on the Commit Cloud server may be out of date and may still list '{old_name}'. Check that the Commit Cloud server is reachable; later jj commands (such as `jj status`) will republish `@` under the new workspace name, but they will not automatically delete the stale '{old_name}' record (for example, remove it with `jj cc workspace delete {old_name}`)."
+             Hint: Your local working-copy state was saved, but the remote `@` state on JJ Server may be out of date and may still list '{old_name}'. Check that JJ Server is reachable; later jj commands (such as `jj status`) will republish `@` under the new workspace name, but they will not automatically delete the stale '{old_name}' record (for example, remove it with `jj server workspace delete {old_name}`)."
         ),
         None => format!(
             "Warning: {context}: {err}\n\
-             Hint: Your local working-copy state was saved, but the remote `@` state on the Commit Cloud server may be out of date. Check that the Commit Cloud server is reachable and rerun `jj status` to retry syncing `@`."
+             Hint: Your local working-copy state was saved, but the remote `@` state on JJ Server may be out of date. Check that JJ Server is reachable and rerun `jj status` to retry syncing `@`."
         ),
     }
 }
 
 fn format_rename_cleanup_warning(old_name: &str, err: &dyn std::fmt::Display) -> String {
     format!(
-        "Warning: failed to remove renamed workspace '{old_name}' from Commit Cloud: {err}\n\
-         Hint: Your local workspace rename was saved, and later jj commands will only sync `@` under the new workspace name; the stale '{old_name}' record will remain on the Commit Cloud server until removed (for example with `jj cc workspace delete {old_name}`)."
+        "Warning: failed to remove renamed workspace '{old_name}' from JJ Server: {err}\n\
+         Hint: Your local workspace rename was saved, and later jj commands will only sync `@` under the new workspace name; the stale '{old_name}' record will remain on JJ Server until removed (for example with `jj server workspace delete {old_name}`)."
     )
 }
 
@@ -459,11 +459,11 @@ fn lock_and_plan_sync(
     renamed_from: Option<&str>,
 ) -> SyncLockDecision {
     let rename_source = renamed_from.filter(|old| *old != expected_ws_name);
-    let sync_lock = match FileLock::lock(state_path.join("cc_sync.lock")) {
+    let sync_lock = match FileLock::lock(state_path.join("jj_server_sync.lock")) {
         Ok(lock) => lock,
         Err(err) => {
             emit_warning(&format_remote_sync_warning(
-                "failed to acquire Commit Cloud working-copy sync lock; skipping remote sync",
+                "failed to acquire JJ Server working-copy sync lock; skipping remote sync",
                 &err,
                 rename_source,
             ));
@@ -484,7 +484,7 @@ fn lock_and_plan_sync(
                 // Another command already persisted newer local checkout state; skip publishing
                 // this superseded snapshot so remote WorkspaceService never regresses. If this
                 // mutation renamed away from `old_name` and disk did not switch back to it,
-                // still remove the stale remote record under `cc_sync.lock`.
+                // still remove the stale remote record under `jj_server_sync.lock`.
                 if let Some(old_name) = rename_source
                     && current_ws_name != old_name
                 {
@@ -540,7 +540,7 @@ async fn acquire_sync_plan(
             Ok(decision) => decision,
             Err(err) => {
                 emit_warning(&format_remote_sync_warning(
-                    "Commit Cloud working-copy sync lock task failed; skipping remote sync",
+                    "JJ Server working-copy sync lock task failed; skipping remote sync",
                     &err,
                     rename_source.as_deref(),
                 ));
@@ -622,7 +622,7 @@ async fn publish_workspace_state(
 }
 
 async fn delete_stale_renamed_workspace(
-    config: CommitCloudConfig,
+    config: JjServerConfig,
     old_name: String,
     sync_timeout: Duration,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -656,9 +656,9 @@ async fn sync_workspace_state(
 }
 
 #[derive(Default)]
-pub struct CommitCloudWorkingCopyFactory;
+pub struct JjServerWorkingCopyFactory;
 
-impl CommitCloudWorkingCopyFactory {
+impl JjServerWorkingCopyFactory {
     pub fn new() -> Self {
         Self
     }
@@ -712,7 +712,7 @@ fn extract_workspace_snapshot(
     Ok((tree_state, sparse_patterns))
 }
 
-impl WorkingCopyFactory for CommitCloudWorkingCopyFactory {
+impl WorkingCopyFactory for JjServerWorkingCopyFactory {
     fn init_working_copy(
         &self,
         store: Arc<Store>,
@@ -739,8 +739,8 @@ impl WorkingCopyFactory for CommitCloudWorkingCopyFactory {
         )?;
 
         let config =
-            CommitCloudConfig::load_from_store(&state_path).map_err(|e| WorkingCopyStateError {
-                message: format!("Failed to load Commit Cloud config: {e}"),
+            JjServerConfig::load_from_store(&state_path).map_err(|e| WorkingCopyStateError {
+                message: format!("Failed to load JJ Server config: {e}"),
                 err: e,
             })?;
 
@@ -764,7 +764,7 @@ impl WorkingCopyFactory for CommitCloudWorkingCopyFactory {
                 };
                 if let Err(err) = run_async(move || publish_workspace_state(payload)) {
                     emit_warning(&format_remote_sync_warning(
-                        "failed to sync initial working-copy `@` state to Commit Cloud",
+                        "failed to sync initial working-copy `@` state to JJ Server",
                         &err,
                         None,
                     ));
@@ -779,7 +779,7 @@ impl WorkingCopyFactory for CommitCloudWorkingCopyFactory {
             }
         }
 
-        Ok(Box::new(CommitCloudWorkingCopy::with_reload_context(
+        Ok(Box::new(JjServerWorkingCopy::with_reload_context(
             local_wc,
             config,
             state_path,
@@ -811,12 +811,12 @@ impl WorkingCopyFactory for CommitCloudWorkingCopyFactory {
         )?;
 
         let config =
-            CommitCloudConfig::load_from_store(&state_path).map_err(|e| WorkingCopyStateError {
-                message: format!("Failed to load Commit Cloud config: {e}"),
+            JjServerConfig::load_from_store(&state_path).map_err(|e| WorkingCopyStateError {
+                message: format!("Failed to load JJ Server config: {e}"),
                 err: e,
             })?;
 
-        Ok(Box::new(CommitCloudWorkingCopy::with_reload_context(
+        Ok(Box::new(JjServerWorkingCopy::with_reload_context(
             local_wc,
             config,
             state_path,

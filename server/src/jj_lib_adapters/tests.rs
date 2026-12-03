@@ -27,8 +27,8 @@ use jj_lib::repo_path::RepoPath;
 
 use crate::hash_utils::hash_operation;
 use crate::store::StoreError;
-use cc_common::backend::Commit as ProtoCommit;
-use cc_common::op_store::{Operation as ProtoOperation, View as ProtoView};
+use jj_server_common::backend::Commit as ProtoCommit;
+use jj_server_common::op_store::{Operation as ProtoOperation, View as ProtoView};
 
 use super::*;
 use crate::store::{
@@ -40,7 +40,7 @@ fn dummy_proto_commit(cid: &[u8], parents: Vec<Vec<u8>>) -> ProtoCommit {
         commit_id: cid.to_vec(),
         change_id: cid[..16].to_vec(),
         parent_commit_ids: parents,
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: "test\n".to_string(),
         author: None,
         committer: None,
@@ -72,13 +72,15 @@ async fn test_server_backend_write_commit_sets_commit_id_and_read_commit_rejects
     let backend = ServerBackend::new(store.clone(), "repo-adapter".to_string());
 
     let commit = Commit {
-        parents: vec![CommitId::from_bytes(&cc_common::ROOT_COMMIT_ID_BYTES)],
+        parents: vec![CommitId::from_bytes(
+            &jj_server_common::ROOT_COMMIT_ID_BYTES,
+        )],
         predecessors: Vec::new(),
         root_tree: jj_lib::merge::Merge::resolved(TreeId::from_bytes(
-            &cc_common::EMPTY_TREE_ID_BYTES,
+            &jj_server_common::EMPTY_TREE_ID_BYTES,
         )),
         conflict_labels: jj_lib::merge::Merge::resolved(String::new()),
-        change_id: ChangeId::from_bytes(&[0x33; cc_common::CHANGE_ID_LENGTH]),
+        change_id: ChangeId::from_bytes(&[0x33; jj_server_common::CHANGE_ID_LENGTH]),
         description: "adapter roundtrip".to_string(),
         author: Signature {
             name: "Alice".to_string(),
@@ -109,19 +111,19 @@ async fn test_server_backend_write_commit_sets_commit_id_and_read_commit_rejects
 
     // Legacy all-empty per-tree conflict_labels (`["", "", ""]`) on a 3-tree conflicted
     // commit must succeed and canonicalize to unlabeled (`Merge::resolved("")`).
-    let legacy_conflict_id = vec![0xc0; cc_common::COMMIT_ID_LENGTH];
+    let legacy_conflict_id = vec![0xc0; jj_server_common::COMMIT_ID_LENGTH];
     store
         .put_commit(
             "proj-adapter",
             &legacy_conflict_id,
             &ProtoCommit {
                 commit_id: legacy_conflict_id.clone(),
-                change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
-                parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
+                parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 root_tree_id: vec![
-                    vec![0x11; cc_common::TREE_ID_LENGTH],
-                    vec![0x22; cc_common::TREE_ID_LENGTH],
-                    vec![0x33; cc_common::TREE_ID_LENGTH],
+                    vec![0x11; jj_server_common::TREE_ID_LENGTH],
+                    vec![0x22; jj_server_common::TREE_ID_LENGTH],
+                    vec![0x33; jj_server_common::TREE_ID_LENGTH],
                 ],
                 conflict_labels: vec![String::new(), String::new(), String::new()],
                 ..Default::default()
@@ -142,123 +144,123 @@ async fn test_server_backend_write_commit_sets_commit_id_and_read_commit_rejects
     let corrupt_cases = [
         // Empty root_tree_id
         ProtoCommit {
-            change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             root_tree_id: Vec::new(),
             ..Default::default()
         },
         // Even-length root_tree_id
         ProtoCommit {
-            change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             root_tree_id: vec![
-                cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-                cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
             ],
             ..Default::default()
         },
         // Wrong-length tree ID
         ProtoCommit {
-            change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             root_tree_id: vec![vec![0xaa; 19]],
             ..Default::default()
         },
         // Even-length conflict_labels
         ProtoCommit {
-            change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             conflict_labels: vec!["a".to_string(), "b".to_string()],
             ..Default::default()
         },
         // Wrong-length all-empty conflict_labels on 3-tree commit
         ProtoCommit {
-            change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             root_tree_id: vec![
-                cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-                cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-                cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
             ],
             conflict_labels: vec![String::new(), String::new()],
             ..Default::default()
         },
         // Wrong-length mixed conflict_labels on 3-tree commit
         ProtoCommit {
-            change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             root_tree_id: vec![
-                cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-                cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-                cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
             ],
             conflict_labels: vec!["left".to_string(), String::new()],
             ..Default::default()
         },
         // Non-empty conflict label on resolved commit
         ProtoCommit {
-            change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             conflict_labels: vec!["unexpected".to_string()],
             ..Default::default()
         },
         // Newline inside conflict label
         ProtoCommit {
-            change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             root_tree_id: vec![
-                cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-                cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-                cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+                jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
             ],
             conflict_labels: vec!["a\nb".to_string(), "base".to_string(), "c".to_string()],
             ..Default::default()
         },
         // Wrong-length change_id
         ProtoCommit {
-            change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH - 1],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH - 1],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             ..Default::default()
         },
         // Empty parent_commit_ids on non-root commit
         ProtoCommit {
-            change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
+            change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
             parent_commit_ids: Vec::new(),
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             ..Default::default()
         },
         // Wrong-length parent_commit_id
         ProtoCommit {
-            change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![vec![0xaa; cc_common::COMMIT_ID_LENGTH - 1]],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![vec![0xaa; jj_server_common::COMMIT_ID_LENGTH - 1]],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             ..Default::default()
         },
         // Mixed ROOT_COMMIT_ID with another parent
         ProtoCommit {
-            change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
+            change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
             parent_commit_ids: vec![
-                cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-                vec![0xaa; cc_common::COMMIT_ID_LENGTH],
+                jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                vec![0xaa; jj_server_common::COMMIT_ID_LENGTH],
             ],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             ..Default::default()
         },
         // Wrong-length predecessor
         ProtoCommit {
-            change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
-            predecessors: vec![vec![0xbb; cc_common::COMMIT_ID_LENGTH - 1]],
+            change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            predecessors: vec![vec![0xbb; jj_server_common::COMMIT_ID_LENGTH - 1]],
             ..Default::default()
         },
     ];
 
     for (i, bad_commit) in corrupt_cases.into_iter().enumerate() {
-        let bad_id_bytes = vec![0xd0 + (i as u8); cc_common::COMMIT_ID_LENGTH];
+        let bad_id_bytes = vec![0xd0 + (i as u8); jj_server_common::COMMIT_ID_LENGTH];
         meta.put_commit("proj-adapter", &bad_id_bytes, &bad_commit, 1)
             .await
             .unwrap();
@@ -298,13 +300,13 @@ async fn test_server_op_store_rejects_corrupt_operation_and_view_digests() {
     store.register_repo("corrupt-op-repo", None).await.unwrap();
     let op_store = ServerOpStore::new(store, "corrupt-op-repo".to_string());
 
-    let bad_op_id = vec![0xe1; cc_common::OPERATION_ID_LENGTH];
+    let bad_op_id = vec![0xe1; jj_server_common::OPERATION_ID_LENGTH];
     meta.put_operation(
         "corrupt-op-repo",
         &bad_op_id,
         &ProtoOperation {
             view_id: vec![0x01; 4],
-            parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
             metadata: None,
             commit_predecessors: Vec::new(),
             commit_predecessors_set: true,
@@ -326,7 +328,7 @@ async fn test_server_op_store_rejects_corrupt_operation_and_view_digests() {
         other => panic!("expected OpStoreError::Other(Corruption), got {other:?}"),
     }
 
-    let bad_view_id = vec![0xe2; cc_common::VIEW_ID_LENGTH];
+    let bad_view_id = vec![0xe2; jj_server_common::VIEW_ID_LENGTH];
     meta.put_view(
         "corrupt-op-repo",
         &bad_view_id,
@@ -379,7 +381,7 @@ async fn test_server_index_prunes_by_generation_and_errors_on_missing_parents() 
     meta.put_commit(
         "prune-repo",
         &c1,
-        &dummy_proto_commit(&c1, vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()]),
+        &dummy_proto_commit(&c1, vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()]),
         1,
     )
     .await
@@ -436,14 +438,14 @@ async fn test_per_request_caches_isolate_requests_and_enforce_op_walk_budget_on_
         .put_commit(
             "cache-repo",
             &cid,
-            &dummy_proto_commit(&cid, vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()]),
+            &dummy_proto_commit(&cid, vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()]),
         )
         .await
         .unwrap();
 
     let op_proto = ProtoOperation {
-        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
-        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         metadata: None,
         commit_predecessors: vec![],
         commit_predecessors_set: true,
@@ -563,7 +565,7 @@ impl MetadataStore for FaultyCommitMeta {
                 }
                 FaultMode::CommitSomeGenNone => Ok(Some(dummy_proto_commit(
                     commit_id,
-                    vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                    vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 ))),
             };
         }
@@ -638,14 +640,14 @@ impl MetadataStore for FaultyCommitMeta {
         &self,
         project_id: &str,
         tree_id: &[u8],
-    ) -> crate::store::StoreResult<Option<Vec<cc_common::backend::TreeEntry>>> {
+    ) -> crate::store::StoreResult<Option<Vec<jj_server_common::backend::TreeEntry>>> {
         self.inner.get_tree(project_id, tree_id).await
     }
     async fn put_tree(
         &self,
         project_id: &str,
         tree_id: &[u8],
-        entries: &[cc_common::backend::TreeEntry],
+        entries: &[jj_server_common::backend::TreeEntry],
     ) -> crate::store::StoreResult<()> {
         self.inner.put_tree(project_id, tree_id, entries).await
     }
@@ -887,12 +889,12 @@ impl MetadataStore for FaultyCommitMeta {
         &self,
         repo_id: &str,
         workspace_name: &str,
-    ) -> crate::store::StoreResult<Option<cc_common::workspace::WorkspaceState>> {
+    ) -> crate::store::StoreResult<Option<jj_server_common::workspace::WorkspaceState>> {
         self.inner.get_workspace(repo_id, workspace_name).await
     }
     async fn put_workspace_cas(
         &self,
-        workspace: &cc_common::workspace::WorkspaceState,
+        workspace: &jj_server_common::workspace::WorkspaceState,
         expected_operation_id: Option<&[u8]>,
     ) -> crate::store::StoreResult<()> {
         self.inner
@@ -902,7 +904,7 @@ impl MetadataStore for FaultyCommitMeta {
     async fn put_workspace_cas_for_project(
         &self,
         expected_project_id: &str,
-        workspace: &cc_common::workspace::WorkspaceState,
+        workspace: &jj_server_common::workspace::WorkspaceState,
         expected_operation_id: Option<&[u8]>,
         require_operation_exists: bool,
     ) -> crate::store::StoreResult<()> {
@@ -918,7 +920,7 @@ impl MetadataStore for FaultyCommitMeta {
     async fn list_workspaces(
         &self,
         repo_id: &str,
-    ) -> crate::store::StoreResult<Vec<cc_common::workspace::WorkspaceState>> {
+    ) -> crate::store::StoreResult<Vec<jj_server_common::workspace::WorkspaceState>> {
         self.inner.list_workspaces(repo_id).await
     }
     async fn delete_workspace(
@@ -932,9 +934,9 @@ impl MetadataStore for FaultyCommitMeta {
 
 #[tokio::test]
 async fn test_server_index_has_id_propagates_errors_and_detects_inconsistent_rows() {
-    let target_bytes = vec![0x91; cc_common::COMMIT_ID_LENGTH];
+    let target_bytes = vec![0x91; jj_server_common::COMMIT_ID_LENGTH];
     let target_id = CommitId::from_bytes(&target_bytes);
-    let absent_id = CommitId::from_bytes(&[0x92; cc_common::COMMIT_ID_LENGTH]);
+    let absent_id = CommitId::from_bytes(&[0x92; jj_server_common::COMMIT_ID_LENGTH]);
 
     let cases = [
         (FaultMode::CommitNoneGenErr, "unavailable"),
@@ -994,12 +996,12 @@ async fn test_server_backend_read_tree_rejects_duplicate_entry_names() {
     ));
     store.register_repo("dup-tree-repo", None).await.unwrap();
 
-    let make_entry = |name: &str, fill: u8| cc_common::backend::TreeEntry {
+    let make_entry = |name: &str, fill: u8| jj_server_common::backend::TreeEntry {
         name: name.to_string(),
-        value: Some(cc_common::backend::TreeValue {
-            value: Some(cc_common::backend::tree_value::Value::File(
-                cc_common::backend::File {
-                    id: vec![fill; cc_common::FILE_ID_LENGTH],
+        value: Some(jj_server_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::tree_value::Value::File(
+                jj_server_common::backend::File {
+                    id: vec![fill; jj_server_common::FILE_ID_LENGTH],
                     executable: false,
                     copy_id: Vec::new(),
                     size_bytes: None,
@@ -1008,7 +1010,7 @@ async fn test_server_backend_read_tree_rejects_duplicate_entry_names() {
         }),
     };
 
-    let dup_tree_id = vec![0xab; cc_common::TREE_ID_LENGTH];
+    let dup_tree_id = vec![0xab; jj_server_common::TREE_ID_LENGTH];
     meta.put_tree(
         "dup-tree-repo",
         &dup_tree_id,
@@ -1063,7 +1065,7 @@ async fn test_server_backend_symlink_nul_rejection() {
         other => panic!("expected BackendError::Other(InvalidArgument), got {other:?}"),
     }
 
-    let corrupt_id = [0x9bu8; cc_common::SYMLINK_ID_LENGTH];
+    let corrupt_id = [0x9bu8; jj_server_common::SYMLINK_ID_LENGTH];
     store
         .metadata()
         .put_symlink("sym-adapter-repo", &corrupt_id, "corrupt\0target")
@@ -1100,7 +1102,7 @@ async fn test_server_index_is_ancestor_heads_and_common_ancestors_walk_budgets()
     ));
     store.register_repo("budget-repo", None).await.unwrap();
 
-    let root = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let root = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
     let c0 = vec![0x10; 20];
     let c1 = vec![0x11; 20];
     let c2 = vec![0x12; 20];
@@ -1289,15 +1291,15 @@ async fn test_server_op_store_per_request_cache_isolated_across_delete_and_proje
         .unwrap();
 
     let op_proto = ProtoOperation {
-        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
-        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         metadata: None,
         commit_predecessors: Vec::new(),
         commit_predecessors_set: true,
     };
     let op_id_bytes = hash_operation(&op_proto).unwrap();
     let jj_op_id = OperationId::from_bytes(&op_id_bytes);
-    let root_op_id = OperationId::from_bytes(&cc_common::ROOT_OPERATION_ID_BYTES);
+    let root_op_id = OperationId::from_bytes(&jj_server_common::ROOT_OPERATION_ID_BYTES);
     store
         .put_operation("cache-del-repo", &op_id_bytes, &op_proto)
         .await
@@ -1493,8 +1495,8 @@ async fn test_server_op_store_checks_rpc_deadline_before_operation_cache_hit() {
         .await
         .unwrap();
 
-    let view_proto = cc_common::op_store::View {
-        head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+    let view_proto = jj_server_common::op_store::View {
+        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::new(),
         remote_bookmarks: HashMap::new(),
@@ -1508,7 +1510,7 @@ async fn test_server_op_store_checks_rpc_deadline_before_operation_cache_hit() {
 
     let op_proto = ProtoOperation {
         view_id: view_id_bytes.clone(),
-        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         metadata: None,
         commit_predecessors: Vec::new(),
         commit_predecessors_set: true,
@@ -1604,11 +1606,11 @@ async fn test_server_index_checks_rpc_deadline_before_commit_cache_hit() {
         .await
         .unwrap();
 
-    let root = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
-    let c1 = vec![0x51; cc_common::COMMIT_ID_LENGTH];
-    let c2 = vec![0x52; cc_common::COMMIT_ID_LENGTH];
-    let c3 = vec![0x53; cc_common::COMMIT_ID_LENGTH];
-    let c_side = vec![0x54; cc_common::COMMIT_ID_LENGTH];
+    let root = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
+    let c1 = vec![0x51; jj_server_common::COMMIT_ID_LENGTH];
+    let c2 = vec![0x52; jj_server_common::COMMIT_ID_LENGTH];
+    let c3 = vec![0x53; jj_server_common::COMMIT_ID_LENGTH];
+    let c_side = vec![0x54; jj_server_common::COMMIT_ID_LENGTH];
     for (cid, parent) in [(&c1, &root), (&c2, &c1), (&c3, &c2), (&c_side, &c1)] {
         store
             .put_commit(
@@ -1730,7 +1732,7 @@ async fn test_server_op_store_view_cache_hits_and_enforces_deadline() {
         "view-cache-proj".to_string(),
     );
 
-    let root_view_id = ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
+    let root_view_id = ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
     let root_view = op_store.read_view(&root_view_id).await.unwrap();
     let written_id = op_store.write_view(&root_view).await.unwrap();
 
@@ -1774,7 +1776,7 @@ async fn test_server_op_store_view_cache_fills_on_read_and_is_per_request() {
         "view-read-cache-repo".to_string(),
         "view-read-cache-proj".to_string(),
     );
-    let root_view_id = ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
+    let root_view_id = ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
     let view = writer.read_view(&root_view_id).await.unwrap();
     let view_id = writer.write_view(&view).await.unwrap();
     assert_ne!(view_id, root_view_id);
@@ -1832,7 +1834,7 @@ async fn test_server_op_store_write_view_caches_canonical_view() {
         "view-canon-repo".to_string(),
         "view-canon-proj".to_string(),
     );
-    let root_view_id = ViewId::from_bytes(&cc_common::ROOT_VIEW_ID_BYTES);
+    let root_view_id = ViewId::from_bytes(&jj_server_common::ROOT_VIEW_ID_BYTES);
     let mut view = writer.read_view(&root_view_id).await.unwrap();
     let root_commit_id = view.head_ids.iter().next().unwrap().clone();
     // Add an empty RemoteView and a redundant conflict RefTarget, both of which

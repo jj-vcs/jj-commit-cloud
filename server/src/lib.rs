@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! jj-commit-cloud server library exposing gRPC services and pluggable storage backends.
+//! JJ Server library exposing gRPC services and pluggable storage backends.
 //!
 //! # Authority and Crash-Safety Ordering
 //! `CompositeStore` enforces write-before-publish ordering across [`store::BlobStore`]
@@ -27,8 +27,8 @@
 //! retaining concurrent sibling heads for lock-free client reconciliation.
 //!
 //! # Cross-Process and RPC Boundaries
-//! [`backend::CommitCloudBackendService`], [`op_store::CommitCloudOpStoreService`], and
-//! [`workspace::CommitCloudWorkspaceService`] translate [`store::StoreError`] variants
+//! [`backend::JjServerBackendService`], [`op_store::JjServerOpStoreService`], and
+//! [`workspace::JjServerWorkspaceService`] translate [`store::StoreError`] variants
 //! into deterministic gRPC status codes.
 
 #![allow(clippy::result_large_err, clippy::type_complexity)]

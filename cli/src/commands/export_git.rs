@@ -12,19 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `jj cc export-git` command wrapping [`GitExporter`] to materialize Commit Cloud history into Git.
+//! `jj server export-git` command wrapping [`GitExporter`] to materialize JJ Server history into Git.
 //!
-//! Export is strictly read-only on Commit Cloud (`GetOpHeads` plus read RPCs only, never
+//! Export is strictly read-only on JJ Server (`GetOpHeads` plus read RPCs only, never
 //! `ReconcileOpHeads`) unless `--project-id` is explicitly passed; divergent operation heads must
 //! be reconciled with write credentials first.
 
 use std::path::PathBuf;
 
-use cc_lib::git_bridge::{GitExportOptions, GitExporter};
-use cc_lib::util::{CommitCloudConfig, run_on_tokio};
 use clap::Parser;
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::command_error::{CommandError, user_error};
+use jj_server_lib::git_bridge::{GitExportOptions, GitExporter};
+use jj_server_lib::util::{JjServerConfig, run_on_tokio};
 
 #[derive(Parser, Clone, Debug)]
 pub struct ExportGitArgs {
@@ -32,15 +32,15 @@ pub struct ExportGitArgs {
     #[arg(long)]
     pub git_dir: PathBuf,
 
-    /// Remote Commit Cloud gRPC server URL (defaults to current workspace's `server_url`)
+    /// Remote JJ Server gRPC URL (defaults to current workspace's `server_url`)
     #[arg(long)]
     pub server: Option<String>,
 
-    /// Source Commit Cloud repository ID (defaults to current workspace's `repo_id`)
+    /// Source JJ Server repository ID (defaults to current workspace's `repo_id`)
     #[arg(long)]
     pub repo_id: Option<String>,
 
-    /// Optional shared Commit Cloud project ID owning immutable objects (passing `--project-id`
+    /// Optional shared JJ Server project ID owning immutable objects (passing `--project-id`
     /// verifies project binding via `RegisterRepository`; omit when using read-only credentials)
     #[arg(long)]
     pub project_id: Option<String>,
@@ -76,9 +76,9 @@ pub async fn cmd_export_git(
                 .workspace_loader()
                 .map(|w| w.repo_path().to_path_buf())
                 .unwrap_or_else(|_| command_helper.cwd().to_path_buf());
-            let cfg = CommitCloudConfig::load_from_store(&store_hint).map_err(|e| {
+            let cfg = JjServerConfig::load_from_store(&store_hint).map_err(|e| {
                 user_error(format!(
-                    "Pass --server and --repo-id or run inside a Commit Cloud workspace: {e}"
+                    "Pass --server and --repo-id or run inside a JJ Server workspace: {e}"
                 ))
             })?;
             (
@@ -91,7 +91,7 @@ pub async fn cmd_export_git(
     // Pass only an explicit `--project-id` CLI flag rather than falling back to workspace
     // `cfg.project_id`. `GitExporter` validates an explicit `project_id` via `RegisterRepository`
     // (until a read-only `GetRepository` RPC is added), so omitting the workspace fallback keeps
-    // `jj cc export-git` strictly read-only inside Commit Cloud workspaces while letting the
+    // `jj server export-git` strictly read-only inside JJ Server workspaces while letting the
     // server resolve `repo_id`'s bound project namespace on object reads.
     let opts = GitExportOptions {
         git_dir: args.git_dir.clone(),
@@ -139,7 +139,7 @@ pub async fn cmd_export_git(
         );
     }
     println!(
-        "Exported Commit Cloud repository {} to {}",
+        "Exported JJ Server repository {} to {}",
         repo_id,
         args.git_dir.display()
     );

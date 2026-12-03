@@ -16,9 +16,9 @@ use tonic::{Code, Request};
 
 use super::*;
 
-fn make_service_with_store() -> (Arc<CompositeStore>, CommitCloudOpStoreService) {
+fn make_service_with_store() -> (Arc<CompositeStore>, JjServerOpStoreService) {
     let store = Arc::new(CompositeStore::in_memory());
-    let svc = CommitCloudOpStoreService::new(store.clone());
+    let svc = JjServerOpStoreService::new(store.clone());
     (store, svc)
 }
 
@@ -52,7 +52,7 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
         .update_op_heads(Request::new(UpdateOpHeadsRequest {
             repo_id: "op-repo".to_string(),
             old_op_head_ids: vec![vec![0x01; 3]],
-            new_op_head_id: vec![0x11; cc_common::OPERATION_ID_LENGTH],
+            new_op_head_id: vec![0x11; jj_server_common::OPERATION_ID_LENGTH],
         }))
         .await
         .unwrap_err();
@@ -72,7 +72,7 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
         .write_view(Request::new(WriteViewRequest {
             repo_id: "op-repo".to_string(),
             view: Some(View {
-                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: absent_local,
                 remote_bookmarks: HashMap::new(),
@@ -87,7 +87,7 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
         "feat@v1".to_string(),
         RefTarget {
             adds: vec![RefTargetTerm {
-                commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
             }],
             removes: vec![],
         },
@@ -107,7 +107,7 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
         .write_view(Request::new(WriteViewRequest {
             repo_id: "op-repo".to_string(),
             view: Some(View {
-                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: present_local,
                 remote_bookmarks: tracked_absent_remote,
@@ -135,7 +135,7 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
     svc.write_view(Request::new(WriteViewRequest {
         repo_id: "op-repo".to_string(),
         view: Some(View {
-            head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::new(),
             remote_bookmarks: tracked_absent_without_local,
@@ -160,7 +160,7 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
         .write_view(Request::new(WriteViewRequest {
             repo_id: "op-repo".to_string(),
             view: Some(View {
-                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: HashMap::new(),
                 remote_bookmarks: untracked_absent_without_local,
@@ -175,17 +175,17 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
     // remote bookmarks.
     let canceling_target = RefTarget {
         removes: vec![RefTargetTerm {
-            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
         }],
         adds: vec![RefTargetTerm {
-            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
         }],
     };
     let err = svc
         .write_view(Request::new(WriteViewRequest {
             repo_id: "op-repo".to_string(),
             view: Some(View {
-                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: HashMap::from([("main".to_string(), canceling_target.clone())]),
                 remote_bookmarks: HashMap::new(),
@@ -199,7 +199,7 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
         .write_view(Request::new(WriteViewRequest {
             repo_id: "op-repo".to_string(),
             view: Some(View {
-                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: HashMap::new(),
                 remote_bookmarks: HashMap::from([(
@@ -218,7 +218,7 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
     svc.write_view(Request::new(WriteViewRequest {
         repo_id: "op-repo".to_string(),
         view: Some(View {
-            head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::new(),
             remote_bookmarks: HashMap::from([(
@@ -238,7 +238,7 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
         .write_view(Request::new(WriteViewRequest {
             repo_id: "op-repo".to_string(),
             view: Some(View {
-                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: HashMap::from([(
                     "main".to_string(),
@@ -262,7 +262,7 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
             .write_view(Request::new(WriteViewRequest {
                 repo_id: "op-repo".to_string(),
                 view: Some(View {
-                    head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                    head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                     wc_commit_ids: HashMap::new(),
                     local_bookmarks: HashMap::new(),
                     remote_bookmarks: HashMap::from([(
@@ -271,7 +271,7 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
                             target: Some(RefTarget {
                                 removes: Vec::new(),
                                 adds: vec![RefTargetTerm {
-                                    commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+                                    commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
                                 }],
                             }),
                             is_tracked: true,
@@ -294,7 +294,7 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
             repo_id: "op-repo".to_string(),
             operation: Some(Operation {
                 view_id: view_id.clone(),
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 metadata: Some(OperationMetadata::default()),
                 commit_predecessors: vec![CommitPredecessors {
                     commit_id: vec![0xAA; 20],
@@ -313,7 +313,7 @@ async fn test_op_store_validates_identifiers_digests_views_and_operations() {
             repo_id: "op-repo".to_string(),
             operation: Some(Operation {
                 view_id,
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 metadata: Some(OperationMetadata::default()),
                 commit_predecessors: vec![
                     CommitPredecessors {
@@ -341,17 +341,17 @@ async fn test_op_store_dependency_checks_reject_missing_commits_parents_and_view
         .await
         .unwrap();
 
-    let missing_commit = vec![0xab; cc_common::COMMIT_ID_LENGTH];
-    let existing_commit = vec![0x11; cc_common::COMMIT_ID_LENGTH];
+    let missing_commit = vec![0xab; jj_server_common::COMMIT_ID_LENGTH];
+    let existing_commit = vec![0x11; jj_server_common::COMMIT_ID_LENGTH];
     store
         .put_commit(
             "dep-proj",
             &existing_commit,
-            &cc_common::backend::Commit {
+            &jj_server_common::backend::Commit {
                 commit_id: existing_commit.clone(),
-                change_id: vec![0x22; cc_common::CHANGE_ID_LENGTH],
-                parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-                root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                change_id: vec![0x22; jj_server_common::CHANGE_ID_LENGTH],
+                parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
                 description: "existing\n".to_string(),
                 ..Default::default()
             },
@@ -460,8 +460,8 @@ async fn test_op_store_dependency_checks_reject_missing_commits_parents_and_view
         .write_operation(Request::new(WriteOperationRequest {
             repo_id: "dep-repo".to_string(),
             operation: Some(Operation {
-                view_id: vec![0x99; cc_common::VIEW_ID_LENGTH],
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                view_id: vec![0x99; jj_server_common::VIEW_ID_LENGTH],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 metadata: Some(OperationMetadata::default()),
                 commit_predecessors: Vec::new(),
                 commit_predecessors_set: true,
@@ -477,7 +477,7 @@ async fn test_op_store_dependency_checks_reject_missing_commits_parents_and_view
             repo_id: "dep-repo".to_string(),
             operation: Some(Operation {
                 view_id: valid_view_id.clone(),
-                parents: vec![vec![0x88; cc_common::OPERATION_ID_LENGTH]],
+                parents: vec![vec![0x88; jj_server_common::OPERATION_ID_LENGTH]],
                 metadata: Some(OperationMetadata::default()),
                 commit_predecessors: Vec::new(),
                 commit_predecessors_set: true,
@@ -503,7 +503,7 @@ async fn test_op_store_dependency_checks_reject_missing_commits_parents_and_view
                 repo_id: "dep-repo".to_string(),
                 operation: Some(Operation {
                     view_id: valid_view_id.clone(),
-                    parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                    parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                     metadata: Some(OperationMetadata::default()),
                     commit_predecessors: bad_preds,
                     commit_predecessors_set: true,
@@ -526,12 +526,12 @@ async fn test_op_store_dependency_checks_reject_missing_commits_parents_and_view
             }),
             operation: Some(Operation {
                 view_id: Vec::new(),
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 metadata: Some(OperationMetadata::default()),
                 commit_predecessors: Vec::new(),
                 commit_predecessors_set: true,
             }),
-            old_op_head_ids: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            old_op_head_ids: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         }))
         .await
         .unwrap_err();
@@ -543,12 +543,12 @@ async fn test_op_store_dependency_checks_reject_missing_commits_parents_and_view
             view: Some(valid_view),
             operation: Some(Operation {
                 view_id: Vec::new(),
-                parents: vec![vec![0x77; cc_common::OPERATION_ID_LENGTH]],
+                parents: vec![vec![0x77; jj_server_common::OPERATION_ID_LENGTH]],
                 metadata: Some(OperationMetadata::default()),
                 commit_predecessors: Vec::new(),
                 commit_predecessors_set: true,
             }),
-            old_op_head_ids: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            old_op_head_ids: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         }))
         .await
         .unwrap_err();
@@ -569,10 +569,10 @@ async fn test_publish_operation_superseded_retry_does_not_resurrect_old_head() {
             .register_repo_in_project("pub-repo", Some("pub-proj"), None)
             .await
             .unwrap();
-        let svc = CommitCloudOpStoreService::new(store);
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let svc = JjServerOpStoreService::new(store);
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
         let root_view = View {
-            head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::new(),
             remote_bookmarks: HashMap::new(),
@@ -665,8 +665,8 @@ async fn test_resolve_operation_prefix_rpc_outcomes_and_validation() {
         .unwrap();
 
     let make_op = |desc: &str| Operation {
-        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
-        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         metadata: Some(OperationMetadata {
             description: desc.to_string(),
             ..Default::default()
@@ -674,10 +674,10 @@ async fn test_resolve_operation_prefix_rpc_outcomes_and_validation() {
         commit_predecessors: Vec::new(),
         commit_predecessors_set: true,
     };
-    let mut op_a = vec![0x00; cc_common::OPERATION_ID_LENGTH];
+    let mut op_a = vec![0x00; jj_server_common::OPERATION_ID_LENGTH];
     op_a[0] = 0xab;
     op_a[1] = 0x10;
-    let mut op_b = vec![0x00; cc_common::OPERATION_ID_LENGTH];
+    let mut op_b = vec![0x00; jj_server_common::OPERATION_ID_LENGTH];
     op_b[0] = 0xab;
     op_b[1] = 0x20;
     store
@@ -749,7 +749,7 @@ async fn test_resolve_operation_prefix_rpc_outcomes_and_validation() {
     );
     assert_eq!(
         root_match.matched_operation_id,
-        cc_common::ROOT_OPERATION_ID_BYTES
+        jj_server_common::ROOT_OPERATION_ID_BYTES
     );
 
     // Malformed hex -> INVALID_ARGUMENT
@@ -771,7 +771,7 @@ async fn test_update_op_heads_rejects_root_operation_id_as_new_head() {
         .await
         .unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
 
     // Reject virtual ROOT_OPERATION_ID before any non-root operation exists,
     // both on empty and root-parented updates.
@@ -800,7 +800,7 @@ async fn test_update_op_heads_rejects_root_operation_id_as_new_head() {
         .write_operation(Request::new(WriteOperationRequest {
             repo_id: "root-guard-repo".to_string(),
             operation: Some(Operation {
-                view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
                 parents: vec![root_op.clone()],
                 metadata: Some(OperationMetadata {
                     description: "initial op".to_string(),
@@ -854,25 +854,25 @@ async fn test_update_op_heads_rejects_root_operation_id_as_new_head() {
 async fn test_op_store_reconcile_kill_switch_and_pure_get_op_heads() {
     async fn seed_divergent_via_service(
         store: &CompositeStore,
-        svc: &CommitCloudOpStoreService,
+        svc: &JjServerOpStoreService,
         repo_id: &str,
         c1_byte: u8,
         c2_byte: u8,
     ) -> (Vec<u8>, Vec<u8>) {
         store.register_repo(repo_id, None).await.unwrap();
-        let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-        let c1 = vec![c1_byte; cc_common::COMMIT_ID_LENGTH];
-        let c2 = vec![c2_byte; cc_common::COMMIT_ID_LENGTH];
+        let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let c1 = vec![c1_byte; jj_server_common::COMMIT_ID_LENGTH];
+        let c2 = vec![c2_byte; jj_server_common::COMMIT_ID_LENGTH];
         for (cid, change_byte) in [(&c1, c1_byte), (&c2, c2_byte)] {
             store
                 .put_commit(
                     repo_id,
                     cid,
-                    &cc_common::backend::Commit {
+                    &jj_server_common::backend::Commit {
                         commit_id: cid.clone(),
-                        change_id: vec![change_byte; cc_common::CHANGE_ID_LENGTH],
-                        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-                        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                        change_id: vec![change_byte; jj_server_common::CHANGE_ID_LENGTH],
+                        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
                         description: format!("commit {change_byte}\n"),
                         ..Default::default()
                     },
@@ -945,14 +945,14 @@ async fn test_op_store_reconcile_kill_switch_and_pure_get_op_heads() {
     let store = Arc::new(CompositeStore::in_memory());
     // Seed `"quarantine-repo"` before enabling Quarantine because Quarantine also gates
     // `PublishOperation` and `UpdateOpHeads`.
-    let seed_svc = CommitCloudOpStoreService::new(store.clone());
+    let seed_svc = JjServerOpStoreService::new(store.clone());
     let (quar_a, quar_b) =
         seed_divergent_via_service(&store, &seed_svc, "quarantine-repo", 0x21, 0x22).await;
 
     let metrics = ServerMetrics::new();
     let kill_switch =
         ReconcileKillSwitch::try_from_repo_lists(["bypass-repo"], ["quarantine-repo"]).unwrap();
-    let svc = CommitCloudOpStoreService::with_metrics(store.clone(), metrics.clone())
+    let svc = JjServerOpStoreService::with_metrics(store.clone(), metrics.clone())
         .with_reconcile_kill_switch(kill_switch.clone());
     let cloned = svc.clone();
 
@@ -1014,7 +1014,10 @@ async fn test_op_store_reconcile_kill_switch_and_pure_get_op_heads() {
         .unwrap()
         .into_inner();
     assert!(!normal_resp.client_resolution_required);
-    assert_eq!(normal_resp.op_head.len(), cc_common::OPERATION_ID_LENGTH);
+    assert_eq!(
+        normal_resp.op_head.len(),
+        jj_server_common::OPERATION_ID_LENGTH
+    );
     let normal_heads = svc
         .get_op_heads(Request::new(GetOpHeadsRequest {
             repo_id: "normal-repo".to_string(),
@@ -1057,7 +1060,10 @@ async fn test_op_store_reconcile_kill_switch_and_pure_get_op_heads() {
         .unwrap()
         .into_inner();
     assert!(!cloned_merged.client_resolution_required);
-    assert_eq!(cloned_merged.op_head.len(), cc_common::OPERATION_ID_LENGTH);
+    assert_eq!(
+        cloned_merged.op_head.len(),
+        jj_server_common::OPERATION_ID_LENGTH
+    );
 
     let snap = metrics.snapshot();
     assert_eq!(snap.reconcile_client_fallback_total, 1);
@@ -1081,16 +1087,16 @@ async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them(
         store.register_repo(repo_id, None).await.unwrap();
         let mut commit_ids = Vec::with_capacity(bytes.len());
         for &b in bytes {
-            let cid = vec![b; cc_common::COMMIT_ID_LENGTH];
+            let cid = vec![b; jj_server_common::COMMIT_ID_LENGTH];
             store
                 .put_commit(
                     repo_id,
                     &cid,
-                    &cc_common::backend::Commit {
+                    &jj_server_common::backend::Commit {
                         commit_id: cid.clone(),
-                        change_id: vec![b; cc_common::CHANGE_ID_LENGTH],
-                        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-                        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+                        change_id: vec![b; jj_server_common::CHANGE_ID_LENGTH],
+                        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
                         description: format!("commit {b:#x}\n"),
                         ..Default::default()
                     },
@@ -1103,7 +1109,7 @@ async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them(
     }
 
     async fn persist_unreferenced_op(
-        svc: &CommitCloudOpStoreService,
+        svc: &JjServerOpStoreService,
         repo_id: &str,
         commit_id: Vec<u8>,
         parent_op: Vec<u8>,
@@ -1172,13 +1178,13 @@ async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them(
     };
 
     let store = Arc::new(CompositeStore::in_memory());
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let quar_commits = seed_repo_with_commits(&store, "quar-writes", &[0x41, 0x42, 0x43]).await;
     let bypass_commits = seed_repo_with_commits(&store, "bypass-writes", &[0x51, 0x52, 0x53]).await;
 
     // Seed an initial published head and a persisted-but-unpublished op on `"quar-writes"`
     // before enabling Quarantine so both UpdateOpHeads and PublishOperation have valid inputs.
-    let seed_svc = CommitCloudOpStoreService::new(store.clone());
+    let seed_svc = JjServerOpStoreService::new(store.clone());
     let quar_initial_head = seed_svc
         .publish_operation(Request::new(make_publish_req(
             "quar-writes",
@@ -1202,7 +1208,7 @@ async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them(
     let metrics = ServerMetrics::new();
     let kill_switch =
         ReconcileKillSwitch::try_from_repo_lists(["bypass-writes"], ["quar-writes"]).unwrap();
-    let svc = CommitCloudOpStoreService::with_metrics(store.clone(), metrics.clone())
+    let svc = JjServerOpStoreService::with_metrics(store.clone(), metrics.clone())
         .with_reconcile_kill_switch(kill_switch.clone());
     let cloned = svc.clone();
 
@@ -1358,7 +1364,7 @@ async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them(
     let auth_ks =
         ReconcileKillSwitch::try_from_repo_lists(Vec::<&str>::new(), [foreign_repo, own_repo])
             .unwrap();
-    let auth_svc = CommitCloudOpStoreService::with_metrics(store.clone(), auth_metrics.clone())
+    let auth_svc = JjServerOpStoreService::with_metrics(store.clone(), auth_metrics.clone())
         .with_actor_repo_suffix_enforcement(true)
         .with_reconcile_kill_switch(auth_ks);
     let actor = CallerIdentity {
@@ -1373,7 +1379,7 @@ async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them(
     let mut foreign_upd = Request::new(UpdateOpHeadsRequest {
         repo_id: foreign_repo.to_string(),
         old_op_head_ids: Vec::new(),
-        new_op_head_id: vec![0x99; cc_common::OPERATION_ID_LENGTH],
+        new_op_head_id: vec![0x99; jj_server_common::OPERATION_ID_LENGTH],
     });
     foreign_upd.extensions_mut().insert(actor.clone());
     assert_eq!(
@@ -1387,7 +1393,7 @@ async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them(
 
     let mut foreign_pub = Request::new(make_publish_req(
         foreign_repo,
-        vec![0x99; cc_common::COMMIT_ID_LENGTH],
+        vec![0x99; jj_server_common::COMMIT_ID_LENGTH],
         root_op.clone(),
         "foreign publish",
     ));
@@ -1411,7 +1417,7 @@ async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them(
     let mut own_upd = Request::new(UpdateOpHeadsRequest {
         repo_id: own_repo.to_string(),
         old_op_head_ids: Vec::new(),
-        new_op_head_id: vec![0x99; cc_common::OPERATION_ID_LENGTH],
+        new_op_head_id: vec![0x99; jj_server_common::OPERATION_ID_LENGTH],
     });
     own_upd.extensions_mut().insert(actor.clone());
     assert_eq!(
@@ -1421,7 +1427,7 @@ async fn test_op_store_quarantine_gates_op_head_writes_while_bypass_allows_them(
 
     let mut own_pub = Request::new(make_publish_req(
         own_repo,
-        vec![0x99; cc_common::COMMIT_ID_LENGTH],
+        vec![0x99; jj_server_common::COMMIT_ID_LENGTH],
         root_op,
         "own publish",
     ));

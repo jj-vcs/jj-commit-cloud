@@ -3,15 +3,15 @@ name: self-review
 description: >-
   Runs an isolated, revision-pinned adversarial code review on one or more
   local jj revisions, Git commits/branches, or exported pull request diff files
-  in jj-commit-cloud. Checks design-decision invariants against drift, jj_lib
-  trait contracts, Commit Cloud sync and storage invariants, Rust concurrency
+  in jj-server. Checks design-decision invariants against drift, jj_lib
+  trait contracts, JJ Server sync and commit storage invariants, Rust concurrency
   and panic safety, security boundaries, and test coverage. Use when asked to review or self-review a change, branch,
   commit stack, or pull request, or before opening or updating a pull request.
 ---
 
-# jj-commit-cloud Change Self-Review Skill
+# JJ Server Change Self-Review Skill
 
-Use this skill to review a local jj revision, a stack of jj revisions, a Git commit or branch, or an exported pull request diff (`pr.json` + `pr.diff`) in [jj-commit-cloud](https://github.com/jj-vcs/jj-commit-cloud) with the same rigor as an independent pull request review against `main`.
+Use this skill to review a local jj revision, a stack of jj revisions, a Git commit or branch, or an exported pull request diff (`pr.json` + `pr.diff`) in [jj-server](https://github.com/jj-vcs/jj-server) with the same rigor as an independent pull request review against `main`.
 
 ## Review Rules
 
@@ -94,11 +94,11 @@ Do not review the diff in a vacuum. Read the surrounding files **at `<commit_sha
      - *Milestone 1+:* Flag reject-only single-head CAS on `OpHeads`, omitting semantic fields from `Operation` hashing, retrying non-race errors in `ReconcileOpHeads`, dropping `client_resolution_required = true` handoff, or omitting local working-copy and sync locks in CLI commits.
      - *Milestone 2+:* Flag daemon flush barriers holding read-cache locks, or push-invalidation listeners triggering `ReconcileOpHeads`.
    - **[Process & Daemon Topology Drift](../../../docs/decisions/process-boundaries.md):**
-     - *On `main`:* Flag PTY CLI command forwarding, typed gRPC command-delegation forks replacing direct `jj_lib` CLI linkage, second authoritative local databases inside jj-cc-daemon, and VFS magic control files. Flag correctness-critical cross-RPC request or session state on jj-cc-server, including server-side sequence numbers, in-memory per-workspace write buffers, or handlers that wait for an earlier RPC (such as `wait_for_seq`); bounded, droppable pools, prepared-statement caches, metrics, singleflight deduplication, short-TTL auth/JWKS caches, rate limiters, and opt-in authorized read caches (per-request by default) are allowed. Flag storing raw tokens on disk, trusting unverified local JWT claims, keying new long-lived or server caches by rotating bearer tokens, or merging unguarded Milestone 2+ async write queues into Milestone 1 synchronous paths.
+     - *On `main`:* Flag PTY CLI command forwarding, typed gRPC command-delegation forks replacing direct `jj_lib` CLI linkage, second authoritative local databases inside jj-server-daemon, and VFS magic control files. Flag correctness-critical cross-RPC request or session state on jj-server, including server-side sequence numbers, in-memory per-workspace write buffers, or handlers that wait for an earlier RPC (such as `wait_for_seq`); bounded, droppable pools, prepared-statement caches, metrics, singleflight deduplication, short-TTL auth/JWKS caches, rate limiters, and opt-in authorized read caches (per-request by default) are allowed. Flag storing raw tokens on disk, trusting unverified local JWT claims, keying new long-lived or server caches by rotating bearer tokens, or merging unguarded Milestone 2+ async write queues into Milestone 1 synchronous paths.
      - *Milestone 2+ (and daemon retries):* Flag missing daemon retry-suppression markers on already-retried upstream errors, stateful SDK readers in any optional shared server cache, or async queues lacking synchronous pre-enqueue write-permission checks or fail-closed containment preventing references to unpersisted objects.
    - **[Hierarchy & Lifecycle Drift](../../../docs/decisions/hierarchy.md):**
      - *On `main`:* Flag collapsing Project, Repository, and Workspace scopes, or embedding usernames or sequential counters in new primary keys (including expanding legacy `Workspaces` key coupling to user principals). Flag omitting workspace-to-repository binding checks on RPCs taking both IDs, treating a null alias as deleted, allowing dual client-and-server workspace lifecycle transactions, or colocating concurrent mutating agents on one shared Repository.
-     - *Milestone 1+:* Flag regressing bounded Spanner repository delete batches, or forcing eager *O*(*N*<sup>2</sup>) cross-repository commit indexing without the `commit-cloud.sync-project-commits = false` opt-out.
+     - *Milestone 1+:* Flag regressing bounded Spanner repository delete batches, or forcing eager *O*(*N*<sup>2</sup>) cross-repository commit indexing without the `jj-server.sync-project-commits = false` opt-out.
    - **[Portability & Service Boundary Drift](../../../docs/decisions/portability-and-scale.md):**
      - *On `main`:* Flag Cargo feature-gating storage backends out of the default server binary, routing Spanner through PGAdapter, or retrying `RESOURCE_EXHAUSTED` (or remapping it to `DEADLINE_EXCEEDED`). Flag reading `$HOME` or user env vars or writing stdout/stderr from server-linked library code, shipping `synchronous_commit=off` or anonymous bearer fallbacks in production manifests, bundling remote build/provenance/console UIs into core VCS crates, or adding content-defined chunking without measured workload telemetry.
      - *Milestone 1+:* Flag mapping caller-recoverable errors to `INTERNAL`, using blanket `SERIALIZABLE` on PostgreSQL where row-locked `READ COMMITTED` is specified, or holding database locks across `BlobStore` I/O.
@@ -107,7 +107,7 @@ Do not review the diff in a vacuum. Read the surrounding files **at `<commit_sha
      - *Milestone 1+:* Flag bypassing the authorized store boundary with ambient handler DB or blob access, trusting client-supplied `actor-sub`/`actor-uid` claims, or omitting optional `path` fields on new or updated file and symlink RPCs needed for future path-scoped read restrictions.
      - *Planned:* Flag letting proxies bypass user-and-agent scope intersection, authorizing floating heads on scoped agent tokens, or using LLM prompts instead of deterministic server checks for policy enforcement.
 
-2. **Commit Cloud Protocol, Sync & `jj-lib` Semantics**
+2. **JJ Server Protocol, Sync & `jj-lib` Semantics**
    - **Digest & Signature Integrity:**
      - The server must compute and verify `CommitId`, `TreeId`, `FileId`, `SymlinkId`, `ViewId`, and `OperationId`.
      - Commit hashing must cover every `Commit` field affecting commit identity at `<commit_sha>` (cryptographic signatures, raw Git headers, `change-id` encoding, and conflicted root trees when present). Derive or verify `SecureSig.data` against canonical commit bytes instead of trusting it raw from the wire.
@@ -131,7 +131,7 @@ Do not review the diff in a vacuum. Read the surrounding files **at `<commit_sha
    - Check resource bounds: gRPC message and frame limits, streaming upload caps, clamped `page_size`, bounded background semaphores, and generation-pruned walks. Milestone 2+: check pre-side-effect quota checks with short-TTL negative caching kept separate from auth.
 
 5. **Build, Hygiene & Test Coverage**
-   - Verify automated unit or integration tests across all compiled backends in `<commit_sha>` for new conversions, error codes (`INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `OUT_OF_RANGE`, `UNIMPLEMENTED`), concurrency races, rollback paths, and cross-backend storage trait contracts. Verify that handler and CLI e2e tests run against a real jj-cc-server stack, and that SQL, DDL, locking, and blob-precondition changes are covered by real-engine tests rather than `MemoryMetadataStore` alone.
+   - Verify automated unit or integration tests across all compiled backends in `<commit_sha>` for new conversions, error codes (`INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `OUT_OF_RANGE`, `UNIMPLEMENTED`), concurrency races, rollback paths, and cross-backend storage trait contracts. Verify that handler and CLI e2e tests run against a real jj-server stack, and that SQL, DDL, locking, and blob-precondition changes are covered by real-engine tests rather than `MemoryMetadataStore` alone.
    - Verify Apache 2.0 license headers, `<= 25`-line `//!` module invariant headers on new or invariant-changing Rust modules, accurate `.proto` status/idempotency comments, public-clean wording with no internal codenames or machine-specific paths, and clean commit descriptions without CLA-triggering trailers.
 
 ### Step 4: Output Structured Review Report
@@ -167,5 +167,5 @@ Format the review using the exact layout below:
 Formatting rules for `## Findings`:
 
 - **One copyable 4-backtick `markdown` block per section (headings outside)**: Keep `### 🔴 Blocking Issues` and `### 🟡 Suggestions & Nitpicks` outside the code fences, and place all bullets for each section inside a single 4-backtick (` ````markdown `) fence so nested 3-backtick code blocks never close the fence early.
-- **Repository-relative paths only**: Use plain repository-relative paths and line numbers at `<commit_sha>` (for example, `` `server/src/backend.rs` (lines 34-70) ``). Never emit `/tmp/...`, `/Users/...`, `/home/...`, or `file://` URIs inside the copyable blocks.
+- **Repository-relative paths only**: Use plain repository-relative paths and line numbers at `<commit_sha>` (for example, `` `server/src/backend/mod.rs` (lines 34-70) ``). Never emit `/tmp/...`, `/Users/...`, `/home/...`, or `file://` URIs inside the copyable blocks.
 - **Empty sections**: When a section has zero findings, write `_None._` under the heading instead of an empty code block.

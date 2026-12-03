@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Persisted environment state (`.jj-cc/<env>.json`) for `cargo xtask` lifecycle commands.
+//! Persisted environment state (`.jj-server/<env>.json`) for `cargo xtask` lifecycle commands.
 //!
 //! # Authority and Crash-Safety Ordering
-//! `.jj-cc/` is created with mode `0700` on Unix and state files are written atomically via a
+//! `.jj-server/` is created with mode `0700` on Unix and state files are written atomically via a
 //! `0600` sibling temporary file renamed into place, preventing torn JSON reads or permissive
 //! windows when bearer tokens are stored. `"state"` is rejected as an `--env` name because
-//! `"default"` owns `.jj-cc/state.json`. All `*_created` ownership flags default to `false` so
+//! `"default"` owns `.jj-server/state.json`. All `*_created` ownership flags default to `false` so
 //! legacy state files never delete pre-existing shared storage.
 
 use std::fs;
@@ -143,7 +143,7 @@ pub struct EnvState {
     pub project_id: Option<String>,
     pub endpoints: Endpoints,
     pub auth: AuthMode,
-    /// Bearer token `up` configured on the server (`JJ_CC_SERVER_AUTH_TOKEN` or GKE Secret);
+    /// Bearer token `up` configured on the server (`JJ_SERVER_AUTH_TOKEN` or GKE Secret);
     /// `status`, `smoke`, and `bench` send it.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub auth_token: Option<String>,
@@ -208,7 +208,7 @@ pub fn cargo_target_dir(root: &Path) -> PathBuf {
 pub fn validate_env_name(env_name: &str) -> Result<String, String> {
     if env_name == "state" {
         return Err(
-            "invalid environment name 'state': reserved because 'default' owns `.jj-cc/state.json`"
+            "invalid environment name 'state': reserved because 'default' owns `.jj-server/state.json`"
                 .to_string(),
         );
     }
@@ -225,7 +225,7 @@ pub fn validate_env_name(env_name: &str) -> Result<String, String> {
 }
 
 pub fn state_file_path(root: &Path, env_name: &str) -> PathBuf {
-    let dir = root.join(".jj-cc");
+    let dir = root.join(".jj-server");
     if env_name == "default" {
         dir.join("state.json")
     } else {
@@ -309,10 +309,10 @@ mod tests {
             Some("http://127.0.0.1:8082".to_string()),
             AuthMode::None,
         );
-        st.resources.containers = vec!["jj-cc-default-us".to_string()];
+        st.resources.containers = vec!["jj-server-default-us".to_string()];
 
         let saved_path = save_state(tmp.path(), &st).unwrap();
-        assert_eq!(saved_path, tmp.path().join(".jj-cc").join("state.json"));
+        assert_eq!(saved_path, tmp.path().join(".jj-server").join("state.json"));
 
         let loaded = load_state(tmp.path(), "default").unwrap().unwrap();
         assert_eq!(loaded, st);
@@ -328,12 +328,12 @@ mod tests {
             "gcp",
             "cloud-run",
             "gcloud",
-            "https://jj-cc-server.a.run.app",
+            "https://jj-server.a.run.app",
             None,
             AuthMode::GcloudIdentityToken,
         );
         let saved_path = save_state(tmp.path(), &st).unwrap();
-        assert_eq!(saved_path, tmp.path().join(".jj-cc").join("gcp.json"));
+        assert_eq!(saved_path, tmp.path().join(".jj-server").join("gcp.json"));
         assert_eq!(load_state(tmp.path(), "gcp").unwrap(), Some(st));
     }
 
@@ -364,14 +364,14 @@ mod tests {
         st.auth_token = Some("secret-token".to_string());
         st.resources.processes = vec![ManagedProcess {
             pid: 4242,
-            command_marker: "start-iap-tunnel jj-cc-gce-us-central1".to_string(),
+            command_marker: "start-iap-tunnel jj-server-gce-us-central1".to_string(),
         }];
-        st.resources.kube_context = Some("gke_p_us-central1_jj-cc-cluster-gce".to_string());
-        st.resources.gke_auth_secret = Some("jj-cc-server-auth".to_string());
-        st.resources.gce_auth_secret = Some("jj-cc-gce-auth-token".to_string());
+        st.resources.kube_context = Some("gke_p_us-central1_jj-server-cluster-gce".to_string());
+        st.resources.gke_auth_secret = Some("jj-server-auth".to_string());
+        st.resources.gce_auth_secret = Some("jj-server-gce-auth-token".to_string());
         st.resources.kind_cluster_created = true;
-        st.resources.spanner_instance = Some("jj-cc-dev".to_string());
-        st.resources.spanner_database = Some("commit-cloud-gce".to_string());
+        st.resources.spanner_instance = Some("jj-server-dev".to_string());
+        st.resources.spanner_database = Some("jj-server-gce".to_string());
         st.resources.spanner_database_created = true;
         st.resources.gcs_buckets = vec!["shared".to_string(), "mine".to_string()];
         st.resources.gcs_buckets_created = vec!["mine".to_string()];
@@ -387,17 +387,17 @@ mod tests {
             "mode": "cloud-run",
             "runtime": "gcloud",
             "project_id": "p",
-            "endpoints": { "primary": "https://jj-cc-server.a.run.app" },
+            "endpoints": { "primary": "https://jj-server.a.run.app" },
             "auth": "gcloud-identity-token",
             "created_unix_secs": 1,
             "resources": {
                 "pids": [123],
-                "spanner_instance": "jj-cc-dev",
-                "spanner_database": "commit-cloud",
+                "spanner_instance": "jj-server-dev",
+                "spanner_database": "jj-server",
                 "gcs_buckets": ["p-jj-blobs-us-central1"]
             }
         }"#;
-        fs::create_dir_all(tmp.path().join(".jj-cc")).unwrap();
+        fs::create_dir_all(tmp.path().join(".jj-server")).unwrap();
         fs::write(state_file_path(tmp.path(), "old"), legacy).unwrap();
         let st = load_state(tmp.path(), "old").unwrap().unwrap();
         assert_eq!(st.resources.pids, vec![123]);
@@ -415,7 +415,7 @@ mod tests {
     fn state_dir_and_file_permissions_are_private_and_atomic() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join(".jj-cc");
+        let dir = tmp.path().join(".jj-server");
         let path = state_file_path(tmp.path(), "default");
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();

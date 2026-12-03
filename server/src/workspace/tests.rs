@@ -23,10 +23,10 @@ fn base_ws(workspace_name: &str) -> WorkspaceState {
         repo_id: "repo-1".to_string(),
         user: "alice".to_string(),
         workspace_name: workspace_name.to_string(),
-        commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-        operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
-        tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-        tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+        tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         conflict_labels: Vec::new(),
         sparse_patterns: vec![String::new()],
         sparse_patterns_set: true,
@@ -46,7 +46,7 @@ async fn test_workspace_conflict_labels_sqlite_cas_cursor_and_advisory_delete() 
         .register_repo_in_project("ws-repo", Some("ws-proj"), None)
         .await
         .unwrap();
-    let sqlite_svc = CommitCloudWorkspaceService::new(sqlite_store);
+    let sqlite_svc = JjServerWorkspaceService::new(sqlite_store);
 
     // Advisory DeleteWorkspace returns OK(false) on an unregistered repo.
     let del = sqlite_svc
@@ -60,13 +60,13 @@ async fn test_workspace_conflict_labels_sqlite_cas_cursor_and_advisory_delete() 
     assert!(!del.existed);
 
     // UpdateWorkspace persists conflict_labels on SQLite and round-trips via GetWorkspace and ListWorkspaces.
-    let empty_tree = cc_common::EMPTY_TREE_ID_BYTES.to_vec();
+    let empty_tree = jj_server_common::EMPTY_TREE_ID_BYTES.to_vec();
     let ws = WorkspaceState {
         repo_id: "ws-repo".to_string(),
         user: "alice@example.com".to_string(),
         workspace_name: "default".to_string(),
-        commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-        operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
         tree_id: empty_tree.clone(),
         tree_ids: vec![empty_tree.clone(), empty_tree.clone(), empty_tree.clone()],
         conflict_labels: vec!["left".to_string(), "base".to_string(), "right".to_string()],
@@ -115,13 +115,13 @@ async fn test_workspace_conflict_labels_sqlite_cas_cursor_and_advisory_delete() 
         .register_repo_in_project("mem-repo", Some("mem-proj"), None)
         .await
         .unwrap();
-    let mem_svc = CommitCloudWorkspaceService::new(mem_store);
+    let mem_svc = JjServerWorkspaceService::new(mem_store);
     let base_ws = WorkspaceState {
         repo_id: "mem-repo".to_string(),
         user: "bob@example.com".to_string(),
         workspace_name: "default".to_string(),
-        commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-        operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
         tree_id: empty_tree.clone(),
         tree_ids: vec![empty_tree.clone(), empty_tree.clone(), empty_tree.clone()],
         conflict_labels: Vec::new(),
@@ -141,7 +141,7 @@ async fn test_workspace_conflict_labels_sqlite_cas_cursor_and_advisory_delete() 
     let stale_cas = mem_svc
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(labeled_ws),
-            expected_operation_id: Some(vec![0xFF; cc_common::OPERATION_ID_LENGTH]),
+            expected_operation_id: Some(vec![0xFF; jj_server_common::OPERATION_ID_LENGTH]),
         }))
         .await
         .unwrap_err();
@@ -195,20 +195,20 @@ async fn test_sqlite_store_cas_and_concurrent_race() {
         .register_repo_in_project("repo-1", Some("proj-1"), None)
         .await
         .unwrap();
-    let svc = CommitCloudWorkspaceService::new(store.clone());
+    let svc = JjServerWorkspaceService::new(store.clone());
 
-    let op_init = vec![0x01; cc_common::OPERATION_ID_LENGTH];
+    let op_init = vec![0x01; jj_server_common::OPERATION_ID_LENGTH];
     let writer_ops: Vec<Vec<u8>> = (0..8u8)
-        .map(|i| vec![0x10 + i; cc_common::OPERATION_ID_LENGTH])
+        .map(|i| vec![0x10 + i; jj_server_common::OPERATION_ID_LENGTH])
         .collect();
     for op_id in std::iter::once(&op_init).chain(writer_ops.iter()) {
         store
             .put_operation(
                 "repo-1",
                 op_id,
-                &cc_common::op_store::Operation {
-                    view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
-                    parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                &jj_server_common::op_store::Operation {
+                    view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                    parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                     metadata: None,
                     commit_predecessors: Vec::new(),
                     commit_predecessors_set: true,
@@ -291,24 +291,24 @@ async fn test_check_working_copy_changes_conflicted_three_term_trees() {
         .register_repo_in_project("repo-1", Some("proj-1"), None)
         .await
         .unwrap();
-    let svc = CommitCloudWorkspaceService::new(store.clone());
-    let t1 = vec![0x11; cc_common::EMPTY_TREE_ID_BYTES.len()];
-    let t2 = vec![0x22; cc_common::EMPTY_TREE_ID_BYTES.len()];
-    let t3 = vec![0x33; cc_common::EMPTY_TREE_ID_BYTES.len()];
-    let t4 = vec![0x44; cc_common::EMPTY_TREE_ID_BYTES.len()];
+    let svc = JjServerWorkspaceService::new(store.clone());
+    let t1 = vec![0x11; jj_server_common::EMPTY_TREE_ID_BYTES.len()];
+    let t2 = vec![0x22; jj_server_common::EMPTY_TREE_ID_BYTES.len()];
+    let t3 = vec![0x33; jj_server_common::EMPTY_TREE_ID_BYTES.len()];
+    let t4 = vec![0x44; jj_server_common::EMPTY_TREE_ID_BYTES.len()];
     for t in [&t1, &t2, &t3, &t4] {
         store.put_tree("proj-1", t, &[]).await.unwrap();
     }
 
-    let commit_id = vec![0xaa; cc_common::COMMIT_ID_LENGTH];
+    let commit_id = vec![0xaa; jj_server_common::COMMIT_ID_LENGTH];
     store
         .put_commit(
             "proj-1",
             &commit_id,
-            &cc_common::backend::Commit {
+            &jj_server_common::backend::Commit {
                 commit_id: commit_id.clone(),
-                change_id: vec![0xbb; cc_common::CHANGE_ID_LENGTH],
-                parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                change_id: vec![0xbb; jj_server_common::CHANGE_ID_LENGTH],
+                parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 root_tree_id: vec![t1.clone(), t2.clone(), t3.clone()],
                 description: "conflicted commit".to_string(),
                 conflict_labels: vec!["side-a".into(), "base".into(), "side-b".into()],
@@ -381,14 +381,14 @@ async fn test_check_working_copy_changes_conflicted_three_term_trees() {
 async fn test_update_workspace_normalizes_empty_operation_id_and_validates_commit_id_early() {
     let store = Arc::new(CompositeStore::in_memory());
     store.register_repo("repo-norm", None).await.unwrap();
-    let svc = CommitCloudWorkspaceService::new(store.clone());
+    let svc = JjServerWorkspaceService::new(store.clone());
 
     // Malformed commit_id fails with INVALID_ARGUMENT BEFORE storage lookup (even on an
     // unregistered repo or with a non-existent operation_id).
     let mut bad_commit_unreg = base_ws("ws-bad");
     bad_commit_unreg.repo_id = "unregistered-repo".to_string();
     bad_commit_unreg.commit_id = vec![0xaa; 5];
-    bad_commit_unreg.operation_id = vec![0xee; cc_common::OPERATION_ID_LENGTH];
+    bad_commit_unreg.operation_id = vec![0xee; jj_server_common::OPERATION_ID_LENGTH];
     let err = svc
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(bad_commit_unreg),
@@ -415,21 +415,21 @@ async fn test_update_workspace_normalizes_empty_operation_id_and_validates_commi
     let returned_ws = created.workspace.expect("response workspace");
     assert_eq!(
         returned_ws.operation_id,
-        cc_common::ROOT_OPERATION_ID_BYTES.to_vec()
+        jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()
     );
     assert_eq!(
         returned_ws.commit_id,
-        cc_common::ROOT_COMMIT_ID_BYTES.to_vec()
+        jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()
     );
 
-    let next_op = vec![0x42; cc_common::OPERATION_ID_LENGTH];
+    let next_op = vec![0x42; jj_server_common::OPERATION_ID_LENGTH];
     store
         .put_operation(
             "repo-norm",
             &next_op,
-            &cc_common::op_store::Operation {
-                view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            &jj_server_common::op_store::Operation {
+                view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 metadata: None,
                 commit_predecessors: Vec::new(),
                 commit_predecessors_set: true,
@@ -457,19 +457,19 @@ async fn test_memory_store_cas_and_concurrent_race() {
         .register_repo_in_project("repo-1", Some("proj-1"), None)
         .await
         .unwrap();
-    let svc = CommitCloudWorkspaceService::new(store.clone());
+    let svc = JjServerWorkspaceService::new(store.clone());
 
-    let op1 = vec![0x11; cc_common::OPERATION_ID_LENGTH];
-    let op2 = vec![0x22; cc_common::OPERATION_ID_LENGTH];
-    let op3 = vec![0x33; cc_common::OPERATION_ID_LENGTH];
+    let op1 = vec![0x11; jj_server_common::OPERATION_ID_LENGTH];
+    let op2 = vec![0x22; jj_server_common::OPERATION_ID_LENGTH];
+    let op3 = vec![0x33; jj_server_common::OPERATION_ID_LENGTH];
     for op_id in [&op1, &op2, &op3] {
         store
             .put_operation(
                 "repo-1",
                 op_id,
-                &cc_common::op_store::Operation {
-                    view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
-                    parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                &jj_server_common::op_store::Operation {
+                    view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                    parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                     metadata: None,
                     commit_predecessors: Vec::new(),
                     commit_predecessors_set: true,
@@ -523,7 +523,7 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
         .register_repo_in_project("repo-1", Some("proj-1"), None)
         .await
         .unwrap();
-    let svc = CommitCloudWorkspaceService::new(store.clone());
+    let svc = JjServerWorkspaceService::new(store.clone());
 
     let t1 = vec![0x11; 20];
     let t2 = vec![0x22; 20];
@@ -630,7 +630,7 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
 
     // Missing non-root Commit -> FAILED_PRECONDITION.
     let mut missing_commit = base_ws("m5");
-    missing_commit.commit_id = vec![0x99; cc_common::COMMIT_ID_LENGTH];
+    missing_commit.commit_id = vec![0x99; jj_server_common::COMMIT_ID_LENGTH];
     assert_eq!(
         svc.update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(missing_commit),
@@ -643,15 +643,15 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
     );
 
     // Missing non-root View referenced by Operation -> FAILED_PRECONDITION.
-    let op_missing_view = vec![0x44; cc_common::OPERATION_ID_LENGTH];
+    let op_missing_view = vec![0x44; jj_server_common::OPERATION_ID_LENGTH];
     store
         .metadata()
         .put_operation(
             "repo-1",
             &op_missing_view,
-            &cc_common::op_store::Operation {
-                view_id: vec![0x55; cc_common::VIEW_ID_LENGTH],
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            &jj_server_common::op_store::Operation {
+                view_id: vec![0x55; jj_server_common::VIEW_ID_LENGTH],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 metadata: None,
                 commit_predecessors: Vec::new(),
                 commit_predecessors_set: true,
@@ -673,13 +673,13 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
     );
 
     // Empty commit_id with view lacking wc_commit_ids[workspace_name] -> INVALID_ARGUMENT.
-    let valid_view = vec![0x66; cc_common::VIEW_ID_LENGTH];
+    let valid_view = vec![0x66; jj_server_common::VIEW_ID_LENGTH];
     store
         .put_view(
             "repo-1",
             &valid_view,
-            &cc_common::op_store::View {
-                head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            &jj_server_common::op_store::View {
+                head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 wc_commit_ids: std::collections::HashMap::new(),
                 local_bookmarks: std::collections::HashMap::new(),
                 remote_bookmarks: std::collections::HashMap::new(),
@@ -687,14 +687,14 @@ async fn test_validation_matrix_conflict_labels_preconditions_and_byte_budget() 
         )
         .await
         .unwrap();
-    let op_empty_wc = vec![0x77; cc_common::OPERATION_ID_LENGTH];
+    let op_empty_wc = vec![0x77; jj_server_common::OPERATION_ID_LENGTH];
     store
         .put_operation(
             "repo-1",
             &op_empty_wc,
-            &cc_common::op_store::Operation {
+            &jj_server_common::op_store::Operation {
                 view_id: valid_view,
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 metadata: None,
                 commit_predecessors: Vec::new(),
                 commit_predecessors_set: true,
@@ -779,7 +779,7 @@ async fn test_list_workspaces_keyset_pagination_and_byte_budget() {
 
     for store in [mem_store, sqlite_store] {
         store.register_repo("repo-page", None).await.unwrap();
-        let svc = CommitCloudWorkspaceService::new(store);
+        let svc = JjServerWorkspaceService::new(store);
 
         // Empty repo yields empty page with no next_page_token.
         let empty = svc
@@ -918,7 +918,7 @@ async fn test_legacy_cursor_pagination_and_slash_workspace_names() {
             .register_repo_in_project("repo-1", Some("proj-1"), None)
             .await
             .unwrap();
-        let svc = CommitCloudWorkspaceService::new(store.clone());
+        let svc = JjServerWorkspaceService::new(store.clone());
 
         // Insert legacy rows directly into MetadataStore that would fail current
         // UpdateWorkspace validation (> 256 bytes, whitespace-only, control chars) plus a valid
@@ -1029,10 +1029,10 @@ async fn test_conflict_labels_legacy_normalization_and_view_commit_derivation() 
         .register_repo_in_project("repo-1", Some("proj-1"), None)
         .await
         .unwrap();
-    let svc = CommitCloudWorkspaceService::new(store.clone());
-    let t1 = vec![0x11; cc_common::EMPTY_TREE_ID_BYTES.len()];
-    let t2 = vec![0x22; cc_common::EMPTY_TREE_ID_BYTES.len()];
-    let t3 = vec![0x33; cc_common::EMPTY_TREE_ID_BYTES.len()];
+    let svc = JjServerWorkspaceService::new(store.clone());
+    let t1 = vec![0x11; jj_server_common::EMPTY_TREE_ID_BYTES.len()];
+    let t2 = vec![0x22; jj_server_common::EMPTY_TREE_ID_BYTES.len()];
+    let t3 = vec![0x33; jj_server_common::EMPTY_TREE_ID_BYTES.len()];
     for t in [&t1, &t2, &t3] {
         store.put_tree("proj-1", t, &[]).await.unwrap();
     }
@@ -1151,37 +1151,40 @@ async fn test_conflict_labels_legacy_normalization_and_view_commit_derivation() 
         .into_inner()
         .workspace
         .unwrap();
-    assert_eq!(norm_resp.commit_id, cc_common::ROOT_COMMIT_ID_BYTES);
-    assert_eq!(norm_resp.operation_id, cc_common::ROOT_OPERATION_ID_BYTES);
+    assert_eq!(norm_resp.commit_id, jj_server_common::ROOT_COMMIT_ID_BYTES);
+    assert_eq!(
+        norm_resp.operation_id,
+        jj_server_common::ROOT_OPERATION_ID_BYTES
+    );
     assert_eq!(norm_resp.tree_id, t1);
     assert_eq!(norm_resp.tree_ids, vec![t1.clone()]);
     assert_eq!(norm_resp.sparse_patterns, vec![String::new()]);
     assert!(norm_resp.sparse_patterns_set);
 
     // Server-side commit_id derivation from View.wc_commit_ids[workspace_name].
-    let derived_commit = vec![0xcc; cc_common::COMMIT_ID_LENGTH];
+    let derived_commit = vec![0xcc; jj_server_common::COMMIT_ID_LENGTH];
     store
         .put_commit(
             "proj-1",
             &derived_commit,
-            &cc_common::backend::Commit {
+            &jj_server_common::backend::Commit {
                 commit_id: derived_commit.clone(),
-                change_id: vec![0xdd; cc_common::CHANGE_ID_LENGTH],
-                parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                change_id: vec![0xdd; jj_server_common::CHANGE_ID_LENGTH],
+                parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                 root_tree_id: vec![t1.clone()],
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    let view_id = vec![0xee; cc_common::VIEW_ID_LENGTH];
+    let view_id = vec![0xee; jj_server_common::VIEW_ID_LENGTH];
     let mut wc_commit_ids = HashMap::new();
     wc_commit_ids.insert("derived-ws".to_string(), derived_commit.clone());
     store
         .put_view(
             "repo-1",
             &view_id,
-            &cc_common::op_store::View {
+            &jj_server_common::op_store::View {
                 head_ids: vec![derived_commit.clone()],
                 wc_commit_ids,
                 local_bookmarks: HashMap::new(),
@@ -1190,14 +1193,14 @@ async fn test_conflict_labels_legacy_normalization_and_view_commit_derivation() 
         )
         .await
         .unwrap();
-    let op_id = vec![0xfe; cc_common::OPERATION_ID_LENGTH];
+    let op_id = vec![0xfe; jj_server_common::OPERATION_ID_LENGTH];
     store
         .put_operation(
             "repo-1",
             &op_id,
-            &cc_common::op_store::Operation {
+            &jj_server_common::op_store::Operation {
                 view_id,
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 metadata: None,
                 commit_predecessors: Vec::new(),
                 commit_predecessors_set: true,
@@ -1259,8 +1262,8 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
-    use cc_common::backend::{Commit, TreeEntry};
-    use cc_common::op_store::{Operation, View};
+    use jj_server_common::backend::{Commit, TreeEntry};
+    use jj_server_common::op_store::{Operation, View};
 
     use crate::store::{
         BlobRecord, CommitId, MemoryMetadataStore, MetadataStore, OpId, StoreResult,
@@ -1703,12 +1706,12 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
 
         // Place the same content-addressed commit in both projects so commit validation alone
         // cannot mask a late `resolve_repo_project` call.
-        let commit_id = vec![0xab; cc_common::COMMIT_ID_LENGTH];
+        let commit_id = vec![0xab; jj_server_common::COMMIT_ID_LENGTH];
         let commit = Commit {
             commit_id: commit_id.clone(),
-            change_id: vec![0xcd; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            change_id: vec![0xcd; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             description: "shared commit".to_string(),
             ..Default::default()
         };
@@ -1721,9 +1724,9 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             .await
             .unwrap();
 
-        let op_id = vec![0x77; cc_common::OPERATION_ID_LENGTH];
+        let op_id = vec![0x77; jj_server_common::OPERATION_ID_LENGTH];
         let view_id = if swap_on_view {
-            let vid = vec![0x66; cc_common::VIEW_ID_LENGTH];
+            let vid = vec![0x66; jj_server_common::VIEW_ID_LENGTH];
             let mut wc_commit_ids = HashMap::new();
             wc_commit_ids.insert("ws-race".to_string(), commit_id.clone());
             store
@@ -1740,7 +1743,7 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
                 .unwrap();
             vid
         } else {
-            cc_common::ROOT_VIEW_ID_BYTES.to_vec()
+            jj_server_common::ROOT_VIEW_ID_BYTES.to_vec()
         };
         store
             .put_operation(
@@ -1748,7 +1751,7 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
                 &op_id,
                 &Operation {
                     view_id,
-                    parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                    parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                     ..Default::default()
                 },
             )
@@ -1761,7 +1764,7 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             hooked.swap_on_op.store(true, Ordering::SeqCst);
         }
 
-        let svc = CommitCloudWorkspaceService::new(store.clone());
+        let svc = JjServerWorkspaceService::new(store.clone());
         let mut ws = base_ws("ws-race");
         ws.repo_id = "repo-race".to_string();
         ws.operation_id = op_id;
@@ -1815,12 +1818,12 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             .await
             .unwrap();
 
-        let commit_id = vec![0xab; cc_common::COMMIT_ID_LENGTH];
+        let commit_id = vec![0xab; jj_server_common::COMMIT_ID_LENGTH];
         let commit = Commit {
             commit_id: commit_id.clone(),
-            change_id: vec![0xcd; cc_common::CHANGE_ID_LENGTH],
-            parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-            root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            change_id: vec![0xcd; jj_server_common::CHANGE_ID_LENGTH],
+            parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+            root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             description: "proj-a commit".to_string(),
             ..Default::default()
         };
@@ -1834,7 +1837,7 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
         store.put_workspace(&ws).await.unwrap();
 
         hooked.swap_on_workspace.store(true, Ordering::SeqCst);
-        let svc = CommitCloudWorkspaceService::new(store);
+        let svc = JjServerWorkspaceService::new(store);
         let err = svc
             .check_working_copy_changes(Request::new(CheckWorkingCopyChangesRequest {
                 repo_id: "repo-check-race".to_string(),
@@ -1873,14 +1876,14 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             .register_repo_in_project("repo-same-proj", Some("proj-a"), None)
             .await
             .unwrap();
-        let view_id = vec![0x61; cc_common::VIEW_ID_LENGTH];
-        let op_id = vec![0x71; cc_common::OPERATION_ID_LENGTH];
+        let view_id = vec![0x61; jj_server_common::VIEW_ID_LENGTH];
+        let op_id = vec![0x71; jj_server_common::OPERATION_ID_LENGTH];
         store
             .put_view(
                 "repo-same-proj",
                 &view_id,
                 &View {
-                    head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+                    head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
                     ..Default::default()
                 },
             )
@@ -1892,7 +1895,7 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
                 &op_id,
                 &Operation {
                     view_id,
-                    parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                    parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                     ..Default::default()
                 },
             )
@@ -1900,7 +1903,7 @@ async fn test_update_workspace_rejects_delete_and_reregister_between_op_lookup_a
             .unwrap();
 
         hooked.swap_on_put_workspace.store(true, Ordering::SeqCst);
-        let svc = CommitCloudWorkspaceService::new(store);
+        let svc = JjServerWorkspaceService::new(store);
         let mut ws = base_ws("ws-same-proj");
         ws.repo_id = "repo-same-proj".to_string();
         ws.operation_id = op_id;
@@ -1941,16 +1944,16 @@ async fn test_workspace_pk_repo_and_name_with_mutable_non_key_user() {
             .register_repo_in_project("repo-1", Some("proj-1"), None)
             .await
             .unwrap();
-        let op1 = vec![0x11; cc_common::OPERATION_ID_LENGTH];
-        let op2 = vec![0x22; cc_common::OPERATION_ID_LENGTH];
+        let op1 = vec![0x11; jj_server_common::OPERATION_ID_LENGTH];
+        let op2 = vec![0x22; jj_server_common::OPERATION_ID_LENGTH];
         for op_id in [&op1, &op2] {
             store
                 .put_operation(
                     "repo-1",
                     op_id,
-                    &cc_common::op_store::Operation {
-                        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
-                        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                    &jj_server_common::op_store::Operation {
+                        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                         metadata: None,
                         commit_predecessors: Vec::new(),
                         commit_predecessors_set: true,
@@ -1961,7 +1964,7 @@ async fn test_workspace_pk_repo_and_name_with_mutable_non_key_user() {
         }
 
         let metrics = ServerMetrics::new();
-        let svc = CommitCloudWorkspaceService::with_metrics(store, metrics.clone());
+        let svc = JjServerWorkspaceService::with_metrics(store, metrics.clone());
 
         // Arbitrary non-email user identifiers (agent, service-account, empty, email)
         // are accepted, and overwriting the same `(repo_id, workspace_name)` with different
@@ -2159,12 +2162,12 @@ async fn test_workspace_pk_repo_and_name_with_mutable_non_key_user() {
 
 #[tokio::test]
 async fn test_registered_repo_ids_are_accepted_by_workspace_service() {
-    use cc_common::backend::RegisterRepositoryRequest;
-    use cc_common::backend::backend_service_server::BackendService as _;
+    use jj_server_common::backend::RegisterRepositoryRequest;
+    use jj_server_common::backend::backend_service_server::BackendService as _;
 
     let store = Arc::new(CompositeStore::in_memory());
-    let backend_svc = crate::backend::CommitCloudBackendService::new(store.clone());
-    let workspace_svc = CommitCloudWorkspaceService::new(store);
+    let backend_svc = crate::backend::JjServerBackendService::new(store.clone());
+    let workspace_svc = JjServerWorkspaceService::new(store);
 
     let candidates = ["my-repo", "org/my-repo", "my repo", "team:repo", "dépôt"];
     let mut accepted = Vec::new();
@@ -2222,7 +2225,7 @@ async fn test_update_workspace_missing_commit_and_tree_evict_stale_project_cache
             ..Default::default()
         },
     ));
-    let svc = CommitCloudWorkspaceService::new(store.clone());
+    let svc = JjServerWorkspaceService::new(store.clone());
 
     // Case 1: repo deleted out-of-band while cached; missing commit check must verify live
     // metadata, evict the stale cache entry, and return NOT_FOUND (not stale FAILED_PRECONDITION).
@@ -2243,7 +2246,7 @@ async fn test_update_workspace_missing_commit_and_tree_evict_stale_project_cache
 
     let mut ws_missing_commit = base_ws("default");
     ws_missing_commit.repo_id = "ws-deleted".to_string();
-    ws_missing_commit.commit_id = vec![0x99; cc_common::COMMIT_ID_LENGTH];
+    ws_missing_commit.commit_id = vec![0x99; jj_server_common::COMMIT_ID_LENGTH];
     let err = svc
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(ws_missing_commit),
@@ -2279,8 +2282,8 @@ async fn test_update_workspace_missing_commit_and_tree_evict_stale_project_cache
 
     let mut ws_missing_tree = base_ws("default");
     ws_missing_tree.repo_id = "ws-rebound".to_string();
-    ws_missing_tree.tree_id = vec![0x88; cc_common::TREE_ID_LENGTH];
-    ws_missing_tree.tree_ids = vec![vec![0x88; cc_common::TREE_ID_LENGTH]];
+    ws_missing_tree.tree_id = vec![0x88; jj_server_common::TREE_ID_LENGTH];
+    ws_missing_tree.tree_ids = vec![vec![0x88; jj_server_common::TREE_ID_LENGTH]];
     let err = svc
         .update_workspace(Request::new(UpdateWorkspaceRequest {
             workspace: Some(ws_missing_tree),

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Local IPC discovery, on-demand process spawning, and Unix socket or loopback TCP
-//! transport connector for jj-cc-daemon.
+//! transport connector for jj-server-daemon.
 //!
 //! # Authority and Crash-Safety Ordering
 //! Runtime discovery reads `<state_dir>/daemon.json` after verifying that `<state_dir>` is a
@@ -56,10 +56,12 @@ pub use transport::{
     connect_or_spawn_daemon, probe_daemon_channel_health, probe_daemon_channel_health_any_version,
 };
 
-pub use cc_common::{DAEMON_WIRE_VERSION, DAEMON_WIRE_VERSION_HEADER, DAEMON_WIRE_VERSION_STR};
+pub use jj_server_common::{
+    DAEMON_WIRE_VERSION, DAEMON_WIRE_VERSION_HEADER, DAEMON_WIRE_VERSION_STR,
+};
 
-pub const UPSTREAM_HEADER: &str = "x-jj-cc-upstream";
-pub const DAEMON_SECRET_HEADER: &str = "x-jj-cc-daemon-secret";
+pub const UPSTREAM_HEADER: &str = "x-jj-server-upstream";
+pub const DAEMON_SECRET_HEADER: &str = "x-jj-server-daemon-secret";
 static DAEMON_PREF_CACHE: LazyLock<StdMutex<Option<(PathBuf, bool)>>> =
     LazyLock::new(|| StdMutex::new(None));
 
@@ -87,7 +89,7 @@ pub struct DaemonRuntimeInfo {
 pub fn check_daemon_wire_version(info: &DaemonRuntimeInfo) -> Result<(), String> {
     if info.wire_version != DAEMON_WIRE_VERSION {
         return Err(format!(
-            "CLI/daemon wire version mismatch: running jj-cc-daemon (pid {}) uses wire version {}, but this CLI expects wire version {DAEMON_WIRE_VERSION}; run `jj cc daemon stop` to restart the daemon",
+            "CLI/daemon wire version mismatch: running jj-server-daemon (pid {}) uses wire version {}, but this CLI expects wire version {DAEMON_WIRE_VERSION}; run `jj server daemon stop` to restart the daemon",
             info.pid, info.wire_version
         ));
     }
@@ -141,7 +143,7 @@ impl DaemonStatsView {
 
 pub fn default_daemon_state_dir() -> PathBuf {
     default_daemon_state_dir_from(
-        std::env::var("JJ_CC_DAEMON_DIR").ok().as_deref(),
+        std::env::var("JJ_SERVER_DAEMON_DIR").ok().as_deref(),
         std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
         &default_daemon_cache_dir(),
     )
@@ -160,7 +162,7 @@ fn default_daemon_state_dir_from(
     if let Some(xdg) = xdg_runtime
         && !xdg.trim().is_empty()
     {
-        return PathBuf::from(xdg).join("jj-commit-cloud");
+        return PathBuf::from(xdg).join("jj-server");
     }
     if cache_dir.as_os_str().is_empty() {
         PathBuf::new()
@@ -171,7 +173,7 @@ fn default_daemon_state_dir_from(
 
 pub fn default_daemon_cache_dir() -> PathBuf {
     default_daemon_cache_dir_from(
-        std::env::var("JJ_CC_CACHE_DIR").ok().as_deref(),
+        std::env::var("JJ_SERVER_CACHE_DIR").ok().as_deref(),
         std::env::var("XDG_CACHE_HOME").ok().as_deref(),
         std::env::home_dir().as_deref(),
     )
@@ -190,18 +192,18 @@ fn default_daemon_cache_dir_from(
     if let Some(xdg) = xdg_cache
         && !xdg.trim().is_empty()
     {
-        return PathBuf::from(xdg).join("jj-commit-cloud");
+        return PathBuf::from(xdg).join("jj-server");
     }
     if let Some(home_dir) = home
         && !home_dir.as_os_str().is_empty()
     {
-        return home_dir.join(".cache").join("jj-commit-cloud");
+        return home_dir.join(".cache").join("jj-server");
     }
     PathBuf::new()
 }
 
 pub fn user_daemon_config_path() -> PathBuf {
-    if let Ok(p) = std::env::var("JJ_CC_DAEMON_CONFIG")
+    if let Ok(p) = std::env::var("JJ_SERVER_DAEMON_CONFIG")
         && !p.trim().is_empty()
     {
         return PathBuf::from(p);
@@ -209,17 +211,12 @@ pub fn user_daemon_config_path() -> PathBuf {
     if let Ok(xdg_cfg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg_cfg.trim().is_empty()
     {
-        return PathBuf::from(xdg_cfg)
-            .join("jj-commit-cloud")
-            .join("daemon.toml");
+        return PathBuf::from(xdg_cfg).join("jj-server").join("daemon.toml");
     }
     if let Some(home) = std::env::home_dir()
         && !home.as_os_str().is_empty()
     {
-        return home
-            .join(".config")
-            .join("jj-commit-cloud")
-            .join("daemon.toml");
+        return home.join(".config").join("jj-server").join("daemon.toml");
     }
     PathBuf::new()
 }
@@ -230,7 +227,7 @@ pub fn set_user_daemon_enabled(
     let cfg_path = user_daemon_config_path();
     if cfg_path.as_os_str().is_empty() {
         return Err(
-            "cannot determine user config path; set HOME, XDG_CONFIG_HOME, or JJ_CC_DAEMON_CONFIG"
+            "cannot determine user config path; set HOME, XDG_CONFIG_HOME, or JJ_SERVER_DAEMON_CONFIG"
                 .into(),
         );
     }
@@ -328,7 +325,7 @@ fn verify_user_config_dir(_dir: &Path) -> std::io::Result<()> {
 }
 
 pub fn is_daemon_enabled() -> bool {
-    if let Ok(raw) = std::env::var("JJ_CC_USE_DAEMON") {
+    if let Ok(raw) = std::env::var("JJ_SERVER_USE_DAEMON") {
         let normalized = raw.trim().to_ascii_lowercase();
         if matches!(normalized.as_str(), "1" | "true" | "yes" | "on") {
             return true;
@@ -363,7 +360,7 @@ fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     if dir.as_os_str().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "cannot determine private per-user daemon directory; set XDG_RUNTIME_DIR, HOME, or JJ_CC_DAEMON_DIR",
+            "cannot determine private per-user daemon directory; set XDG_RUNTIME_DIR, HOME, or JJ_SERVER_DAEMON_DIR",
         ));
     }
     #[cfg(unix)]

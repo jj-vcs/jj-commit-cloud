@@ -22,7 +22,7 @@
 //! Compare-and-swap precondition checks normalize empty and root operation identifiers so
 //! retried workspace updates stay idempotent across clients.
 
-use cc_common::workspace::WorkspaceState;
+use jj_server_common::workspace::WorkspaceState;
 
 use super::CompositeStore;
 use crate::store::{StoreError, StoreResult, verify_optional_repo_project};
@@ -90,7 +90,7 @@ impl CompositeStore {
         validate_workspace_cas_inputs(workspace, expected_operation_id)?;
         let mut normalized = workspace.clone();
         if normalized.operation_id.is_empty() {
-            normalized.operation_id = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+            normalized.operation_id = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
         }
         #[allow(deprecated)]
         if normalized.tree_ids.is_empty() && !normalized.tree_id.is_empty() {
@@ -167,11 +167,11 @@ fn validate_workspace_cas_inputs(
     }
     if let Some(exp) = expected_operation_id
         && !exp.is_empty()
-        && exp.len() != cc_common::OPERATION_ID_LENGTH
+        && exp.len() != jj_server_common::OPERATION_ID_LENGTH
     {
         return Err(StoreError::InvalidArgument(format!(
             "expected_operation_id must be 0 or {} bytes (got {} bytes)",
-            cc_common::OPERATION_ID_LENGTH,
+            jj_server_common::OPERATION_ID_LENGTH,
             exp.len()
         )));
     }
@@ -188,7 +188,7 @@ pub(crate) fn check_workspace_cas_precondition(
     };
     fn normalize_op(op: &[u8]) -> &[u8] {
         if op.is_empty() {
-            &cc_common::ROOT_OPERATION_ID_BYTES[..]
+            &jj_server_common::ROOT_OPERATION_ID_BYTES[..]
         } else {
             op
         }

@@ -234,7 +234,7 @@ impl CacheScope {
     }
 
     /// Builds a [`CacheScope`] isolated by a server-verified stable caller key (64-char
-    /// lowercase hex SHA-256 from `x-jj-cc-caller-key`), domain-separated from raw
+    /// lowercase hex SHA-256 from `x-jj-server-caller-key`), domain-separated from raw
     /// `Authorization`-header fingerprints so rotating OIDC / Kubernetes tokens for the same
     /// verified principal share warm L1/L2 entries and authorization markers.
     pub fn new_with_verified_caller(

@@ -14,22 +14,22 @@
 
 use std::fs;
 
-// Initialize a commit cloud repository and verify that the type file returns commit_cloud for the op store and op heads store.
+// Initialize a JJ Server repository and verify that the type file returns jj_server for the op store and op heads store.
 #[tokio::test]
-async fn test_cc_init_op_store_type_returns_commit_cloud() {
+async fn test_server_init_op_store_type_returns_jj_server() {
     let workspace = testutils::TestWorkspace::init().await;
     let repo_path = workspace.repo_path();
 
     let op_store_type = fs::read_to_string(repo_path.join(".jj/repo/op_store/type"))
         .expect("op_store type file should exist");
-    assert_eq!(op_store_type.trim(), "commit_cloud");
+    assert_eq!(op_store_type.trim(), "jj_server");
 
     let op_heads_type = fs::read_to_string(repo_path.join(".jj/repo/op_heads/type"))
         .expect("op_heads type file should exist");
-    assert_eq!(op_heads_type.trim(), "commit_cloud");
+    assert_eq!(op_heads_type.trim(), "jj_server");
 }
 
-// Run jj operation, modify file, and verify that the commit cloud operation log returns the accurate result
+// Run jj operation, modify file, and verify that the JJ Server operation log returns the accurate result
 #[tokio::test]
 async fn test_op_log_succeeds_on_snapshot() {
     let workspace = testutils::TestWorkspace::init().await;

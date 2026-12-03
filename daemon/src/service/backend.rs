@@ -33,8 +33,8 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cc_common::backend::backend_service_server::BackendService;
-use cc_common::backend::*;
+use jj_server_common::backend::backend_service_server::BackendService;
+use jj_server_common::backend::*;
 use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
 

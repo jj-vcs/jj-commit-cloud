@@ -17,7 +17,7 @@
 //! # Authority and Crash-Safety Ordering
 //! Pre-validates options, verifies storage ownership preservation, and checks loopback tunnel
 //! ports before mutating state or creating compute resources. Each compute resource is persisted
-//! into `.jj-cc/<env>.json` before its creation command runs.
+//! into `.jj-server/<env>.json` before its creation command runs.
 //!
 //! # Cross-Process and RPC Boundaries
 //! GKE serves behind a `ClusterIP` service reached via loopback `kubectl port-forward`, and GCE
@@ -139,7 +139,7 @@ pub async fn up_gcp(
     let mut watched_children: Vec<WatchedChild> = Vec::new();
     match mode {
         GcpMode::CloudRun => {
-            let service = env_resource_name("jj-cc-server", env_name);
+            let service = env_resource_name("jj-server", env_name);
             ensure_cloud_run_service_absent(&gcloud, &opts.project_id, &opts.region, &service)?;
             state
                 .resources
@@ -182,8 +182,8 @@ pub async fn up_gcp(
             save_state(root, &state)?;
         }
         GcpMode::Gce => {
-            let fw_name = format!("jj-cc-{env_name}-allow-grpc");
-            let vm_tag = format!("jj-cc-{env_name}-server");
+            let fw_name = format!("jj-server-{env_name}-allow-grpc");
+            let vm_tag = format!("jj-server-{env_name}-server");
             ensure_absent(
                 &gcloud,
                 &[
@@ -227,7 +227,7 @@ pub async fn up_gcp(
             // port 8080. Store the token in Secret Manager (never in GCE instance metadata) and
             // grant only this secret's `secretAccessor` role to the VM service account.
             let gce_auth_token = generate_auth_token();
-            let gce_auth_secret = format!("jj-cc-{env_name}-auth-token");
+            let gce_auth_secret = format!("jj-server-{env_name}-auth-token");
             state.auth_token = Some(gce_auth_token.clone());
             state.resources.gce_auth_secret = Some(gce_auth_secret.clone());
             save_state(root, &state)?;
@@ -240,7 +240,7 @@ pub async fn up_gcp(
             )?;
 
             let zone_primary = select_gce_zone(&gcloud, &opts.project_id, &opts.region)?;
-            let vm_primary = format!("jj-cc-{env_name}-{}", opts.region);
+            let vm_primary = format!("jj-server-{env_name}-{}", opts.region);
             ensure_gce_vm_absent(&gcloud, &opts.project_id, &zone_primary, &vm_primary)?;
             state
                 .resources
@@ -282,7 +282,7 @@ pub async fn up_gcp(
 
             if let (Some(peer_reg), Some(peer_gcs)) = (&opts.peer_region, &peer_gcs_uri) {
                 let zone_peer = select_gce_zone(&gcloud, &opts.project_id, peer_reg)?;
-                let vm_peer = format!("jj-cc-{env_name}-{peer_reg}");
+                let vm_peer = format!("jj-server-{env_name}-{peer_reg}");
                 ensure_gce_vm_absent(&gcloud, &opts.project_id, &zone_peer, &vm_peer)?;
                 state
                     .resources
@@ -390,14 +390,14 @@ pub async fn up_gcp(
                     &proj_flag,
                     "--role=roles/iam.workloadIdentityUser",
                     &format!(
-                        "--member=serviceAccount:{}.svc.id.goog[default/jj-cc-server-ksa]",
+                        "--member=serviceAccount:{}.svc.id.goog[default/jj-server-ksa]",
                         opts.project_id
                     ),
                 ],
             )?;
 
-            // GKE manifest fails closed via `JJ_CC_SERVER_AUTH_TOKEN_FILE: /etc/jj-cc/auth/tokens`
-            // backed by Secret `jj-cc-server-auth`. Generate and persist the token before applying.
+            // GKE manifest fails closed via `JJ_SERVER_AUTH_TOKEN_FILE: /etc/jj-server/auth/tokens`
+            // backed by Secret `jj-server-auth`. Generate and persist the token before applying.
             let token = generate_auth_token();
             state.auth_token = Some(token.clone());
             state.resources.gke_auth_secret = Some(GKE_AUTH_SECRET_NAME.to_string());
@@ -414,7 +414,7 @@ pub async fn up_gcp(
                     "__GCS_PEER_BUCKETS__",
                     peer_gcs_uri.as_deref().unwrap_or(""),
                 );
-            let state_dir = root.join(".jj-cc");
+            let state_dir = root.join(".jj-server");
             ensure_private_dir(&state_dir)?;
             let rendered_path = state_dir.join(format!("gke-rendered-{env_name}.yaml"));
             fs::write(&rendered_path, rendered)?;
@@ -443,19 +443,19 @@ pub async fn up_gcp(
                     GKE_NAMESPACE,
                     "rollout",
                     "status",
-                    "deployment/jj-cc-server",
+                    "deployment/jj-server",
                     "--timeout=10m",
                 ])
                 .status()?;
             if !status.success() {
-                return Err("GKE deployment jj-cc-server did not become ready".into());
+                return Err("GKE deployment jj-server did not become ready".into());
             }
 
             // The Service is ClusterIP-only, so the server is never on a public IP. Reach it
             // through a local `kubectl port-forward`, managed like the GCE IAP tunnel.
             ensure_loopback_port_free(opts.local_port)?;
             println!(
-                "==> Starting kubectl port-forward 127.0.0.1:{} -> service/jj-cc-server:8080...",
+                "==> Starting kubectl port-forward 127.0.0.1:{} -> service/jj-server:8080...",
                 opts.local_port
             );
             let pf_log = state_dir.join(format!("{env_name}-port-forward.log"));
@@ -468,7 +468,7 @@ pub async fn up_gcp(
                     "--namespace",
                     GKE_NAMESPACE,
                     "port-forward",
-                    "service/jj-cc-server",
+                    "service/jj-server",
                     &port_spec,
                     "--address=127.0.0.1",
                 ],
@@ -526,7 +526,7 @@ fn deploy_cloud_run_region(
     println!("==> Deploying Cloud Run service {service} in {region}...");
     let peer_str = peer_gcs_uri.unwrap_or("");
     let env_arg = format!(
-        "--set-env-vars=^@^JJ_CC_ALLOW_UNAUTHENTICATED=true@STORE_TYPE=spanner@SPANNER_DATABASE={spanner_db_uri}@BLOB_STORE=gcs@GCS_BUCKET={gcs_uri}@GCS_PEER_BUCKETS={peer_str}"
+        "--set-env-vars=^@^JJ_SERVER_ALLOW_UNAUTHENTICATED=true@STORE_TYPE=spanner@SPANNER_DATABASE={spanner_db_uri}@BLOB_STORE=gcs@GCS_BUCKET={gcs_uri}@GCS_PEER_BUCKETS={peer_str}"
     );
     let proj_flag = format!("--project={project_id}");
     let reg_flag = format!("--region={region}");
@@ -582,8 +582,8 @@ fn extract_google_registry_host(image_uri: &str) -> Option<&str> {
 /// Renders a Container-Optimized OS startup script that fetches the bearer auth token from
 /// Secret Manager at boot (using the VM metadata server's OAuth2 token via `curl -K -` so neither
 /// token appears in instance metadata, logs, or process arguments), fails closed if the fetch or
-/// decode fails, writes a `0600` `/run/jjcc/env` file, configures Artifact Registry Docker auth
-/// when needed, pulls the pinned image, and starts `jj-cc-server`.
+/// decode fails, writes a `0600` `/run/jj-server/env` file, configures Artifact Registry Docker auth
+/// when needed, pulls the pinned image, and starts `jj-server`.
 pub(super) fn render_gce_startup_script(
     project_id: &str,
     auth_secret_name: &str,
@@ -649,9 +649,9 @@ pub(super) fn render_gce_startup_script(
         "#!/bin/bash\n\
          set -euo pipefail\n\
          \n\
-         install -d -m 0700 /run/jjcc /run/jjcc/home /run/jjcc/home/.docker\n\
-         export HOME=/run/jjcc/home\n\
-         export DOCKER_CONFIG=/run/jjcc/home/.docker\n\
+         install -d -m 0700 /run/jj-server /run/jj-server/home /run/jj-server/home/.docker\n\
+         export HOME=/run/jj-server/home\n\
+         export DOCKER_CONFIG=/run/jj-server/home/.docker\n\
          \n\
          ACCESS_TOKEN=\"$(curl -fsS --retry 5 --retry-delay 2 --retry-connrefused \\\n\
            -H 'Metadata-Flavor: Google' \\\n\
@@ -696,7 +696,7 @@ pub(super) fn render_gce_startup_script(
          (\n\
            umask 077\n\
            {{\n\
-             cat <<'__JJ_CC_ENV_EOF__'\n\
+             cat <<'__JJ_SERVER_ENV_EOF__'\n\
          HOST=0.0.0.0\n\
          PORT=8080\n\
          STORE_TYPE=spanner\n\
@@ -704,23 +704,23 @@ pub(super) fn render_gce_startup_script(
          SPANNER_DATABASE={spanner_db_uri}\n\
          GCS_BUCKET={gcs_uri}\n\
          GCS_PEER_BUCKETS={peer_str}\n\
-         __JJ_CC_ENV_EOF__\n\
-             printf 'JJ_CC_SERVER_AUTH_TOKEN=%s\\n' \"$AUTH_TOKEN\"\n\
-           }} > /run/jjcc/env.tmp\n\
-           chmod 0600 /run/jjcc/env.tmp\n\
-           mv -f /run/jjcc/env.tmp /run/jjcc/env\n\
+         __JJ_SERVER_ENV_EOF__\n\
+             printf 'JJ_SERVER_AUTH_TOKEN=%s\\n' \"$AUTH_TOKEN\"\n\
+           }} > /run/jj-server/env.tmp\n\
+           chmod 0600 /run/jj-server/env.tmp\n\
+           mv -f /run/jj-server/env.tmp /run/jj-server/env\n\
          )\n\
          unset AUTH_TOKEN\n\
          \n\
          {docker_auth_line}\
          docker pull {quoted_image}\n\
-         docker rm -f jj-cc-server >/dev/null 2>&1 || true\n\
-         docker run -d --name jj-cc-server --restart=always -p 8080:8080 --env-file /run/jjcc/env {quoted_image}\n"
+         docker rm -f jj-server >/dev/null 2>&1 || true\n\
+         docker run -d --name jj-server --restart=always -p 8080:8080 --env-file /run/jj-server/env {quoted_image}\n"
     ))
 }
 
 /// Creates a Container-Optimized OS VM running the server image via a startup script. The startup
-/// script fetches the bearer auth token from Secret Manager at boot into a `0600` `/run/jjcc/env`
+/// script fetches the bearer auth token from Secret Manager at boot into a `0600` `/run/jj-server/env`
 /// file passed to `docker run --env-file` so the token never appears in GCE instance metadata or
 /// process arguments and VPC-internal traffic (`default-allow-internal`) cannot reach the server
 /// unauthenticated. When `public_ip` is false, passes `--no-address` for IAP-only access.
@@ -860,7 +860,7 @@ pub(super) async fn spawn_iap_tunnel_with_retry(
     retry: IapTunnelRetry,
 ) -> Result<(ManagedProcess, WatchedChild), BoxError> {
     let log_path = root
-        .join(".jj-cc")
+        .join(".jj-server")
         .join(format!("{vm_name}-iap-tunnel.log"));
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, local_port));
     let deadline = Instant::now() + retry.timeout;

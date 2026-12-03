@@ -16,12 +16,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::sync::Arc;
 
-use cc_common::backend::Commit;
-use cc_common::op_store::op_store_service_server::OpStoreServiceServer;
-use cc_common::op_store::{RefTarget, RefTargetTerm};
-use cc_common::{CHANGE_ID_LENGTH, COMMIT_ID_LENGTH, ROOT_COMMIT_ID_BYTES};
 use gix::objs::WriteTo as _;
 use gix::prelude::Write as _;
+use jj_server_common::backend::Commit;
+use jj_server_common::op_store::op_store_service_server::OpStoreServiceServer;
+use jj_server_common::op_store::{RefTarget, RefTargetTerm};
+use jj_server_common::{CHANGE_ID_LENGTH, COMMIT_ID_LENGTH, ROOT_COMMIT_ID_BYTES};
 
 use super::*;
 
@@ -640,7 +640,7 @@ async fn target_git_repo_rollback_cleans_newly_created_dirs_and_preserves_existi
     .as_bytes()
     .to_vec();
     bad_commit.commit_id = commit_id.clone();
-    let initial_view = cc_common::op_store::View {
+    let initial_view = jj_server_common::op_store::View {
         head_ids: vec![commit_id.clone()],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::from([(
@@ -672,7 +672,9 @@ async fn target_git_repo_rollback_cleans_newly_created_dirs_and_preserves_existi
         tonic::transport::Server::builder()
             .add_service(OpStoreServiceServer::new(op_store))
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -1365,7 +1367,7 @@ async fn ensure_no_checked_out_branch_conflict_protects_linked_and_primary_workt
 
     // End-to-end `GitExporter::run` on `bare_repo_dir` targeting `wt-branch` fails before any
     // `ReadTree` RPC.
-    let fake_tree = vec![0xee; cc_common::TREE_ID_LENGTH];
+    let fake_tree = vec![0xee; jj_server_common::TREE_ID_LENGTH];
     let mut exp_commit = Commit {
         commit_id: Vec::new(),
         change_id: vec![0x51; CHANGE_ID_LENGTH],
@@ -1392,7 +1394,7 @@ async fn ensure_no_checked_out_branch_conflict_protects_linked_and_primary_workt
         read_file_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     let op_store = MockOpStoreService {
-        initial_view: cc_common::op_store::View {
+        initial_view: jj_server_common::op_store::View {
             head_ids: vec![exp_commit.commit_id.clone()],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::from([(
@@ -1417,7 +1419,9 @@ async fn ensure_no_checked_out_branch_conflict_protects_linked_and_primary_workt
         tonic::transport::Server::builder()
             .add_service(OpStoreServiceServer::new(op_store))
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -2011,7 +2015,7 @@ fn preflight_branch_ref_fast_forwards_and_topo_pruning_handle_diamonds_rewinds_a
     let mut make_commit = |parents: Vec<gix::hash::ObjectId>,
                            time: i64,
                            msg: &str,
-                           in_cloud: bool|
+                           in_server: bool|
      -> gix::hash::ObjectId {
         let commit_obj = gix::objs::Commit {
             tree: empty_tree,
@@ -2036,7 +2040,7 @@ fn preflight_branch_ref_fast_forwards_and_topo_pruning_handle_diamonds_rewinds_a
             .objects
             .write_buf(gix::objs::Kind::Commit, &buf)
             .unwrap();
-        if in_cloud {
+        if in_server {
             let cid = oid.as_bytes().to_vec();
             let parent_commit_ids = if parents.is_empty() {
                 vec![ROOT_COMMIT_ID_BYTES.to_vec()]
@@ -2062,7 +2066,7 @@ fn preflight_branch_ref_fast_forwards_and_topo_pruning_handle_diamonds_rewinds_a
     // Diamond merge graph in oldest-first topological order:
     //   base(0) -> left1(1) -> left2(2) --\
     //           \-> right1(3) -> right2(4) -> merge(5)
-    // Plus an unrelated branch other1(6) -> other2(7), and a local-only commit not in Commit Cloud.
+    // Plus an unrelated branch other1(6) -> other2(7), and a local-only commit not in JJ Server.
     let base = make_commit(vec![], 1_730_000_000, "base\n", true);
     let left1 = make_commit(vec![base], 1_730_000_100, "left1\n", true);
     let left2 = make_commit(vec![left1], 1_730_000_200, "left2\n", true);

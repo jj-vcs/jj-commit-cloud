@@ -19,10 +19,10 @@
 //! using insert-only mutations for new rows and transactional DML deletes so
 //! concurrent creates and updates surface as `StoreError::CasConflict`.
 
-use cc_common::workspace::WorkspaceState;
 use google_cloud_gax::error::rpc::Code as RpcCode;
 use google_cloud_spanner::mutation::Mutation;
 use google_cloud_spanner::statement::Statement;
+use jj_server_common::workspace::WorkspaceState;
 
 use super::codec::{
     decode_workspace_row, drain_first_row, is_already_exists, map_spanner_err,
@@ -81,7 +81,7 @@ impl SpannerMetadataStore {
         let is_cas = exp_owned.is_some();
         let required_op_id = (require_operation_exists
             && !ws.operation_id.is_empty()
-            && ws.operation_id.as_slice() != cc_common::ROOT_OPERATION_ID_BYTES)
+            && ws.operation_id.as_slice() != jj_server_common::ROOT_OPERATION_ID_BYTES)
             .then(|| ws.operation_id.clone());
 
         self.run_rw_tx(async move |tx| {

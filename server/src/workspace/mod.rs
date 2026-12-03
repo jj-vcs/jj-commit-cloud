@@ -42,8 +42,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use cc_common::workspace::workspace_service_server::WorkspaceService;
-use cc_common::workspace::*;
+use jj_server_common::workspace::workspace_service_server::WorkspaceService;
+use jj_server_common::workspace::*;
 use tonic::{Request, Response, Status};
 use tracing::info;
 
@@ -149,12 +149,12 @@ fn decode_workspace_cursor(token: &str) -> Result<String, Status> {
 }
 
 #[derive(Clone)]
-pub struct CommitCloudWorkspaceService {
+pub struct JjServerWorkspaceService {
     authorizer: AuthorizedStoreFactory,
     metrics: ServerMetrics,
 }
 
-impl CommitCloudWorkspaceService {
+impl JjServerWorkspaceService {
     pub fn new(store: Arc<CompositeStore>) -> Self {
         Self::with_metrics(store, ServerMetrics::new())
     }
@@ -180,7 +180,7 @@ impl CommitCloudWorkspaceService {
 }
 
 #[tonic::async_trait]
-impl WorkspaceService for CommitCloudWorkspaceService {
+impl WorkspaceService for JjServerWorkspaceService {
     async fn get_workspace(
         &self,
         request: Request<GetWorkspaceRequest>,
@@ -204,11 +204,11 @@ impl WorkspaceService for CommitCloudWorkspaceService {
         let expected_operation_id = req.expected_operation_id;
         if let Some(ref exp) = expected_operation_id
             && !exp.is_empty()
-            && exp.len() != cc_common::OPERATION_ID_LENGTH
+            && exp.len() != jj_server_common::OPERATION_ID_LENGTH
         {
             return Err(Status::invalid_argument(format!(
                 "UpdateWorkspaceRequest expected_operation_id must be 0 or {} bytes (got {} bytes)",
-                cc_common::OPERATION_ID_LENGTH,
+                jj_server_common::OPERATION_ID_LENGTH,
                 exp.len()
             )));
         }
@@ -239,10 +239,10 @@ impl WorkspaceService for CommitCloudWorkspaceService {
                 )));
             }
             for tid in &ws.tree_ids {
-                if tid.len() != cc_common::TREE_ID_LENGTH {
+                if tid.len() != jj_server_common::TREE_ID_LENGTH {
                     return Err(Status::invalid_argument(format!(
                         "workspace tree_ids entry must be {} bytes (got {} bytes)",
-                        cc_common::TREE_ID_LENGTH,
+                        jj_server_common::TREE_ID_LENGTH,
                         tid.len()
                     )));
                 }
@@ -254,10 +254,10 @@ impl WorkspaceService for CommitCloudWorkspaceService {
             }
             ws.tree_id = ws.tree_ids[0].clone();
         } else {
-            if ws.tree_id.len() != cc_common::TREE_ID_LENGTH {
+            if ws.tree_id.len() != jj_server_common::TREE_ID_LENGTH {
                 return Err(Status::invalid_argument(format!(
                     "workspace tree_id must be {} bytes (got {} bytes)",
-                    cc_common::TREE_ID_LENGTH,
+                    jj_server_common::TREE_ID_LENGTH,
                     ws.tree_id.len()
                 )));
             }
@@ -317,18 +317,18 @@ impl WorkspaceService for CommitCloudWorkspaceService {
         ws.sparse_patterns_set = true;
 
         if ws.operation_id.is_empty() {
-            ws.operation_id = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-        } else if ws.operation_id.len() != cc_common::OPERATION_ID_LENGTH {
+            ws.operation_id = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        } else if ws.operation_id.len() != jj_server_common::OPERATION_ID_LENGTH {
             return Err(Status::invalid_argument(format!(
                 "workspace operation_id must be {} bytes (got {} bytes)",
-                cc_common::OPERATION_ID_LENGTH,
+                jj_server_common::OPERATION_ID_LENGTH,
                 ws.operation_id.len()
             )));
         }
-        if !ws.commit_id.is_empty() && ws.commit_id.len() != cc_common::COMMIT_ID_LENGTH {
+        if !ws.commit_id.is_empty() && ws.commit_id.len() != jj_server_common::COMMIT_ID_LENGTH {
             return Err(Status::invalid_argument(format!(
                 "workspace commit_id must be {} bytes (got {} bytes)",
-                cc_common::COMMIT_ID_LENGTH,
+                jj_server_common::COMMIT_ID_LENGTH,
                 ws.commit_id.len()
             )));
         }
@@ -341,7 +341,7 @@ impl WorkspaceService for CommitCloudWorkspaceService {
 
         let mut derived_from_view: Option<Vec<u8>> = None;
         if !ws.operation_id.is_empty()
-            && ws.operation_id.as_slice() != cc_common::ROOT_OPERATION_ID_BYTES
+            && ws.operation_id.as_slice() != jj_server_common::ROOT_OPERATION_ID_BYTES
         {
             let op = match store
                 .get_operation_for_project(&ws.repo_id, &project_id, &ws.operation_id)
@@ -359,7 +359,7 @@ impl WorkspaceService for CommitCloudWorkspaceService {
                     )));
                 }
             };
-            if op.view_id.as_slice() != cc_common::ROOT_VIEW_ID_BYTES {
+            if op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES {
                 if ws.commit_id.is_empty() {
                     let view = match store
                         .get_view_for_project(&ws.repo_id, &project_id, &op.view_id)
@@ -400,9 +400,9 @@ impl WorkspaceService for CommitCloudWorkspaceService {
             if let Some(wc_id) = derived_from_view {
                 ws.commit_id = wc_id;
             } else if ws.operation_id.is_empty()
-                || ws.operation_id.as_slice() == cc_common::ROOT_OPERATION_ID_BYTES
+                || ws.operation_id.as_slice() == jj_server_common::ROOT_OPERATION_ID_BYTES
             {
-                ws.commit_id = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+                ws.commit_id = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
             } else {
                 return Err(Status::invalid_argument(format!(
                     "workspace commit_id is empty and operation {} has no wc_commit_ids entry for '{}'",
@@ -411,15 +411,15 @@ impl WorkspaceService for CommitCloudWorkspaceService {
                 )));
             }
         }
-        if ws.commit_id.len() != cc_common::COMMIT_ID_LENGTH {
+        if ws.commit_id.len() != jj_server_common::COMMIT_ID_LENGTH {
             return Err(Status::invalid_argument(format!(
                 "workspace commit_id must be {} bytes (got {} bytes)",
-                cc_common::COMMIT_ID_LENGTH,
+                jj_server_common::COMMIT_ID_LENGTH,
                 ws.commit_id.len()
             )));
         }
 
-        if ws.commit_id.as_slice() != cc_common::ROOT_COMMIT_ID_BYTES
+        if ws.commit_id.as_slice() != jj_server_common::ROOT_COMMIT_ID_BYTES
             && !store.has_commit(&project_id, &ws.commit_id).await?
         {
             store
@@ -436,7 +436,7 @@ impl WorkspaceService for CommitCloudWorkspaceService {
             .tree_ids
             .iter()
             .filter(|tid| {
-                tid.as_slice() != cc_common::EMPTY_TREE_ID_BYTES
+                tid.as_slice() != jj_server_common::EMPTY_TREE_ID_BYTES
                     && seen_trees.insert(tid.as_slice())
             })
             .cloned()
@@ -536,17 +536,17 @@ impl WorkspaceService for CommitCloudWorkspaceService {
         } else if !ws.tree_id.is_empty() {
             vec![ws.tree_id.clone()]
         } else {
-            vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()]
+            vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()]
         };
 
         let commit_tree_ids = if ws.commit_id.is_empty()
-            || ws.commit_id.as_slice() == cc_common::ROOT_COMMIT_ID_BYTES
+            || ws.commit_id.as_slice() == jj_server_common::ROOT_COMMIT_ID_BYTES
         {
-            vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()]
+            vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()]
         } else {
             let commit = store.get_commit(&project_id, &ws.commit_id).await?;
             if commit.root_tree_id.is_empty() {
-                vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()]
+                vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()]
             } else {
                 commit.root_tree_id
             }
@@ -555,11 +555,11 @@ impl WorkspaceService for CommitCloudWorkspaceService {
         let current_tree_id = current_tree_ids
             .first()
             .cloned()
-            .unwrap_or_else(|| cc_common::EMPTY_TREE_ID_BYTES.to_vec());
+            .unwrap_or_else(|| jj_server_common::EMPTY_TREE_ID_BYTES.to_vec());
         let commit_tree_id = commit_tree_ids
             .first()
             .cloned()
-            .unwrap_or_else(|| cc_common::EMPTY_TREE_ID_BYTES.to_vec());
+            .unwrap_or_else(|| jj_server_common::EMPTY_TREE_ID_BYTES.to_vec());
         let has_changes = current_tree_ids != commit_tree_ids;
 
         Ok(Response::new(CheckWorkingCopyChangesResponse {

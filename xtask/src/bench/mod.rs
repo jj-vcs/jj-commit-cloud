@@ -17,9 +17,9 @@
 //! # Cross-Process and RPC Boundaries
 //! Spawns `N` concurrent `jj` agent workspaces against an active `cargo xtask` environment or
 //! ephemeral SQLite server (with ambient server env variables sanitized), optionally routing
-//! through an isolated `jj-cc-daemon` instance guarded by [`BenchDaemonGuard`]. In
+//! through an isolated `jj-server-daemon` instance guarded by [`BenchDaemonGuard`]. In
 //! `--isolated-repos` mode, each agent gets a non-sequential UUIDv4 `repo_id` with
-//! `JJ_CC_SYNC_PROJECT_COMMITS=0` and repo-local `commit-cloud.sync-project-commits = false`.
+//! `JJ_SERVER_SYNC_PROJECT_COMMITS=0` and repo-local `jj-server.sync-project-commits = false`.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -41,24 +41,24 @@ use crate::smoke::{
 };
 use crate::state::{AuthMode, BoxError, cargo_target_dir, load_state, workspace_root};
 
-/// Ambient `jj` and `jj-cc-daemon` client environment variables cleared so host shell config
+/// Ambient `jj` and `jj-server-daemon` client environment variables cleared so host shell config
 /// cannot redirect benchmark subprocesses to an external socket or upstream server. `JJ_CONFIG`
 /// is set explicitly to `""` on each command so `jj` skips user and system config files across
 /// Linux, macOS, and Windows.
 const BENCH_SANITIZED_CLIENT_ENV_VARS: &[&str] = &[
-    "JJ_CC_SYNC_PROJECT_COMMITS",
-    "JJ_CC_DAEMON_SOCKET",
-    "JJ_CC_DAEMON_LISTEN",
-    "JJ_CC_DAEMON_CONFIG",
-    "JJ_CC_DAEMON_ALLOW_UPSTREAM",
-    "JJ_CC_DAEMON_MEMORY_MB",
-    "JJ_CC_DAEMON_MAX_DISK_CACHE_MB",
-    "JJ_CC_DAEMON_IDLE_SECS",
-    "JJ_CC_DISABLE_DISK_CACHE",
-    "JJ_CC_DAEMON_DIR",
-    "JJ_CC_CACHE_DIR",
-    "JJ_CC_DAEMON_BIN",
-    "JJ_CC_UPSTREAM",
+    "JJ_SERVER_SYNC_PROJECT_COMMITS",
+    "JJ_SERVER_DAEMON_SOCKET",
+    "JJ_SERVER_DAEMON_LISTEN",
+    "JJ_SERVER_DAEMON_CONFIG",
+    "JJ_SERVER_DAEMON_ALLOW_UPSTREAM",
+    "JJ_SERVER_DAEMON_MEMORY_MB",
+    "JJ_SERVER_DAEMON_MAX_DISK_CACHE_MB",
+    "JJ_SERVER_DAEMON_IDLE_SECS",
+    "JJ_SERVER_DISABLE_DISK_CACHE",
+    "JJ_SERVER_DAEMON_DIR",
+    "JJ_SERVER_CACHE_DIR",
+    "JJ_SERVER_DAEMON_BIN",
+    "JJ_SERVER_UPSTREAM",
 ];
 
 pub struct BenchOptions {
@@ -77,7 +77,7 @@ const ISOLATED_REPO_DISABLE_SYNC_ARGS: &[&str] = &[
     "config",
     "set",
     "--repo",
-    "commit-cloud.sync-project-commits",
+    "jj-server.sync-project-commits",
     "false",
 ];
 
@@ -108,7 +108,7 @@ fn validate_bench_target_options(opts: &BenchOptions) -> Result<Option<String>, 
     Ok(server_override)
 }
 
-/// Resolves the bearer token for benchmark clients, skipping ambient `JJ_CC_AUTH_TOKEN`
+/// Resolves the bearer token for benchmark clients, skipping ambient `JJ_SERVER_CLIENT_AUTH_TOKEN`
 /// resolution when targeting an unauthenticated local `--ephemeral` SQLite server.
 fn resolve_bench_bearer_token_with<F>(
     ephemeral: bool,
@@ -182,17 +182,17 @@ impl BenchDaemonGuard {
             cmd.env_remove(var);
         }
         cmd.current_dir(&self.cwd)
-            .args(["--no-pager", "cc", "daemon", "stop"])
+            .args(["--no-pager", "server", "daemon", "stop"])
             .env("JJ_CONFIG", "")
             .env("XDG_CONFIG_HOME", &self.xdg_dir)
-            .env("JJ_CC_USE_DAEMON", "1")
-            .env("JJ_CC_DAEMON_BIN", &self.daemon_bin)
-            .env("JJ_CC_DAEMON_DIR", &self.state_dir)
-            .env("JJ_CC_CACHE_DIR", &self.cache_dir)
+            .env("JJ_SERVER_USE_DAEMON", "1")
+            .env("JJ_SERVER_DAEMON_BIN", &self.daemon_bin)
+            .env("JJ_SERVER_DAEMON_DIR", &self.state_dir)
+            .env("JJ_SERVER_CACHE_DIR", &self.cache_dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if !self.sync_project_commits {
-            cmd.env("JJ_CC_SYNC_PROJECT_COMMITS", "0");
+            cmd.env("JJ_SERVER_SYNC_PROJECT_COMMITS", "0");
         }
         cmd
     }
@@ -218,7 +218,9 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
     let server_override = validate_bench_target_options(opts)?;
 
     let root = workspace_root();
-    let temp_dir = tempfile::Builder::new().prefix("jj-cc-bench-").tempdir()?;
+    let temp_dir = tempfile::Builder::new()
+        .prefix("jj-server-bench-")
+        .tempdir()?;
     let xdg_dir = temp_dir.path().join("xdg");
     fs::create_dir_all(&xdg_dir)?;
 
@@ -320,7 +322,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
                 sync_project_commits,
             },
             &[
-                OsStr::new("cc"),
+                OsStr::new("server"),
                 OsStr::new("daemon"),
                 OsStr::new("start"),
                 OsStr::new("--upstream"),
@@ -358,7 +360,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
             sync_project_commits,
         },
         &[
-            OsStr::new("cc"),
+            OsStr::new("server"),
             OsStr::new("init"),
             OsStr::new("--server"),
             OsStr::new(&target_url),
@@ -440,7 +442,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
                     &xdg,
                     cmd_opts,
                     &[
-                        OsStr::new("cc"),
+                        OsStr::new("server"),
                         OsStr::new("init"),
                         OsStr::new("--server"),
                         OsStr::new(url.as_str()),
@@ -470,7 +472,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
                     &xdg,
                     cmd_opts,
                     &[
-                        OsStr::new("cc"),
+                        OsStr::new("server"),
                         OsStr::new("clone"),
                         OsStr::new("--server"),
                         OsStr::new(url.as_str()),
@@ -634,7 +636,7 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
                 &xdg,
                 cmd_opts,
                 &[
-                    OsStr::new("cc"),
+                    OsStr::new("server"),
                     OsStr::new("clone"),
                     OsStr::new("--server"),
                     OsStr::new(url.as_str()),
@@ -713,7 +715,11 @@ pub async fn run_bench(opts: &BenchOptions) -> Result<(), BoxError> {
                 daemon_ctx: Some((dbin, &daemon_state_dir, &daemon_cache_dir)),
                 sync_project_commits,
             },
-            &[OsStr::new("cc"), OsStr::new("daemon"), OsStr::new("stop")],
+            &[
+                OsStr::new("server"),
+                OsStr::new("daemon"),
+                OsStr::new("stop"),
+            ],
         )
         .await
         .is_ok()
@@ -830,18 +836,18 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
 
 fn ensure_host_daemon_binary(root: &Path, release: bool) -> Result<PathBuf, BoxError> {
     let exe_name = if cfg!(windows) {
-        "jj-cc-daemon.exe"
+        "jj-server-daemon.exe"
     } else {
-        "jj-cc-daemon"
+        "jj-server-daemon"
     };
     let mut cmd = StdCommand::new("cargo");
     cmd.current_dir(root).args([
         "build",
         "--quiet",
         "-p",
-        "jj-commit-cloud-daemon",
+        "jj-server-daemon",
         "--bin",
-        "jj-cc-daemon",
+        "jj-server-daemon",
     ]);
     if release {
         cmd.arg("--release");
@@ -849,9 +855,9 @@ fn ensure_host_daemon_binary(root: &Path, release: bool) -> Result<PathBuf, BoxE
     let status = cmd.status()?;
     if !status.success() {
         return Err(if release {
-            "`cargo build --release -p jj-commit-cloud-daemon` failed"
+            "`cargo build --release -p jj-server-daemon` failed"
         } else {
-            "`cargo build -p jj-commit-cloud-daemon` failed"
+            "`cargo build -p jj-server-daemon` failed"
         }
         .into());
     }
@@ -865,28 +871,23 @@ async fn spawn_ephemeral_sqlite_server(
     release: bool,
 ) -> Result<EphemeralServer, BoxError> {
     let exe_name = if cfg!(windows) {
-        "jj-cc-server.exe"
+        "jj-server.exe"
     } else {
-        "jj-cc-server"
+        "jj-server"
     };
     let mut build_cmd = StdCommand::new("cargo");
-    build_cmd.current_dir(root).args([
-        "build",
-        "--quiet",
-        "-p",
-        "jj-commit-cloud-server",
-        "--bin",
-        "jj-cc-server",
-    ]);
+    build_cmd
+        .current_dir(root)
+        .args(["build", "--quiet", "-p", "jj-server", "--bin", "jj-server"]);
     if release {
         build_cmd.arg("--release");
     }
     let status = build_cmd.status()?;
     if !status.success() {
         return Err(if release {
-            "`cargo build --release -p jj-commit-cloud-server` failed"
+            "`cargo build --release -p jj-server` failed"
         } else {
-            "`cargo build -p jj-commit-cloud-server` failed"
+            "`cargo build -p jj-server` failed"
         }
         .into());
     }
@@ -918,7 +919,7 @@ async fn spawn_ephemeral_sqlite_server(
     let stdout = child
         .stdout
         .take()
-        .ok_or("failed to capture jj-cc-server stdout")?;
+        .ok_or("failed to capture jj-server stdout")?;
     let mut lines = BufReader::new(stdout).lines();
     let deadline = tokio::time::sleep(Duration::from_secs(10));
     tokio::pin!(deadline);
@@ -938,7 +939,7 @@ async fn spawn_ephemeral_sqlite_server(
                     None => {
                         let stderr_out = fs::read_to_string(&stderr_path).unwrap_or_default();
                         return Err(format!(
-                            "ephemeral jj-cc-server exited before binding (stderr: {})",
+                            "ephemeral jj-server exited before binding (stderr: {})",
                             stderr_out.trim()
                         )
                         .into());
@@ -948,7 +949,7 @@ async fn spawn_ephemeral_sqlite_server(
             _ = &mut deadline => {
                 let stderr_out = fs::read_to_string(&stderr_path).unwrap_or_default();
                 return Err(format!(
-                    "timed out waiting for ephemeral jj-cc-server (stderr: {})",
+                    "timed out waiting for ephemeral jj-server (stderr: {})",
                     stderr_out.trim()
                 )
                 .into());
@@ -984,20 +985,20 @@ fn build_bench_jj_command(
         .env("JJ_EMAIL", "bench@example.com");
 
     if !cmd_opts.sync_project_commits {
-        cmd.env("JJ_CC_SYNC_PROJECT_COMMITS", "0");
+        cmd.env("JJ_SERVER_SYNC_PROJECT_COMMITS", "0");
     }
     if let Some(tok) = cmd_opts.auth_token {
-        cmd.env("JJ_CC_AUTH_TOKEN", tok);
+        cmd.env("JJ_SERVER_CLIENT_AUTH_TOKEN", tok);
     } else {
-        cmd.env_remove("JJ_CC_AUTH_TOKEN");
+        cmd.env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN");
     }
     if let Some((daemon_bin, state_dir, cache_dir)) = cmd_opts.daemon_ctx {
-        cmd.env("JJ_CC_USE_DAEMON", "1")
-            .env("JJ_CC_DAEMON_BIN", daemon_bin)
-            .env("JJ_CC_DAEMON_DIR", state_dir)
-            .env("JJ_CC_CACHE_DIR", cache_dir);
+        cmd.env("JJ_SERVER_USE_DAEMON", "1")
+            .env("JJ_SERVER_DAEMON_BIN", daemon_bin)
+            .env("JJ_SERVER_DAEMON_DIR", state_dir)
+            .env("JJ_SERVER_CACHE_DIR", cache_dir);
     } else {
-        cmd.env("JJ_CC_USE_DAEMON", "0");
+        cmd.env("JJ_SERVER_USE_DAEMON", "0");
     }
     cmd
 }

@@ -114,7 +114,7 @@ fn test_sqlite_open_applies_private_permissions_to_created_dir_and_db() {
 
 fn test_view() -> View {
     View {
-        head_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        head_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::new(),
         remote_bookmarks: HashMap::new(),
@@ -139,7 +139,7 @@ async fn test_sqlite_publish_operation_tracks_published_flag_accurately() {
     let dir = tempfile::tempdir().unwrap();
     let meta = SqliteMetadataStore::open(&dir.path().join("pub_flag.db")).unwrap();
     meta.register_repo("repo-pub", None).await.unwrap();
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
     let view_id = vec![0xaa; 16];
     let view = test_view();
     meta.put_view("repo-pub", &view_id, &view).await.unwrap();
@@ -407,10 +407,10 @@ async fn test_sqlite_list_workspaces_page_and_negative_commit_sync_token_rejecti
             repo_id: "ws-repo".to_string(),
             user: user.to_string(),
             workspace_name: ws_name.to_string(),
-            commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-            operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
-            tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-            tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+            commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+            operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+            tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+            tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
             conflict_labels: Vec::new(),
             sparse_patterns: vec![String::new()],
             sparse_patterns_set: true,
@@ -425,10 +425,10 @@ async fn test_sqlite_list_workspaces_page_and_negative_commit_sync_token_rejecti
         repo_id: "ws-repo".to_string(),
         user: "sa-runner-01".to_string(),
         workspace_name: "a".to_string(),
-        commit_id: cc_common::ROOT_COMMIT_ID_BYTES.to_vec(),
-        operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
-        tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-        tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        commit_id: jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec(),
+        operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+        tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         conflict_labels: Vec::new(),
         sparse_patterns: vec![String::new()],
         sparse_patterns_set: true,
@@ -607,12 +607,12 @@ async fn test_sqlite_compare_and_swap_op_heads_succeeds_and_fails_on_mismatch() 
     let repo_id = "sqlite-cas-repo";
     meta.register_repo(repo_id, None).await.unwrap();
 
-    let root_op = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let head1 = vec![0x11; cc_common::OPERATION_ID_LENGTH];
-    let head2 = vec![0x22; cc_common::OPERATION_ID_LENGTH];
-    let head3 = vec![0x33; cc_common::OPERATION_ID_LENGTH];
-    let merged = vec![0x44; cc_common::OPERATION_ID_LENGTH];
-    let view_id = cc_common::ROOT_VIEW_ID_BYTES.to_vec();
+    let root_op = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let head1 = vec![0x11; jj_server_common::OPERATION_ID_LENGTH];
+    let head2 = vec![0x22; jj_server_common::OPERATION_ID_LENGTH];
+    let head3 = vec![0x33; jj_server_common::OPERATION_ID_LENGTH];
+    let merged = vec![0x44; jj_server_common::OPERATION_ID_LENGTH];
+    let view_id = jj_server_common::ROOT_VIEW_ID_BYTES.to_vec();
     for op_id in [&head1, &head2, &head3, &merged] {
         meta.put_operation(
             repo_id,
@@ -655,15 +655,15 @@ async fn test_sqlite_reopen_preserves_disk_data() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("reopen_test.db");
 
-    let commit_id = vec![0x10; cc_common::COMMIT_ID_LENGTH];
-    let tree_id = vec![0x20; cc_common::TREE_ID_LENGTH];
-    let blob_id = vec![0x30; cc_common::FILE_ID_LENGTH];
-    let view_id = vec![0x40; cc_common::VIEW_ID_LENGTH];
-    let op_id = vec![0x50; cc_common::OPERATION_ID_LENGTH];
+    let commit_id = vec![0x10; jj_server_common::COMMIT_ID_LENGTH];
+    let tree_id = vec![0x20; jj_server_common::TREE_ID_LENGTH];
+    let blob_id = vec![0x30; jj_server_common::FILE_ID_LENGTH];
+    let view_id = vec![0x40; jj_server_common::VIEW_ID_LENGTH];
+    let op_id = vec![0x50; jj_server_common::OPERATION_ID_LENGTH];
     let commit = Commit {
         commit_id: commit_id.clone(),
-        change_id: vec![0x11; cc_common::CHANGE_ID_LENGTH],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        change_id: vec![0x11; jj_server_common::CHANGE_ID_LENGTH],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
         root_tree_id: vec![tree_id.clone()],
         description: "persisted\n".to_string(),
         ..Default::default()
@@ -682,7 +682,7 @@ async fn test_sqlite_reopen_preserves_disk_data() {
     let view = test_view();
     let op = test_op(
         &view_id,
-        vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+        vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         "persisted op",
     );
 
@@ -720,7 +720,7 @@ async fn test_sqlite_reopen_preserves_disk_data() {
                 &view,
                 &op_id,
                 &op,
-                &[cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                &[jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
             )
             .await
             .unwrap();

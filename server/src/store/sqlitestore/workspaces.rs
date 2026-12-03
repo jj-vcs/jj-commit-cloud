@@ -23,7 +23,7 @@
 //! Workspace compare-and-swap updates serialize under the SQLite writer lock without
 //! read-modify-write races, and paginated listings return deterministic keyset order.
 
-use cc_common::workspace::WorkspaceState;
+use jj_server_common::workspace::WorkspaceState;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::SqliteMetadataStore;
@@ -163,7 +163,7 @@ impl SqliteMetadataStore {
         let expected_op = expected_operation_id.map(|b| b.to_vec());
         let required_op_id = (require_operation_exists
             && !ws.operation_id.is_empty()
-            && ws.operation_id.as_slice() != cc_common::ROOT_OPERATION_ID_BYTES)
+            && ws.operation_id.as_slice() != jj_server_common::ROOT_OPERATION_ID_BYTES)
             .then(|| ws.operation_id.clone());
         self.with_write_conn(move |conn| {
             let tx = conn

@@ -35,8 +35,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
-use cc_common::ROOT_COMMIT_ID_BYTES;
-use cc_common::backend::Commit;
+use jj_server_common::ROOT_COMMIT_ID_BYTES;
+use jj_server_common::backend::Commit;
 
 use super::git_repo::git_command;
 
@@ -354,7 +354,7 @@ fn register_git_ref(
 /// remotes containing `'@'`, which cannot be encoded unambiguously in `<bookmark>@<remote>`), and
 /// tags make commits visible. `refs/jj/keep/*`, `refs/stash`, `refs/notes/*`, `refs/pull/*`, and
 /// other namespaces hold commits that jj does not show. Tags only keep their commits visible
-/// because the cloud `View` has no tags yet.
+/// because the server `View` has no tags yet.
 fn is_importable_git_ref_bytes(full_name: &[u8]) -> bool {
     if let Some(remote_ref) = full_name.strip_prefix(b"refs/remotes/") {
         return remote_ref
@@ -631,7 +631,7 @@ fn non_fast_forward_batch_error(
     non_ff_errors: &[String],
 ) -> Box<dyn std::error::Error + Send + Sync> {
     format!(
-        "Refusing non-fast-forward Git branch update(s):\n{}\nRe-run `jj cc export-git --force` to overwrite existing diverged branches, or reconcile them first.",
+        "Refusing non-fast-forward Git branch update(s):\n{}\nRe-run `jj server export-git --force` to overwrite existing diverged branches, or reconcile them first.",
         non_ff_errors.join("\n")
     )
     .into()
@@ -670,7 +670,7 @@ fn collect_local_boundary_parents(
     boundary
 }
 
-/// Preflights fast-forward ancestry for existing branch refs against the loaded Commit Cloud
+/// Preflights fast-forward ancestry for existing branch refs against the loaded JJ Server
 /// `commit_map` and already-present commits in `repo`'s ODB before fetching trees/blobs or
 /// writing loose objects into `repo`.
 ///
@@ -966,7 +966,7 @@ pub(super) fn write_git_refs(
                 log: LogChange {
                     mode: RefLog::AndReference,
                     force_create_reflog: false,
-                    message: "jj cc export-git".into(),
+                    message: "jj server export-git".into(),
                 },
                 expected: update.expected,
                 new: update.new,
@@ -982,7 +982,7 @@ pub(super) fn write_git_refs(
         .committer()
         .transpose()?
         .unwrap_or(gix::actor::SignatureRef {
-            name: "jj cc export-git".into(),
+            name: "jj server export-git".into(),
             email: "".into(),
             time: fallback_time_str,
         });

@@ -14,7 +14,7 @@ Apply these conventions alongside [AGENTS.md](../AGENTS.md) when drafting or edi
 * **Direct Language (No `-ly` Adverbs or Weasel Words):** Strip subjective `-ly` adverbs (*typically*, *seamlessly*, *easily*, *simply*, *significantly*), marketing adjectives (*robust*, *revolutionary*), and weasel words. Substantiate superlatives with measurements.
 * **Propose, Don't Oppose:** Open sentences with affirmative descriptions rather than opposition ("Rather than...", "Instead of...", "Unlike Git...").
 * **Headings, Lists, and Dashes:** Use unnumbered, unbolded headings (`# Title`, `## Section`), bold only short bullet lead-in labels (`* **Latency:** ...`) in flat lists, avoid stuffed parentheticals, and use periods, commas, or colons instead of em dashes or clause-separating dashes.
-* **Naming and Backticks:** Refer to the VCS as jj (mention "Jujutsu" at most once in [README.md](../README.md)). Reserve backticks for CLI invocations (`jj status`, `jj fix -s @`), flags (`--store-type`), environment variables, and literal code/file identifiers (`BackendService`, `OpStoreService`, `CommitId`, `Merge<TreeId>`). Write project, binary, and cloud service names without backticks (jj, jj-commit-cloud, jj-cc-server, jj-vfs, [Cloud Spanner](https://cloud.google.com/spanner), [Cloud Storage](https://cloud.google.com/storage)), linking first mentions.
+* **Naming and Backticks:** Refer to the VCS as jj (mention "Jujutsu" at most once in [README.md](../README.md)). Reserve backticks for CLI invocations (`jj status`, `jj fix -s @`), flags (`--store-type`), environment variables, and literal code/file identifiers (`BackendService`, `OpStoreService`, `CommitId`, `Merge<TreeId>`). Write project, binary, and cloud service names without backticks (jj, JJ Server, jj-server, jj-server-daemon, jj-vfs, [Cloud Spanner](https://cloud.google.com/spanner), [Cloud Storage](https://cloud.google.com/storage)), linking first mentions.
 * **Relative In-Repo Links:** Link repository files with relative paths without backticks, such as [server/src/store/mod.rs](../server/src/store/mod.rs), so links work across forks and branches. Never include `file:///` links.
 
 ## Diagram Conventions (Mermaid)
@@ -36,9 +36,9 @@ flowchart TD
     classDef server fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
     classDef store fill:#4C7BD924,stroke:#4C7BD9,stroke-width:1.5px;
 
-    Cli("jj CLI<br/>Standard jj + jj cc"):::client
-    Lib("cc-lib<br/>Backend & OpStore"):::client
-    Server("jj-cc-server<br/>BackendService & OpStoreService"):::server
+    Cli("jj CLI<br/>Standard jj + jj server"):::client
+    Lib("jj-server-lib<br/>Backend & OpStore"):::client
+    Server("jj-server<br/>BackendService & OpStoreService"):::server
     Store[("CompositeStore<br/>MetadataStore & BlobStore")]:::store
 
     Cli --> Lib -->|"HTTP/2 gRPC"| Server --> Store

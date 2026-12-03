@@ -18,25 +18,23 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use cc_common::backend::backend_service_client::BackendServiceClient;
-use cc_common::backend::backend_service_server::BackendServiceServer;
-use cc_common::backend::*;
-use cc_common::op_store::op_store_service_client::OpStoreServiceClient;
-use cc_common::op_store::op_store_service_server::OpStoreServiceServer;
-use cc_common::op_store::*;
-use cc_common::workspace::workspace_service_client::WorkspaceServiceClient;
-use cc_common::workspace::workspace_service_server::WorkspaceServiceServer;
-use cc_common::workspace::*;
-use jj_commit_cloud_server::backend::CommitCloudBackendService;
-use jj_commit_cloud_server::metrics::{
-    MetricsLayer, ServerMetrics, StatzSnapshot, bind_and_serve_metrics,
-};
-use jj_commit_cloud_server::op_store::CommitCloudOpStoreService;
-use jj_commit_cloud_server::store::{
+use jj_server::backend::JjServerBackendService;
+use jj_server::metrics::{MetricsLayer, ServerMetrics, StatzSnapshot, bind_and_serve_metrics};
+use jj_server::op_store::JjServerOpStoreService;
+use jj_server::store::{
     CompositeStore, MemoryBlobStore, MemoryMetadataStore, MetadataStore, ReplicatedBlobStore,
     ReplicatedBlobStoreConfig,
 };
-use jj_commit_cloud_server::workspace::CommitCloudWorkspaceService;
+use jj_server::workspace::JjServerWorkspaceService;
+use jj_server_common::backend::backend_service_client::BackendServiceClient;
+use jj_server_common::backend::backend_service_server::BackendServiceServer;
+use jj_server_common::backend::*;
+use jj_server_common::op_store::op_store_service_client::OpStoreServiceClient;
+use jj_server_common::op_store::op_store_service_server::OpStoreServiceServer;
+use jj_server_common::op_store::*;
+use jj_server_common::workspace::workspace_service_client::WorkspaceServiceClient;
+use jj_server_common::workspace::workspace_service_server::WorkspaceServiceServer;
+use jj_server_common::workspace::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tonic::{Code, Request};
@@ -75,9 +73,9 @@ async fn http_get(addr: SocketAddr, path: &str) -> (u16, HashMap<String, String>
 fn sample_commit(desc: &str, change_byte: u8) -> Commit {
     Commit {
         commit_id: Vec::new(),
-        change_id: vec![change_byte; cc_common::CHANGE_ID_LENGTH],
-        parent_commit_ids: vec![cc_common::ROOT_COMMIT_ID_BYTES.to_vec()],
-        root_tree_id: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        change_id: vec![change_byte; jj_server_common::CHANGE_ID_LENGTH],
+        parent_commit_ids: vec![jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec()],
+        root_tree_id: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         description: desc.to_string(),
         author: Some(Signature {
             name: "Alice".to_string(),
@@ -162,9 +160,9 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
     let grpc_addr = grpc_listener.local_addr().unwrap();
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
 
-    let backend_svc = CommitCloudBackendService::with_metrics(store.clone(), metrics.clone());
-    let op_store_svc = CommitCloudOpStoreService::with_metrics(store.clone(), metrics.clone());
-    let workspace_svc = CommitCloudWorkspaceService::with_metrics(store.clone(), metrics.clone());
+    let backend_svc = JjServerBackendService::with_metrics(store.clone(), metrics.clone());
+    let op_store_svc = JjServerOpStoreService::with_metrics(store.clone(), metrics.clone());
+    let workspace_svc = JjServerWorkspaceService::with_metrics(store.clone(), metrics.clone());
     let mut grpc_shutdown = shutdown_tx.subscribe();
     let grpc_metrics = metrics.clone();
     tokio::spawn(async move {
@@ -200,7 +198,7 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
     let (_, _, prom_after_health) = http_get(metrics_addr, "/metrics").await;
     let samples_after_health = parse_prometheus_samples(&prom_after_health);
     assert_eq!(
-        samples_after_health.get("cloudjj_rpc_duration_seconds_count"),
+        samples_after_health.get("jj_server_rpc_duration_seconds_count"),
         Some(&0.0),
         "gRPC health checks must be excluded from RPC latency metrics"
     );
@@ -270,9 +268,9 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
         user: "alice@example.com".to_string(),
         workspace_name: name.to_string(),
         commit_id: commit_ids[0].clone(),
-        operation_id: cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
-        tree_id: cc_common::EMPTY_TREE_ID_BYTES.to_vec(),
-        tree_ids: vec![cc_common::EMPTY_TREE_ID_BYTES.to_vec()],
+        operation_id: jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+        tree_id: jj_server_common::EMPTY_TREE_ID_BYTES.to_vec(),
+        tree_ids: vec![jj_server_common::EMPTY_TREE_ID_BYTES.to_vec()],
         conflict_labels: Vec::new(),
         sparse_patterns: vec![String::new()],
         sparse_patterns_set: true,
@@ -340,7 +338,7 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
                 }),
                 operation: Some(Operation {
                     view_id: Vec::new(),
-                    parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                    parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                     metadata: Some(OperationMetadata {
                         description: desc.to_string(),
                         ..Default::default()
@@ -348,7 +346,7 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
                     commit_predecessors: Vec::new(),
                     commit_predecessors_set: false,
                 }),
-                old_op_head_ids: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                old_op_head_ids: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
             }))
             .await
             .unwrap();
@@ -416,83 +414,86 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
         Some("text/plain; version=0.0.4; charset=utf-8")
     );
     let samples = parse_prometheus_samples(&prom_body);
-    assert_eq!(samples.get("cloudjj_commits_total"), Some(&3.0));
-    assert_eq!(samples.get("cloudjj_active_workspaces"), Some(&0.0));
-    assert_eq!(samples.get("cloudjj_cas_mirror_dropped_total"), Some(&0.0));
-    assert_eq!(samples.get("cloudjj_sql_tx_retries_total"), Some(&2.0));
+    assert_eq!(samples.get("jj_server_commits_total"), Some(&3.0));
+    assert_eq!(samples.get("jj_server_active_workspaces"), Some(&0.0));
     assert_eq!(
-        samples.get("cloudjj_reconcile_op_heads_total{outcome=\"merged\"}"),
+        samples.get("jj_server_cas_mirror_dropped_total"),
+        Some(&0.0)
+    );
+    assert_eq!(samples.get("jj_server_sql_tx_retries_total"), Some(&2.0));
+    assert_eq!(
+        samples.get("jj_server_reconcile_op_heads_total{outcome=\"merged\"}"),
         Some(&1.0)
     );
     assert_eq!(
-        samples.get("cloudjj_reconcile_op_heads_total{outcome=\"client_fallback\"}"),
+        samples.get("jj_server_reconcile_op_heads_total{outcome=\"client_fallback\"}"),
         Some(&1.0)
     );
     assert_eq!(
-        samples.get("cloudjj_reconcile_kill_switch_bypass_total"),
+        samples.get("jj_server_reconcile_kill_switch_bypass_total"),
         Some(&0.0)
     );
     assert_eq!(
-        samples.get("cloudjj_reconcile_kill_switch_quarantine_total"),
+        samples.get("jj_server_reconcile_kill_switch_quarantine_total"),
         Some(&0.0)
     );
     assert_eq!(
-        samples.get("cloudjj_reconcile_kill_switch_active_repos{mode=\"bypass\"}"),
+        samples.get("jj_server_reconcile_kill_switch_active_repos{mode=\"bypass\"}"),
         Some(&0.0)
     );
     assert_eq!(
-        samples.get("cloudjj_reconcile_kill_switch_active_repos{mode=\"quarantine\"}"),
+        samples.get("jj_server_reconcile_kill_switch_active_repos{mode=\"quarantine\"}"),
         Some(&0.0)
     );
     assert_eq!(
-        samples.get("cloudjj_blob_cache_requests_total{result=\"hit\"}"),
+        samples.get("jj_server_blob_cache_requests_total{result=\"hit\"}"),
         Some(&1.0)
     );
     assert_eq!(
-        samples.get("cloudjj_blob_cache_requests_total{result=\"miss\"}"),
+        samples.get("jj_server_blob_cache_requests_total{result=\"miss\"}"),
         Some(&1.0)
     );
-    assert_eq!(samples.get("cloudjj_blob_local_hits_total"), Some(&1.0));
+    assert_eq!(samples.get("jj_server_blob_local_hits_total"), Some(&1.0));
     assert_eq!(
-        samples.get("cloudjj_blob_local_corruption_total"),
+        samples.get("jj_server_blob_local_corruption_total"),
         Some(&0.0)
     );
     assert_eq!(
-        samples.get("cloudjj_blob_origin_fallbacks_total"),
+        samples.get("jj_server_blob_origin_fallbacks_total"),
         Some(&0.0)
     );
     assert_eq!(
-        samples.get("cloudjj_blob_read_repairs_total{outcome=\"completed\"}"),
+        samples.get("jj_server_blob_read_repairs_total{outcome=\"completed\"}"),
         Some(&0.0)
     );
     assert_eq!(
-        samples.get("cloudjj_blob_read_repairs_total{outcome=\"deduplicated\"}"),
+        samples.get("jj_server_blob_read_repairs_total{outcome=\"deduplicated\"}"),
         Some(&0.0)
     );
     assert_eq!(
-        samples.get("cloudjj_blob_visibility_lag_retries_total"),
+        samples.get("jj_server_blob_visibility_lag_retries_total"),
         Some(&0.0)
     );
     assert_eq!(
-        samples.get("cloudjj_blob_singleflight_coalesced_total"),
+        samples.get("jj_server_blob_singleflight_coalesced_total"),
         Some(&0.0)
     );
-    assert_eq!(samples.get("cloudjj_panics_total"), Some(&0.0));
+    assert_eq!(samples.get("jj_server_panics_total"), Some(&0.0));
 
     let rpc_count = *samples
-        .get("cloudjj_rpc_duration_seconds_count")
+        .get("jj_server_rpc_duration_seconds_count")
         .expect("rpc histogram count");
     assert!(
         rpc_count >= 14.0,
         "expected >= 14 recorded RPCs, got {rpc_count}"
     );
     assert_eq!(
-        samples.get("cloudjj_rpc_duration_seconds_bucket{le=\"+Inf\"}"),
+        samples.get("jj_server_rpc_duration_seconds_bucket{le=\"+Inf\"}"),
         Some(&rpc_count)
     );
     assert!(
         *samples
-            .get("cloudjj_rpc_duration_seconds_sum")
+            .get("jj_server_rpc_duration_seconds_sum")
             .expect("rpc histogram sum")
             >= 0.0
     );
@@ -502,7 +503,7 @@ async fn test_observability_endpoints_live_metrics_and_prometheus_format() {
         "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
         "+Inf",
     ] {
-        let key = format!("cloudjj_rpc_duration_seconds_bucket{{le=\"{le}\"}}");
+        let key = format!("jj_server_rpc_duration_seconds_bucket{{le=\"{le}\"}}");
         let val = *samples
             .get(&key)
             .unwrap_or_else(|| panic!("missing bucket {key}"));
@@ -531,7 +532,7 @@ async fn test_server_cli_metrics_listen_unauthenticated_and_fail_fast() {
             "--metrics-listen=not-a-valid-addr",
         ])
         .output()
-        .expect("spawn jj-cc-server");
+        .expect("spawn jj-server");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -557,7 +558,7 @@ async fn test_server_cli_metrics_listen_unauthenticated_and_fail_fast() {
 
     // Subprocess with Bearer auth + --metrics-listen=127.0.0.1:0 serves /healthz, /statz, /metrics unauthenticated.
     let server = testutils::spawn_server_with_env(
-        &[("JJ_CC_SERVER_AUTH_TOKEN", "obs-secret-token")],
+        &[("JJ_SERVER_AUTH_TOKEN", "obs-secret-token")],
         &["--metrics-listen=127.0.0.1:0"],
     )
     .await;
@@ -594,7 +595,7 @@ async fn test_server_cli_metrics_listen_unauthenticated_and_fail_fast() {
     let mut raw_grpc = tonic::client::Grpc::new(channel);
     for unrouted_path in [
         "/unknown.Service/Probe",
-        "/commit_cloud.backend.BackendService/",
+        "/jj_server.backend.BackendService/",
     ] {
         raw_grpc.ready().await.unwrap();
         let codec = tonic::codec::ProstCodec::<
@@ -647,7 +648,7 @@ async fn test_server_cli_metrics_listen_unauthenticated_and_fail_fast() {
     assert_eq!(unauth_status, 200);
     let unauth_samples = parse_prometheus_samples(&unauth_body);
     assert_eq!(
-        unauth_samples.get("cloudjj_rpc_duration_seconds_count"),
+        unauth_samples.get("jj_server_rpc_duration_seconds_count"),
         Some(&0.0),
         "UNAUTHENTICATED rejections and unknown paths must not be recorded in RPC duration metrics"
     );
@@ -691,7 +692,7 @@ async fn test_server_cli_metrics_listen_unauthenticated_and_fail_fast() {
     let (m_status, _, m_body) = http_get(metrics_addr, "/metrics").await;
     assert_eq!(m_status, 200);
     let samples = parse_prometheus_samples(&m_body);
-    assert_eq!(samples.get("cloudjj_commits_total"), Some(&1.0));
+    assert_eq!(samples.get("jj_server_commits_total"), Some(&1.0));
 }
 
 #[tokio::test]
@@ -710,15 +711,15 @@ async fn test_multi_replica_delete_and_reregister_immediately_isolates_projects_
         let mut rx = shutdown_tx.subscribe();
         tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
-                .add_service(BackendServiceServer::new(CommitCloudBackendService::new(
+                .add_service(BackendServiceServer::new(JjServerBackendService::new(
                     store.clone(),
                 )))
-                .add_service(OpStoreServiceServer::new(CommitCloudOpStoreService::new(
+                .add_service(OpStoreServiceServer::new(JjServerOpStoreService::new(
                     store.clone(),
                 )))
-                .add_service(WorkspaceServiceServer::new(
-                    CommitCloudWorkspaceService::new(store),
-                ))
+                .add_service(WorkspaceServiceServer::new(JjServerWorkspaceService::new(
+                    store,
+                )))
                 .serve_with_incoming_shutdown(incoming, async move {
                     let _ = rx.wait_for(|&stopped| stopped).await;
                 })
@@ -827,10 +828,10 @@ async fn test_multi_replica_delete_and_reregister_immediately_isolates_projects_
             }),
             operation: Some(Operation {
                 view_id: Vec::new(),
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 ..Default::default()
             }),
-            old_op_head_ids: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            old_op_head_ids: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
         }))
         .await
         .unwrap_err();

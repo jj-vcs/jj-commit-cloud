@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Entrypoint and CLI wiring for the `jj-cc-server` gRPC server.
+//! Entrypoint and CLI wiring for the `jj-server` gRPC server.
 //!
 //! # Authority and Crash-Safety Ordering
 //! Pairs a durable [`MetadataStore`] (`memory`, `sqlite`, `postgres`, or `spanner`) with a
@@ -42,37 +42,37 @@ use tonic::transport::Server;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use cc_common::backend::backend_service_server::BackendServiceServer;
-use cc_common::op_store::op_store_service_server::OpStoreServiceServer;
-use cc_common::workspace::workspace_service_server::WorkspaceServiceServer;
-use jj_commit_cloud_server::auth::{
+use jj_server::auth::{
     AuthorizedStoreFactory, BearerAuthInterceptor, K8sTokenReviewConfig, OidcAuthConfig,
     ServerAuthConfig, ServerAuthLayer, load_tokens_from_file, resolve_listen_addrs, scrub_tokens,
 };
-use jj_commit_cloud_server::backend::{
-    CommitCloudBackendService, DEFAULT_STREAM_SPILL_BUDGET_BYTES,
-    DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
+use jj_server::backend::{
+    DEFAULT_STREAM_SPILL_BUDGET_BYTES, DEFAULT_WRITE_STREAM_SPILL_THRESHOLD_BYTES,
+    JjServerBackendService,
 };
-use jj_commit_cloud_server::metrics::{MetricsLayer, ServerMetrics, bind_and_serve_metrics};
-use jj_commit_cloud_server::op_store::CommitCloudOpStoreService;
-use jj_commit_cloud_server::reconcile_op_heads::ReconcileKillSwitch;
-use jj_commit_cloud_server::resilience::{
+use jj_server::metrics::{MetricsLayer, ServerMetrics, bind_and_serve_metrics};
+use jj_server::op_store::JjServerOpStoreService;
+use jj_server::reconcile_op_heads::ReconcileKillSwitch;
+use jj_server::resilience::{
     DEFAULT_RPC_TIMEOUT_SECS, DEFAULT_STREAM_RPC_TIMEOUT_SECS, ResilienceLayer,
 };
-use jj_commit_cloud_server::store::gcsblob::{normalize_bucket_identifiers, validate_gcs_endpoint};
-use jj_commit_cloud_server::store::postgresstore::postgres_url_has_password;
-use jj_commit_cloud_server::store::s3blob::{
+use jj_server::store::gcsblob::{normalize_bucket_identifiers, validate_gcs_endpoint};
+use jj_server::store::postgresstore::postgres_url_has_password;
+use jj_server::store::s3blob::{
     DEFAULT_S3_REGION, normalize_s3_bucket, parse_s3_peer_spec, redact_s3_peer_spec,
     validate_s3_endpoint, validate_s3_location_id,
 };
-use jj_commit_cloud_server::store::{
+use jj_server::store::{
     BlobStore, CompositeStore, CompositeStoreConfig, GcsBlobStore, GcsConnectConfig,
     LocalFsBlobStore, MemoryBlobStore, MemoryMetadataStore, MetadataStore, PostgresConnectConfig,
     PostgresMetadataStore, ReplicatedBlobStore, ReplicatedBlobStoreConfig, S3BlobStore,
     S3ConnectConfig, SpannerConnectConfig, SpannerMetadataStore, SqliteMetadataStore,
     verify_git_blob_sha1,
 };
-use jj_commit_cloud_server::workspace::CommitCloudWorkspaceService;
+use jj_server::workspace::JjServerWorkspaceService;
+use jj_server_common::backend::backend_service_server::BackendServiceServer;
+use jj_server_common::op_store::op_store_service_server::OpStoreServiceServer;
+use jj_server_common::workspace::workspace_service_server::WorkspaceServiceServer;
 
 /// Metadata storage backend to run the server against.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -156,7 +156,7 @@ fn prepare_spill_dir(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
 // No Debug derive: `auth_tokens` holds secrets.
 #[derive(Parser)]
-#[command(name = "jj-cc-server", about = "jj Commit Cloud Server")]
+#[command(name = "jj-server", about = "JJ Server")]
 struct Args {
     /// Host interface to bind to
     #[arg(long, env = "HOST", default_value = "127.0.0.1")]
@@ -209,7 +209,7 @@ struct Args {
     #[arg(long, env = "SPILL_DIR")]
     spill_dir: Option<PathBuf>,
 
-    /// Path to SQLite database file (defaults to ~/.jj-cc-server/commit_cloud.db)
+    /// Path to SQLite database file (defaults to ~/.jj-server/jj_server.db)
     #[arg(long, env = "SQLITE_PATH")]
     sqlite_path: Option<PathBuf>,
 
@@ -388,41 +388,41 @@ struct Args {
     /// open)
     #[arg(
         long = "auth-token",
-        env = "JJ_CC_SERVER_AUTH_TOKEN",
+        env = "JJ_SERVER_AUTH_TOKEN",
         value_delimiter = ',',
         hide_env_values = true
     )]
     auth_tokens: Vec<String>,
 
     /// Path to a file containing Bearer token(s) (newline- or comma-separated)
-    #[arg(long = "auth-token-file", env = "JJ_CC_SERVER_AUTH_TOKEN_FILE")]
+    #[arg(long = "auth-token-file", env = "JJ_SERVER_AUTH_TOKEN_FILE")]
     auth_token_file: Option<std::path::PathBuf>,
 
     /// Allow binding to a non-loopback `--host` without authentication (for example
     /// behind Cloud Run IAM, Identity-Aware Proxy, or an isolated container network)
-    #[arg(long, env = "JJ_CC_ALLOW_UNAUTHENTICATED")]
+    #[arg(long, env = "JJ_SERVER_ALLOW_UNAUTHENTICATED")]
     allow_unauthenticated: bool,
 
     /// Optional OIDC issuer URL for JWT authentication (e.g. `https://idp.ate-system.svc`).
     /// In Milestone 1, any token passing issuer, signature, and audience checks grants
     /// coarse-grained repository access, so the issuer and audience MUST be private to this
     /// deployment (do not use a public multi-tenant issuer with a shared audience)
-    #[arg(long = "auth-oidc-issuer", env = "JJ_CC_AUTH_OIDC_ISSUER")]
+    #[arg(long = "auth-oidc-issuer", env = "JJ_SERVER_AUTH_OIDC_ISSUER")]
     auth_oidc_issuer: Option<String>,
 
     /// Required deployment-private audience (`aud` claim) when `--auth-oidc-issuer` is set
-    /// (e.g. `cloud-jj`). Must be scoped to this deployment because Milestone 1 grants
+    /// (e.g. `jj-server`). Must be scoped to this deployment because Milestone 1 grants
     /// coarse-grained repository access to any token verified for this issuer and audience
-    #[arg(long = "auth-oidc-audience", env = "JJ_CC_AUTH_OIDC_AUDIENCE")]
+    #[arg(long = "auth-oidc-audience", env = "JJ_SERVER_AUTH_OIDC_AUDIENCE")]
     auth_oidc_audience: Option<String>,
 
     /// Optional explicit JWKS URI override (otherwise discovered via
     /// `<issuer>/.well-known/openid-configuration`)
-    #[arg(long = "auth-oidc-jwks-uri", env = "JJ_CC_AUTH_OIDC_JWKS_URI")]
+    #[arg(long = "auth-oidc-jwks-uri", env = "JJ_SERVER_AUTH_OIDC_JWKS_URI")]
     auth_oidc_jwks_uri: Option<String>,
 
     /// Optional PEM CA certificate bundle for TLS verification against the OIDC issuer/JWKS
-    #[arg(long = "auth-oidc-ca-cert", env = "JJ_CC_AUTH_OIDC_CA_CERT")]
+    #[arg(long = "auth-oidc-ca-cert", env = "JJ_SERVER_AUTH_OIDC_CA_CERT")]
     auth_oidc_ca_cert: Option<PathBuf>,
 
     /// Restrict OIDC actor JWT repository-scoped mutations (`RegisterRepository`,
@@ -436,7 +436,7 @@ struct Args {
     /// project for deduplication (per-project and per-repository RBAC is planned for M2)
     #[arg(
         long = "auth-enforce-actor-repo-suffix",
-        env = "JJ_CC_AUTH_ENFORCE_ACTOR_REPO_SUFFIX"
+        env = "JJ_SERVER_AUTH_ENFORCE_ACTOR_REPO_SUFFIX"
     )]
     auth_enforce_actor_repo_suffix: bool,
 
@@ -444,25 +444,28 @@ struct Args {
     /// `TokenReview` authentication (requires `--auth-k8s-tokenreview-aud`)
     #[arg(
         long = "auth-k8s-tokenreview-url",
-        env = "JJ_CC_AUTH_K8S_TOKENREVIEW_URL"
+        env = "JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL"
     )]
     auth_k8s_tokenreview_url: Option<String>,
 
     /// Required deployment-private audience passed to Kubernetes `TokenReview` when
-    /// `--auth-k8s-tokenreview-url` is set (e.g. `cloud-jj`); fail-closed so default
-    /// cluster-wide ServiceAccount tokens cannot authenticate to Commit Cloud
+    /// `--auth-k8s-tokenreview-url` is set (e.g. `jj-server`); fail-closed so default
+    /// cluster-wide ServiceAccount tokens cannot authenticate to JJ Server
     #[arg(
         long = "auth-k8s-tokenreview-aud",
-        env = "JJ_CC_AUTH_K8S_TOKENREVIEW_AUD"
+        env = "JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD"
     )]
     auth_k8s_tokenreview_aud: Option<String>,
 
     /// Optional PEM CA certificate bundle for TLS verification against the Kubernetes API server
-    #[arg(long = "auth-k8s-ca-cert", env = "JJ_CC_AUTH_K8S_CA_CERT")]
+    #[arg(long = "auth-k8s-ca-cert", env = "JJ_SERVER_AUTH_K8S_CA_CERT")]
     auth_k8s_ca_cert: Option<PathBuf>,
 
     /// Optional path to projected ServiceAccount token used to authenticate `TokenReview` requests
-    #[arg(long = "auth-k8s-sa-token-file", env = "JJ_CC_AUTH_K8S_SA_TOKEN_FILE")]
+    #[arg(
+        long = "auth-k8s-sa-token-file",
+        env = "JJ_SERVER_AUTH_K8S_SA_TOKEN_FILE"
+    )]
     auth_k8s_sa_token_file: Option<PathBuf>,
 
     /// Optional comma-separated allowlist of Kubernetes ServiceAccounts (`<namespace>/<name>` or
@@ -470,7 +473,7 @@ struct Args {
     /// authenticated ServiceAccount; empty or blank values fail closed)
     #[arg(
         long = "auth-k8s-allowed-service-accounts",
-        env = "JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS"
+        env = "JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS"
     )]
     auth_k8s_allowed_service_accounts: Option<Vec<String>>,
 
@@ -540,7 +543,7 @@ fn parse_k8s_allowed_service_accounts(
     };
     if groups.is_empty() {
         return Err(
-            "--auth-k8s-allowed-service-accounts (or JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS) \
+            "--auth-k8s-allowed-service-accounts (or JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS) \
              must not be empty or whitespace; unset it to disable"
                 .to_string(),
         );
@@ -549,12 +552,12 @@ fn parse_k8s_allowed_service_accounts(
     for group in groups {
         if group.bytes().any(|b| b.is_ascii_control()) || group.chars().any(char::is_control) {
             return Err("--auth-k8s-allowed-service-accounts (or \
-                 JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS) must not contain control characters"
+                 JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS) must not contain control characters"
                 .to_string());
         }
         if group.trim().is_empty() {
             return Err("--auth-k8s-allowed-service-accounts (or \
-                 JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS) must not be empty or whitespace; \
+                 JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS) must not be empty or whitespace; \
                  unset it to disable"
                 .to_string());
         }
@@ -562,7 +565,7 @@ fn parse_k8s_allowed_service_accounts(
             let trimmed = segment.trim();
             if trimmed.is_empty() {
                 return Err("--auth-k8s-allowed-service-accounts (or \
-                     JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS) must not contain empty or \
+                     JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS) must not contain empty or \
                      whitespace entries"
                     .to_string());
             }
@@ -613,7 +616,7 @@ fn should_disable_primary_read_retries(has_distinct_peer: bool, replication_retr
 fn default_server_data_dir() -> PathBuf {
     std::env::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".jj-cc-server")
+        .join(".jj-server")
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -810,7 +813,7 @@ fn build_spanner_connect_config(
     })
 }
 
-const DEFAULT_LOG_FILTER: &str = "jj_cc_server=info,jj_commit_cloud_server=info,audit=info";
+const DEFAULT_LOG_FILTER: &str = "jj_server=info,audit=info";
 const DEFAULT_AUDIT_DIRECTIVE: &str = "audit=info";
 
 /// Returns `true` when `spec` already contains a top-level `RUST_LOG` directive configuring the
@@ -993,7 +996,7 @@ async fn run_migrate_only(args: &mut Args) -> Result<(), Box<dyn std::error::Err
             let path = args
                 .sqlite_path
                 .clone()
-                .unwrap_or_else(|| default_data_dir.join("commit_cloud.db"));
+                .unwrap_or_else(|| default_data_dir.join("jj_server.db"));
             if path == Path::new(":memory:") {
                 return Err(
                     "--migrate-only requires a file-backed SQLite database; refusing no-op \
@@ -1146,10 +1149,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let auth_requested = has_combined_tokens
         || cli_auth_flag
         || args.auth_token_file.is_some()
-        || std::env::var_os("JJ_CC_SERVER_AUTH_TOKEN").is_some();
+        || std::env::var_os("JJ_SERVER_AUTH_TOKEN").is_some();
     if auth_requested && !auth.is_enabled() {
         return Err(
-            "--auth-token (or JJ_CC_SERVER_AUTH_TOKEN) is set but contains no non-empty \
+            "--auth-token (or JJ_SERVER_AUTH_TOKEN) is set but contains no non-empty \
                     token; unset it to run without authentication"
                 .into(),
         );
@@ -1177,27 +1180,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let oidc_issuer = require_non_blank_str(
         args.auth_oidc_issuer.take(),
         "--auth-oidc-issuer",
-        "JJ_CC_AUTH_OIDC_ISSUER",
+        "JJ_SERVER_AUTH_OIDC_ISSUER",
     )?;
     let oidc_audience = require_non_blank_str(
         args.auth_oidc_audience.take(),
         "--auth-oidc-audience",
-        "JJ_CC_AUTH_OIDC_AUDIENCE",
+        "JJ_SERVER_AUTH_OIDC_AUDIENCE",
     )?;
     let oidc_jwks_uri = require_non_blank_str(
         args.auth_oidc_jwks_uri.take(),
         "--auth-oidc-jwks-uri",
-        "JJ_CC_AUTH_OIDC_JWKS_URI",
+        "JJ_SERVER_AUTH_OIDC_JWKS_URI",
     )?;
     let oidc_ca_cert = require_non_blank_path(
         args.auth_oidc_ca_cert.take(),
         "--auth-oidc-ca-cert",
-        "JJ_CC_AUTH_OIDC_CA_CERT",
+        "JJ_SERVER_AUTH_OIDC_CA_CERT",
     )?;
     let oidc_config = match oidc_issuer {
         Some(issuer) => {
             let audience = oidc_audience.ok_or(
-                "--auth-oidc-audience (or JJ_CC_AUTH_OIDC_AUDIENCE) is required when \
+                "--auth-oidc-audience (or JJ_SERVER_AUTH_OIDC_AUDIENCE) is required when \
                  --auth-oidc-issuer is set",
             )?;
             Some(OidcAuthConfig {
@@ -1215,7 +1218,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 || args.auth_enforce_actor_repo_suffix
             {
                 return Err(
-                    "--auth-oidc-issuer (or JJ_CC_AUTH_OIDC_ISSUER) is required when OIDC auth \
+                    "--auth-oidc-issuer (or JJ_SERVER_AUTH_OIDC_ISSUER) is required when OIDC auth \
                      options are configured"
                         .into(),
                 );
@@ -1227,29 +1230,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let k8s_url = require_non_blank_str(
         args.auth_k8s_tokenreview_url.take(),
         "--auth-k8s-tokenreview-url",
-        "JJ_CC_AUTH_K8S_TOKENREVIEW_URL",
+        "JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL",
     )?;
     let k8s_aud = require_non_blank_str(
         args.auth_k8s_tokenreview_aud.take(),
         "--auth-k8s-tokenreview-aud",
-        "JJ_CC_AUTH_K8S_TOKENREVIEW_AUD",
+        "JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD",
     )?;
     let k8s_ca_cert = require_non_blank_path(
         args.auth_k8s_ca_cert.take(),
         "--auth-k8s-ca-cert",
-        "JJ_CC_AUTH_K8S_CA_CERT",
+        "JJ_SERVER_AUTH_K8S_CA_CERT",
     )?;
     let k8s_sa_token_file = require_non_blank_path(
         args.auth_k8s_sa_token_file.take(),
         "--auth-k8s-sa-token-file",
-        "JJ_CC_AUTH_K8S_SA_TOKEN_FILE",
+        "JJ_SERVER_AUTH_K8S_SA_TOKEN_FILE",
     )?;
     let k8s_allowed_service_accounts =
         parse_k8s_allowed_service_accounts(args.auth_k8s_allowed_service_accounts.take())?;
     let k8s_config = match k8s_url {
         Some(url) => {
             let audience = k8s_aud.ok_or(
-                "--auth-k8s-tokenreview-aud (or JJ_CC_AUTH_K8S_TOKENREVIEW_AUD) is required when \
+                "--auth-k8s-tokenreview-aud (or JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD) is required when \
                  --auth-k8s-tokenreview-url is set",
             )?;
             Some(K8sTokenReviewConfig {
@@ -1267,7 +1270,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 || !k8s_allowed_service_accounts.is_empty()
             {
                 return Err(
-                    "--auth-k8s-tokenreview-url (or JJ_CC_AUTH_K8S_TOKENREVIEW_URL) is required \
+                    "--auth-k8s-tokenreview-url (or JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL) is required \
                      when Kubernetes TokenReview options are configured"
                         .into(),
                 );
@@ -1318,7 +1321,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let resolved_sqlite_path = args
         .sqlite_path
         .clone()
-        .unwrap_or_else(|| default_data_dir.join("commit_cloud.db"));
+        .unwrap_or_else(|| default_data_dir.join("jj_server.db"));
     let postgres_ca_cert = require_non_blank_path(
         args.postgres_ca_cert.take(),
         "--postgres-ca-cert",
@@ -1809,13 +1812,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .set_service_status("", tonic_health::ServingStatus::Serving)
         .await;
     health_reporter
-        .set_serving::<BackendServiceServer<CommitCloudBackendService>>()
+        .set_serving::<BackendServiceServer<JjServerBackendService>>()
         .await;
     health_reporter
-        .set_serving::<OpStoreServiceServer<CommitCloudOpStoreService>>()
+        .set_serving::<OpStoreServiceServer<JjServerOpStoreService>>()
         .await;
     health_reporter
-        .set_serving::<WorkspaceServiceServer<CommitCloudWorkspaceService>>()
+        .set_serving::<WorkspaceServiceServer<JjServerWorkspaceService>>()
         .await;
 
     let listener = tokio::net::TcpListener::bind(listen_addrs.as_slice()).await?;
@@ -1846,9 +1849,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 bound
             );
         }
-        info!("jj-cc-server metrics server bound to {}", bound);
+        info!("jj-server metrics server bound to {}", bound);
     }
-    info!("jj-cc-server listening on {}", local_addr);
+    info!("jj-server listening on {}", local_addr);
 
     // `Server::builder().tcp_nodelay(true)` is ignored by `serve_with_incoming_shutdown`,
     // so enable TCP_NODELAY directly on every accepted socket to avoid 40ms delayed-ACK
@@ -1864,7 +1867,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let authorizer = AuthorizedStoreFactory::new(store)
         .with_actor_repo_suffix_enforcement(enforce_actor_repo_suffix);
     let mut backend_service =
-        CommitCloudBackendService::with_authorized_store(authorizer.clone(), metrics.clone())
+        JjServerBackendService::with_authorized_store(authorizer.clone(), metrics.clone())
             .with_stream_spill_budget_bytes(stream_spill_budget_bytes);
     if let Some(spill_dir) = args.spill_dir {
         info!(
@@ -1875,10 +1878,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         backend_service = backend_service.with_spill_dir(spill_dir);
     }
     let op_store_service =
-        CommitCloudOpStoreService::with_authorized_store(authorizer.clone(), metrics.clone())
+        JjServerOpStoreService::with_authorized_store(authorizer.clone(), metrics.clone())
             .with_reconcile_kill_switch(reconcile_kill_switch);
     let workspace_service =
-        CommitCloudWorkspaceService::with_authorized_store(authorizer, metrics.clone());
+        JjServerWorkspaceService::with_authorized_store(authorizer, metrics.clone());
 
     let default_rpc_timeout = (args.default_rpc_timeout_secs > 0)
         .then(|| Duration::from_secs(args.default_rpc_timeout_secs));
@@ -1907,18 +1910,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(health_service)
         .add_service(
             BackendServiceServer::new(backend_service)
-                .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
-                .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES),
+                .max_decoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES),
         )
         .add_service(
             OpStoreServiceServer::new(op_store_service)
-                .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
-                .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES),
+                .max_decoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES),
         )
         .add_service(
             WorkspaceServiceServer::new(workspace_service)
-                .max_decoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES)
-                .max_encoding_message_size(cc_common::MAX_GRPC_MESSAGE_BYTES),
+                .max_decoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(jj_server_common::MAX_GRPC_MESSAGE_BYTES),
         )
         .serve_with_incoming_shutdown(incoming, async move {
             let _ = grpc_shutdown_rx.wait_for(|&stopped| stopped).await;
@@ -2036,12 +2039,12 @@ mod tests {
 
     #[test]
     fn test_cli_spanner_emulator_flag_defaults_false_and_parses_true() {
-        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        let default_args = Args::try_parse_from(["jj-server"]).unwrap();
         assert!(!default_args.spanner_emulator);
         assert_eq!(default_args.server_project_cache_entries, 0);
 
         let emu_args = Args::try_parse_from([
-            "jj-cc-server",
+            "jj-server",
             "--store-type=spanner",
             "--spanner-database=projects/p/instances/i/databases/d",
             "--spanner-endpoint=127.0.0.1:9010",
@@ -2094,7 +2097,7 @@ mod tests {
         assert_eq!(prod_cfg.admin_endpoint, None);
 
         let omni_args = Args::try_parse_from([
-            "jj-cc-server",
+            "jj-server",
             "--spanner-omni",
             "--spanner-endpoint=omni.internal:443",
         ])
@@ -2132,7 +2135,7 @@ mod tests {
 
         // `--spanner-emulator` without any data endpoint must fail fast instead of falling
         // open to production Cloud Spanner.
-        let no_ep_args = Args::try_parse_from(["jj-cc-server", "--spanner-emulator"]).unwrap();
+        let no_ep_args = Args::try_parse_from(["jj-server", "--spanner-emulator"]).unwrap();
         let err = build_spanner_connect_config(&no_ep_args, db.clone(), None, None).unwrap_err();
         assert!(
             err.contains("--spanner-endpoint") && err.contains("SPANNER_EMULATOR_HOST"),
@@ -2141,7 +2144,7 @@ mod tests {
 
         // Same when `--spanner-auto-migrate` is enabled and endpoint is blank whitespace.
         let blank_ep_args = Args::try_parse_from([
-            "jj-cc-server",
+            "jj-server",
             "--spanner-emulator",
             "--spanner-auto-migrate",
             "--spanner-endpoint=   ",
@@ -2158,7 +2161,7 @@ mod tests {
 
         // Setting only `SPANNER_EMULATOR_REST_HOST` enables emulator mode but still lacks a
         // data endpoint, so it must be rejected too.
-        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        let default_args = Args::try_parse_from(["jj-server"]).unwrap();
         let err =
             build_spanner_connect_config(&default_args, db.clone(), None, Some("127.0.0.1:9020"))
                 .unwrap_err();
@@ -2166,7 +2169,7 @@ mod tests {
 
         // TLS-only Omni config also ignores `SPANNER_EMULATOR_REST_HOST`.
         let tls_args = Args::try_parse_from([
-            "jj-cc-server",
+            "jj-server",
             "--spanner-omni-ca-cert=/tmp/ca.pem",
             "--spanner-endpoint=omni.internal:443",
         ])
@@ -2186,7 +2189,7 @@ mod tests {
     #[test]
     fn test_cli_inline_blob_threshold_bytes_enforces_4mib_upper_bound() {
         let max_arg = format!("--inline-blob-threshold-bytes={MAX_INLINE_BLOB_THRESHOLD_BYTES}");
-        let at_max = Args::try_parse_from(["jj-cc-server", &max_arg]).unwrap();
+        let at_max = Args::try_parse_from(["jj-server", &max_arg]).unwrap();
         assert_eq!(
             at_max.inline_blob_threshold_bytes,
             MAX_INLINE_BLOB_THRESHOLD_BYTES
@@ -2196,7 +2199,7 @@ mod tests {
             "--inline-blob-threshold-bytes={}",
             MAX_INLINE_BLOB_THRESHOLD_BYTES + 1
         );
-        let err = Args::try_parse_from(["jj-cc-server", &over_arg])
+        let err = Args::try_parse_from(["jj-server", &over_arg])
             .err()
             .expect("value above 4 MiB must be rejected");
         assert!(
@@ -2206,7 +2209,7 @@ mod tests {
     }
     #[test]
     fn test_cli_blob_cache_mb_defaults_to_zero_and_validates_overrides() {
-        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        let default_args = Args::try_parse_from(["jj-server"]).unwrap();
         assert_eq!(default_args.blob_cache_mb, 0);
         assert_eq!(default_args.blob_cache_bytes, None);
         assert_eq!(
@@ -2218,7 +2221,7 @@ mod tests {
             0
         );
 
-        let opt_in_mb = Args::try_parse_from(["jj-cc-server", "--blob-cache-mb=64"]).unwrap();
+        let opt_in_mb = Args::try_parse_from(["jj-server", "--blob-cache-mb=64"]).unwrap();
         assert_eq!(opt_in_mb.blob_cache_mb, 64);
         assert_eq!(
             resolve_blob_cache_capacity_bytes(opt_in_mb.blob_cache_mb, opt_in_mb.blob_cache_bytes)
@@ -2226,8 +2229,7 @@ mod tests {
             64 * 1024 * 1024
         );
 
-        let opt_in_bytes =
-            Args::try_parse_from(["jj-cc-server", "--blob-cache-bytes=4096"]).unwrap();
+        let opt_in_bytes = Args::try_parse_from(["jj-server", "--blob-cache-bytes=4096"]).unwrap();
         assert_eq!(
             resolve_blob_cache_capacity_bytes(
                 opt_in_bytes.blob_cache_mb,
@@ -2265,9 +2267,9 @@ mod tests {
 
     #[test]
     fn test_resolve_blob_store_handles_sqlite_memory_without_literal_memory_blobs_dir() {
-        let default_dir = Path::new("/var/lib/jj-cc-server");
+        let default_dir = Path::new("/var/lib/jj-server");
         let sqlite_mem = Path::new(":memory:");
-        let sqlite_file = Path::new("/tmp/commit_cloud.db");
+        let sqlite_file = Path::new("/tmp/jj_server.db");
         let explicit_blobs = Path::new("/tmp/custom-blobs");
 
         // --store-type=sqlite --sqlite-path=:memory: defaults to in-memory blobs.
@@ -2322,7 +2324,7 @@ mod tests {
                 default_dir
             ),
             Ok(ResolvedBlobStore::Local(PathBuf::from(
-                "/tmp/commit_cloud.db.blobs"
+                "/tmp/jj_server.db.blobs"
             )))
         );
         // Memory metadata defaults to Memory blobs; Spanner/Postgres select Gcs/S3 or explicit
@@ -2394,7 +2396,7 @@ mod tests {
         use std::ffi::OsStr;
 
         let local_blobs = ResolvedBlobStore::Local(PathBuf::from("/data/blobs"));
-        let k_svc = Some(OsStr::new("jj-cc-server"));
+        let k_svc = Some(OsStr::new("jj-server"));
 
         // On Cloud Run (`K_SERVICE` set), SQLite, in-memory storage, local blobs, and
         // LOCAL_PEER_BLOB_DIRS all fail closed.
@@ -2657,7 +2659,7 @@ mod tests {
         // use `--s3-location-id` for the primary and `<location_id>=<bucket>[:<region>]=<endpoint>`
         // for symmetric peer lists: self-location entries are deduplicated and distinct sites stay.
         let site_args = Args::try_parse_from([
-            "jj-cc-server",
+            "jj-server",
             "--s3-bucket=jj-blobs",
             "--s3-endpoint=http://minio:9000",
             "--s3-location-id=s3://site-a/jj-blobs",
@@ -2698,7 +2700,7 @@ mod tests {
     #[test]
     fn test_primary_s3_retries_stay_enabled_with_single_bucket_opt_in_blob_cache() {
         let args = Args::try_parse_from([
-            "jj-cc-server",
+            "jj-server",
             "--store-type=postgres",
             "--postgres-url=postgres://localhost/jj",
             "--s3-bucket=s3://primary-bucket",
@@ -2843,7 +2845,7 @@ mod tests {
         // default `--gcs-replication-retry-ms=0`) wraps in `ReplicatedBlobStore` with zero
         // replication retries, so initial read retries stay active on the inner client as the sole
         // retry owner.
-        let cache_only_mb = Args::try_parse_from(["jj-cc-server", "--blob-cache-mb=64"]).unwrap();
+        let cache_only_mb = Args::try_parse_from(["jj-server", "--blob-cache-mb=64"]).unwrap();
         assert_eq!(cache_only_mb.gcs_replication_retry_ms, 0);
         assert!(
             resolve_blob_cache_capacity_bytes(
@@ -2859,7 +2861,7 @@ mod tests {
         ));
 
         let cache_only_bytes =
-            Args::try_parse_from(["jj-cc-server", "--blob-cache-bytes=4096"]).unwrap();
+            Args::try_parse_from(["jj-server", "--blob-cache-bytes=4096"]).unwrap();
         assert_eq!(cache_only_bytes.gcs_replication_retry_ms, 0);
         assert!(
             resolve_blob_cache_capacity_bytes(
@@ -2886,7 +2888,7 @@ mod tests {
 
     #[test]
     fn test_cli_stream_spill_budget_and_spill_dir_flags_and_validation() {
-        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        let default_args = Args::try_parse_from(["jj-server"]).unwrap();
         assert_eq!(
             default_args.stream_spill_budget_mb,
             DEFAULT_STREAM_SPILL_BUDGET_MB
@@ -2894,23 +2896,22 @@ mod tests {
         assert_eq!(default_args.spill_dir, None);
 
         let custom_args = Args::try_parse_from([
-            "jj-cc-server",
+            "jj-server",
             "--stream-spill-budget-mb=256",
-            "--spill-dir=/var/tmp/jj-cc-spills",
+            "--spill-dir=/var/tmp/jj-server-spills",
         ])
         .unwrap();
         assert_eq!(custom_args.stream_spill_budget_mb, 256);
         assert_eq!(
             custom_args.spill_dir,
-            Some(PathBuf::from("/var/tmp/jj-cc-spills"))
+            Some(PathBuf::from("/var/tmp/jj-server-spills"))
         );
 
-        let zero_args =
-            Args::try_parse_from(["jj-cc-server", "--stream-spill-budget-mb=0"]).unwrap();
+        let zero_args = Args::try_parse_from(["jj-server", "--stream-spill-budget-mb=0"]).unwrap();
         assert_eq!(zero_args.stream_spill_budget_mb, 0);
 
         let overflow_arg = format!("--stream-spill-budget-mb={}", u64::MAX);
-        let err = Args::try_parse_from(["jj-cc-server", &overflow_arg])
+        let err = Args::try_parse_from(["jj-server", &overflow_arg])
             .err()
             .expect("overflowing spill budget must be rejected");
         assert!(
@@ -2979,14 +2980,13 @@ mod tests {
                 )
                 .with(build_env_filter(rust_log));
             tracing::subscriber::with_default(subscriber, || {
-                tracing::debug!(target: "jj_commit_cloud_server", "srv-debug");
-                tracing::info!(target: "jj_commit_cloud_server", "srv-info");
-                tracing::info!(target: "jj_cc_server", "bin-info");
+                tracing::debug!(target: "jj_server", "srv-debug");
+                tracing::info!(target: "jj_server", "srv-info");
                 tracing::debug!(target: "audit", "audit-debug");
                 tracing::info!(target: "audit", "audit-info");
                 tracing::warn!(target: "audit", "audit-warn");
                 tracing::error!(target: "audit", "audit-error");
-                tracing::error!(target: "jj_commit_cloud_server", "srv-error");
+                tracing::error!(target: "jj_server", "srv-error");
             });
             String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
         };
@@ -2995,7 +2995,6 @@ mod tests {
             let out = capture(unset);
             assert!(!out.contains("srv-debug"), "rust_log={unset:?}:\n{out}");
             assert!(out.contains("srv-info"), "rust_log={unset:?}:\n{out}");
-            assert!(out.contains("bin-info"), "rust_log={unset:?}:\n{out}");
             assert!(!out.contains("audit-debug"), "rust_log={unset:?}:\n{out}");
             assert!(out.contains("audit-info"), "rust_log={unset:?}:\n{out}");
             assert!(out.contains("audit-warn"), "rust_log={unset:?}:\n{out}");
@@ -3004,13 +3003,13 @@ mod tests {
 
         // Custom RUST_LOG without an explicit `audit` directive keeps `audit=info` enabled.
         for spec in [
-            "jj_commit_cloud_server=debug",
-            "jj_commit_cloud_server=debug,",
-            ",jj_commit_cloud_server=debug, ",
-            "jj_commit_cloud_server=debug,my_audit=off",
-            "jj_commit_cloud_server=debug,auditor=off",
-            "jj_commit_cloud_server=debug,audit::sub=off",
-            "jj_commit_cloud_server=debug,other[req{audit=\"off\"}]=debug",
+            "jj_server=debug",
+            "jj_server=debug,",
+            ",jj_server=debug, ",
+            "jj_server=debug,my_audit=off",
+            "jj_server=debug,auditor=off",
+            "jj_server=debug,audit::sub=off",
+            "jj_server=debug,other[req{audit=\"off\"}]=debug",
         ] {
             let out = capture(Some(spec));
             assert!(out.contains("srv-debug"), "spec={spec}:\n{out}");
@@ -3024,23 +3023,18 @@ mod tests {
         let error_out = capture(Some("error"));
         assert!(!error_out.contains("srv-debug"), "got:\n{error_out}");
         assert!(!error_out.contains("srv-info"), "got:\n{error_out}");
-        assert!(!error_out.contains("bin-info"), "got:\n{error_out}");
         assert!(error_out.contains("audit-info"), "got:\n{error_out}");
         assert!(error_out.contains("audit-warn"), "got:\n{error_out}");
         assert!(error_out.contains("srv-error"), "got:\n{error_out}");
 
         // Explicit `audit` directives take full control (including disabling or raising level).
-        for off_spec in [
-            "audit=off",
-            "error,audit=off",
-            "jj_commit_cloud_server=debug,audit=off",
-        ] {
+        for off_spec in ["audit=off", "error,audit=off", "jj_server=debug,audit=off"] {
             let out = capture(Some(off_spec));
             assert!(!out.contains("audit-info"), "spec={off_spec}:\n{out}");
             assert!(!out.contains("audit-warn"), "spec={off_spec}:\n{out}");
             assert!(!out.contains("audit-error"), "spec={off_spec}:\n{out}");
         }
-        let debug_audit_off = capture(Some("jj_commit_cloud_server=debug,audit=off"));
+        let debug_audit_off = capture(Some("jj_server=debug,audit=off"));
         assert!(
             debug_audit_off.contains("srv-debug"),
             "got:\n{debug_audit_off}"
@@ -3077,7 +3071,7 @@ mod tests {
         assert!(rust_log_mentions_audit_target("audit"));
         assert!(rust_log_mentions_audit_target("audit=off"));
         assert!(rust_log_mentions_audit_target(
-            "jj_commit_cloud_server=debug, audit[delete]=warn"
+            "jj_server=debug, audit[delete]=warn"
         ));
         assert!(!rust_log_mentions_audit_target(
             "my_audit=off,auditor=warn,audit::sub=off"
@@ -3087,7 +3081,7 @@ mod tests {
         ));
 
         // Invalid RUST_LOG syntax falls back to the default filter (keeping audit enabled).
-        let invalid_out = capture(Some("jj_commit_cloud_server===bogus"));
+        let invalid_out = capture(Some("jj_server===bogus"));
         assert!(invalid_out.contains("srv-info"), "got:\n{invalid_out}");
         assert!(invalid_out.contains("audit-info"), "got:\n{invalid_out}");
         assert!(invalid_out.contains("audit-warn"), "got:\n{invalid_out}");
@@ -3115,7 +3109,7 @@ mod tests {
         use clap::CommandFactory as _;
 
         for forbidden_flag in ["--s3-secret-key=topsecret", "--s3-session-token=tok"] {
-            let err = Args::try_parse_from(["jj-cc-server", forbidden_flag])
+            let err = Args::try_parse_from(["jj-server", forbidden_flag])
                 .err()
                 .unwrap_or_else(|| panic!("{forbidden_flag} must be rejected by CLI parser"));
             assert_eq!(
@@ -3139,43 +3133,43 @@ mod tests {
     #[test]
     fn test_cli_postgres_url_embedded_password_detector() {
         assert!(cli_postgres_url_has_embedded_password([
-            "jj-cc-server",
+            "jj-server",
             "--postgres-url=postgres://alice:secret@db.example.com:5432/jj",
         ]));
         assert!(cli_postgres_url_has_embedded_password([
-            "jj-cc-server",
+            "jj-server",
             "--postgres-url",
             "postgresql://alice:secret@db.example.com/jj",
         ]));
         assert!(cli_postgres_url_has_embedded_password([
-            "jj-cc-server",
+            "jj-server",
             "--postgres-url=postgres://alice@db.example.com/jj?password=secret",
         ]));
         assert!(cli_postgres_url_has_embedded_password([
-            "jj-cc-server",
+            "jj-server",
             "--postgres-url",
             "host=db.example.com user=alice password=secret dbname=jj",
         ]));
         assert!(cli_postgres_url_has_embedded_password([
-            "jj-cc-server",
+            "jj-server",
             "--postgres-url=host=db.example.com user=alice sslpassword=secret",
         ]));
 
         assert!(!cli_postgres_url_has_embedded_password([
-            "jj-cc-server",
+            "jj-server",
             "--postgres-url=postgres://alice@db.example.com:5432/jj",
         ]));
         assert!(!cli_postgres_url_has_embedded_password([
-            "jj-cc-server",
+            "jj-server",
             "--postgres-url",
             "host=localhost  port=5432  user=alice dbname=jj",
         ]));
         assert!(!cli_postgres_url_has_embedded_password([
-            "jj-cc-server",
+            "jj-server",
             "--store-type=postgres",
         ]));
         assert!(!cli_postgres_url_has_embedded_password([
-            "jj-cc-server",
+            "jj-server",
             "--",
             "--postgres-url=postgres://alice:secret@db.example.com/jj",
         ]));
@@ -3183,9 +3177,9 @@ mod tests {
 
     #[test]
     fn test_cli_reconcile_kill_switch_flags_parse_and_validate() {
-        use jj_commit_cloud_server::reconcile_op_heads::ReconcileRepoMode;
+        use jj_server::reconcile_op_heads::ReconcileRepoMode;
 
-        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        let default_args = Args::try_parse_from(["jj-server"]).unwrap();
         assert!(default_args.reconcile_bypass_repos.is_empty());
         assert!(default_args.reconcile_quarantine_repos.is_empty());
         assert!(
@@ -3195,7 +3189,7 @@ mod tests {
         );
 
         let args = Args::try_parse_from([
-            "jj-cc-server",
+            "jj-server",
             "--reconcile-bypass-repos=repo-a, repo-b",
             "--reconcile-bypass-repos=repo-c",
             "--reconcile-quarantine-repos=repo-q1,repo-q2",
@@ -3211,7 +3205,7 @@ mod tests {
         assert_eq!(ks.mode_for("repo-normal"), ReconcileRepoMode::Normal);
 
         let conflict_args = Args::try_parse_from([
-            "jj-cc-server",
+            "jj-server",
             "--reconcile-bypass-repos=repo-a,shared-repo",
             "--reconcile-quarantine-repos=shared-repo",
         ])
@@ -3224,11 +3218,9 @@ mod tests {
         );
 
         for bad in ["../bad", "repo\nnewline", "repo\ttab"] {
-            let bad_args = Args::try_parse_from([
-                "jj-cc-server",
-                &format!("--reconcile-quarantine-repos={bad}"),
-            ])
-            .unwrap();
+            let bad_args =
+                Args::try_parse_from(["jj-server", &format!("--reconcile-quarantine-repos={bad}")])
+                    .unwrap();
             assert!(
                 build_reconcile_kill_switch(&bad_args).is_err(),
                 "invalid repo_id {bad:?} must fail startup validation"
@@ -3254,12 +3246,12 @@ mod tests {
 
     #[test]
     fn test_cli_default_rpc_timeout_flags_defaults_overrides_and_zero_disable() {
-        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        let default_args = Args::try_parse_from(["jj-server"]).unwrap();
         assert_eq!(default_args.default_rpc_timeout_secs, 60);
         assert_eq!(default_args.default_stream_rpc_timeout_secs, 600);
 
         let custom_args = Args::try_parse_from([
-            "jj-cc-server",
+            "jj-server",
             "--default-rpc-timeout-secs=15",
             "--default-stream-rpc-timeout-secs=900",
         ])
@@ -3268,7 +3260,7 @@ mod tests {
         assert_eq!(custom_args.default_stream_rpc_timeout_secs, 900);
 
         let disabled_args = Args::try_parse_from([
-            "jj-cc-server",
+            "jj-server",
             "--default-rpc-timeout-secs=0",
             "--default-stream-rpc-timeout-secs=0",
         ])
@@ -3279,10 +3271,10 @@ mod tests {
 
     #[test]
     fn test_cli_migrate_only_flag_and_postgres_validation_helper() {
-        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        let default_args = Args::try_parse_from(["jj-server"]).unwrap();
         assert!(!default_args.migrate_only);
 
-        let migrate_args = Args::try_parse_from(["jj-cc-server", "--migrate-only"]).unwrap();
+        let migrate_args = Args::try_parse_from(["jj-server", "--migrate-only"]).unwrap();
         assert!(migrate_args.migrate_only);
 
         assert_eq!(
@@ -3312,7 +3304,7 @@ mod tests {
 
     #[test]
     fn test_cli_k8s_allowed_service_accounts_fail_closed_and_repeated_flags() {
-        let default_args = Args::try_parse_from(["jj-cc-server"]).unwrap();
+        let default_args = Args::try_parse_from(["jj-server"]).unwrap();
         assert_eq!(default_args.auth_k8s_allowed_service_accounts, None);
         assert!(
             parse_k8s_allowed_service_accounts(default_args.auth_k8s_allowed_service_accounts)
@@ -3321,7 +3313,7 @@ mod tests {
         );
 
         let comma_args = Args::try_parse_from([
-            "jj-cc-server",
+            "jj-server",
             "--auth-k8s-allowed-service-accounts=local/console, system:serviceaccount:local:seed",
         ])
         .unwrap();
@@ -3335,7 +3327,7 @@ mod tests {
         );
 
         let repeated_args = Args::try_parse_from([
-            "jj-cc-server",
+            "jj-server",
             "--auth-k8s-allowed-service-accounts=local/console",
             "--auth-k8s-allowed-service-accounts=system:serviceaccount:local:seed,prod/worker",
         ])
@@ -3363,7 +3355,7 @@ mod tests {
             "local/console\r\n",
         ] {
             let arg = format!("--auth-k8s-allowed-service-accounts={bad}");
-            let parsed = Args::try_parse_from(["jj-cc-server", &arg]).unwrap();
+            let parsed = Args::try_parse_from(["jj-server", &arg]).unwrap();
             assert!(
                 parse_k8s_allowed_service_accounts(parsed.auth_k8s_allowed_service_accounts)
                     .is_err(),

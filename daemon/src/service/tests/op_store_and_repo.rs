@@ -17,12 +17,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
-use cc_common::backend::backend_service_server::{BackendService, BackendServiceServer};
-use cc_common::backend::*;
-use cc_common::op_store::op_store_service_server::OpStoreService;
-use cc_common::op_store::*;
-use cc_common::{EMPTY_TREE_ID_BYTES, ROOT_COMMIT_ID_BYTES, ROOT_OPERATION_ID_BYTES};
 use futures::{Stream, StreamExt};
+use jj_server_common::backend::backend_service_server::{BackendService, BackendServiceServer};
+use jj_server_common::backend::*;
+use jj_server_common::op_store::op_store_service_server::OpStoreService;
+use jj_server_common::op_store::*;
+use jj_server_common::{EMPTY_TREE_ID_BYTES, ROOT_COMMIT_ID_BYTES, ROOT_OPERATION_ID_BYTES};
 use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -1649,7 +1649,9 @@ async fn cancelled_delete_repository_purges_local_cache_and_giant_trees() {
         tonic::transport::Server::builder()
             .add_service(BackendServiceServer::new(upstream_a))
             .add_service(
-                cc_common::op_store::op_store_service_server::OpStoreServiceServer::new(upstream_b),
+                jj_server_common::op_store::op_store_service_server::OpStoreServiceServer::new(
+                    upstream_b,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -2380,7 +2382,7 @@ async fn delete_repository_clears_tracked_project_while_failed_precondition_pres
 }
 #[tokio::test]
 async fn read_root_operation_and_root_view_enforce_caller_verification_and_scope_caching() {
-    use cc_common::ROOT_VIEW_ID_BYTES;
+    use jj_server_common::ROOT_VIEW_ID_BYTES;
 
     use crate::cache::{fingerprint_auth_header, normalize_cache_upstream_url};
 
@@ -2393,9 +2395,12 @@ async fn read_root_operation_and_root_view_enforce_caller_verification_and_scope
         st.caller_headers.insert(
             "Bearer valid-op-jwt".to_string(),
             vec![
-                (cc_common::CALLER_KEY_HEADER.to_string(), op_caller_key),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_KEY_HEADER.to_string(),
+                    op_caller_key,
+                ),
+                (
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "30".to_string(),
                 ),
             ],
@@ -2403,9 +2408,12 @@ async fn read_root_operation_and_root_view_enforce_caller_verification_and_scope
         st.caller_headers.insert(
             "Bearer valid-view-jwt".to_string(),
             vec![
-                (cc_common::CALLER_KEY_HEADER.to_string(), view_caller_key),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_KEY_HEADER.to_string(),
+                    view_caller_key,
+                ),
+                (
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "30".to_string(),
                 ),
             ],
@@ -2658,7 +2666,7 @@ async fn read_root_operation_and_root_view_enforce_caller_verification_and_scope
 #[tokio::test]
 async fn register_repository_repo_projects_preserves_verified_caller_isolation_and_purges_on_rebind()
  {
-    use cc_common::op_store::op_store_service_server::OpStoreServiceServer;
+    use jj_server_common::op_store::op_store_service_server::OpStoreServiceServer;
 
     use crate::cache::{fingerprint_auth_header, normalize_cache_upstream_url};
 
@@ -2774,9 +2782,12 @@ async fn register_repository_repo_projects_preserves_verified_caller_isolation_a
         st.caller_headers.insert(
             "Bearer alice-1".to_string(),
             vec![
-                (cc_common::CALLER_KEY_HEADER.to_string(), alice_key.clone()),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_KEY_HEADER.to_string(),
+                    alice_key.clone(),
+                ),
+                (
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "30".to_string(),
                 ),
             ],
@@ -2784,9 +2795,9 @@ async fn register_repository_repo_projects_preserves_verified_caller_isolation_a
         st.caller_headers.insert(
             "Bearer alice-2".to_string(),
             vec![
-                (cc_common::CALLER_KEY_HEADER.to_string(), alice_key),
+                (jj_server_common::CALLER_KEY_HEADER.to_string(), alice_key),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "30".to_string(),
                 ),
             ],
@@ -2794,9 +2805,9 @@ async fn register_repository_repo_projects_preserves_verified_caller_isolation_a
         st.caller_headers.insert(
             "Bearer bob-1".to_string(),
             vec![
-                (cc_common::CALLER_KEY_HEADER.to_string(), bob_key),
+                (jj_server_common::CALLER_KEY_HEADER.to_string(), bob_key),
                 (
-                    cc_common::CALLER_TTL_SECS_HEADER.to_string(),
+                    jj_server_common::CALLER_TTL_SECS_HEADER.to_string(),
                     "30".to_string(),
                 ),
             ],

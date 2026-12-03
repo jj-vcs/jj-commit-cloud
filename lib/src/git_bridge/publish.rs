@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Commit Cloud operation-head lookup and reconciliation, bookmark merging, and
+//! JJ Server operation-head lookup and reconciliation, bookmark merging, and
 //! atomic `View` and `Operation` publication for the Git bridge.
 //!
 //! # Authority and Crash-Safety Ordering
@@ -32,14 +32,14 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use cc_common::ROOT_COMMIT_ID_BYTES;
-use cc_common::backend::ReadCommitRequest;
-use cc_common::op_store::{
+use futures::StreamExt as _;
+use jj_server_common::ROOT_COMMIT_ID_BYTES;
+use jj_server_common::backend::ReadCommitRequest;
+use jj_server_common::op_store::{
     GetOpHeadsRequest, Operation, OperationMetadata, PublishOperationRequest, ReadOperationRequest,
     ReadViewRequest, ReconcileOpHeadsRequest, RefTarget, RefTargetTerm, RemoteRef,
     UpdateOpHeadsRequest, WriteOperationRequest, WriteViewRequest,
 };
-use futures::StreamExt as _;
 
 use super::CONCURRENT_UPLOADS;
 use crate::util::AuthBackendClient;
@@ -48,10 +48,10 @@ pub(super) fn validate_operation_id(
     bytes: &[u8],
     field: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if bytes.len() != cc_common::OPERATION_ID_LENGTH {
+    if bytes.len() != jj_server_common::OPERATION_ID_LENGTH {
         return Err(format!(
             "{field} must be {} bytes (got {} bytes)",
-            cc_common::OPERATION_ID_LENGTH,
+            jj_server_common::OPERATION_ID_LENGTH,
             bytes.len()
         )
         .into());
@@ -63,10 +63,10 @@ pub(super) fn validate_view_id(
     bytes: &[u8],
     field: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if bytes.len() != cc_common::VIEW_ID_LENGTH {
+    if bytes.len() != jj_server_common::VIEW_ID_LENGTH {
         return Err(format!(
             "{field} must be {} bytes (got {} bytes)",
-            cc_common::VIEW_ID_LENGTH,
+            jj_server_common::VIEW_ID_LENGTH,
             bytes.len()
         )
         .into());
@@ -79,7 +79,8 @@ pub(super) async fn read_operation_and_view(
     repo_id: &str,
     operation_id: &[u8],
     context: &str,
-) -> Result<(Operation, cc_common::op_store::View), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(Operation, jj_server_common::op_store::View), Box<dyn std::error::Error + Send + Sync>>
+{
     let op = op_client
         .read_operation(ReadOperationRequest {
             repo_id: repo_id.to_string(),
@@ -133,7 +134,7 @@ fn validate_and_dedup_op_heads(
 ///
 /// Returns the virtual root operation ID when the repository has no recorded heads yet, validates
 /// and deduplicates active heads before returning the sole head, or fails cleanly if multiple
-/// distinct divergent heads exist so read-only callers such as `jj cc export-git` never mutate
+/// distinct divergent heads exist so read-only callers such as `jj server export-git` never mutate
 /// server state.
 pub(super) async fn get_single_op_head(
     op_client: &mut crate::util::AuthOpStoreClient,
@@ -148,12 +149,12 @@ pub(super) async fn get_single_op_head(
         .op_head_ids;
     let unique_heads = validate_and_dedup_op_heads(&heads, "GetOpHeadsResponse.op_head_ids")?;
     match unique_heads.as_slice() {
-        [] => Ok(cc_common::ROOT_OPERATION_ID_BYTES.to_vec()),
+        [] => Ok(jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()),
         [single] => Ok(single.clone()),
         many => Err(format!(
             "repository '{repo_id}' has {} divergent operation heads; reconcile them with write \
              credentials (for example, run `jj op log` in a workspace attached to this repository) \
-             before running `jj cc export-git`",
+             before running `jj server export-git`",
             many.len()
         )
         .into()),
@@ -212,7 +213,7 @@ pub(super) async fn resolve_single_op_head(
         .op_head_ids;
     let unique_heads = validate_and_dedup_op_heads(&heads, "GetOpHeadsResponse.op_head_ids")?;
     match unique_heads.as_slice() {
-        [] => Ok(cc_common::ROOT_OPERATION_ID_BYTES.to_vec()),
+        [] => Ok(jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()),
         [single] => Ok(single.clone()),
         many => Err(divergent_err(many.len())),
     }
@@ -361,8 +362,8 @@ impl CommitParentCache {
     }
 }
 
-/// Merges an imported Git branch tip into an existing Commit Cloud local bookmark without
-/// rewinding bookmarks that advanced in Commit Cloud or erasing existing conflicts.
+/// Merges an imported Git branch tip into an existing JJ Server local bookmark without
+/// rewinding bookmarks that advanced in JJ Server or erasing existing conflicts.
 ///
 /// Mirrors `jj_lib::refs::merge_ref_targets` with an absent base target for resolved bookmarks
 /// (`removes: [], adds: [existing, imported]` on divergence), and preserves already-conflicted

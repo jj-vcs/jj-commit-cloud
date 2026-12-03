@@ -90,7 +90,7 @@ static RECONCILER_ENV: LazyLock<(UserSettings, MergeOptions)> = LazyLock::new(||
     config.add_layer(
         jj_lib::config::ConfigLayer::parse(
             jj_lib::config::ConfigSource::Default,
-            "operation.hostname = \"jj-cc-server\"\noperation.username = \"jj-cc-server\"\n",
+            "operation.hostname = \"jj-server\"\noperation.username = \"jj-server\"\n",
         )
         .expect("reconciler config layer should parse"),
     );
@@ -122,20 +122,20 @@ fn repo_reconcile_mutex(repo_id: &str) -> Arc<tokio::sync::Mutex<()>> {
 fn single_head_response(
     repo_id: &str,
     heads: Vec<Vec<u8>>,
-) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+) -> Result<jj_server_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
     let op_head = heads
         .into_iter()
         .next()
-        .unwrap_or_else(|| cc_common::ROOT_OPERATION_ID_BYTES.to_vec());
-    if op_head.len() != cc_common::OPERATION_ID_LENGTH {
+        .unwrap_or_else(|| jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec());
+    if op_head.len() != jj_server_common::OPERATION_ID_LENGTH {
         return Err(StoreError::Corruption(format!(
             "stored op_head in repo '{repo_id}' must be {} bytes (got {} bytes)",
-            cc_common::OPERATION_ID_LENGTH,
+            jj_server_common::OPERATION_ID_LENGTH,
             op_head.len()
         ))
         .into());
     }
-    Ok(cc_common::op_store::ReconcileOpHeadsResponse {
+    Ok(jj_server_common::op_store::ReconcileOpHeadsResponse {
         current_op_head_ids: vec![op_head.clone()],
         op_head,
         client_resolution_required: false,
@@ -149,9 +149,9 @@ pub(crate) fn quarantine_status(repo_id: &str) -> tonic::Status {
 }
 
 enum ReconcileOutcome {
-    Merged(cc_common::op_store::ReconcileOpHeadsResponse),
-    ClientFallback(cc_common::op_store::ReconcileOpHeadsResponse),
-    KillSwitchBypass(cc_common::op_store::ReconcileOpHeadsResponse),
+    Merged(jj_server_common::op_store::ReconcileOpHeadsResponse),
+    ClientFallback(jj_server_common::op_store::ReconcileOpHeadsResponse),
+    KillSwitchBypass(jj_server_common::op_store::ReconcileOpHeadsResponse),
 }
 
 enum ReconcilePolicyError {
@@ -202,12 +202,12 @@ fn check_quarantine(
 fn bypass_response(
     repo_id: &str,
     heads: Vec<Vec<u8>>,
-) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+) -> Result<jj_server_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
     for head in &heads {
-        if head.len() != cc_common::OPERATION_ID_LENGTH {
+        if head.len() != jj_server_common::OPERATION_ID_LENGTH {
             return Err(StoreError::Corruption(format!(
                 "stored op_head in repo '{repo_id}' must be {} bytes (got {} bytes)",
-                cc_common::OPERATION_ID_LENGTH,
+                jj_server_common::OPERATION_ID_LENGTH,
                 head.len()
             ))
             .into());
@@ -218,7 +218,7 @@ fn bypass_response(
         head_count = heads.len(),
         "Server op-head reconciliation bypassed by per-repo kill switch; returning active heads for client resolution"
     );
-    Ok(cc_common::op_store::ReconcileOpHeadsResponse {
+    Ok(jj_server_common::op_store::ReconcileOpHeadsResponse {
         op_head: Vec::new(),
         client_resolution_required: true,
         current_op_head_ids: heads,
@@ -234,7 +234,7 @@ fn bypass_response(
 ///   single-head fast paths, after lock and worker-slot acquisition, and before retry backoff
 ///   or fallback responses, so dynamic toggles fail closed with non-retryable
 ///   `FAILED_PRECONDITION` even on converged repositories. Together with `UpdateOpHeads` and
-///   `PublishOperation` quarantine gating in `CommitCloudOpStoreService`, this intentionally
+///   `PublishOperation` quarantine gating in `JjServerOpStoreService`, this intentionally
 ///   causes a full `jj` client outage for that repo (including read commands like `jj log` and
 ///   `jj st`). Increments `reconcile_kill_switch_quarantine_total` without incrementing
 ///   `reconcile_op_heads_total`.
@@ -251,7 +251,7 @@ pub async fn reconcile_repo_op_heads_proto_with_policy_and_metrics(
     repo_id: &str,
     kill_switch: Option<&ReconcileKillSwitch>,
     metrics: Option<&crate::metrics::ServerMetrics>,
-) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+) -> Result<jj_server_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
     match reconcile_repo_op_heads_with_policy_and_budgets(
         store,
         repo_id,
@@ -294,7 +294,7 @@ pub async fn reconcile_repo_op_heads_proto_with_policy_and_metrics(
 pub async fn reconcile_repo_op_heads_proto(
     store: Arc<CompositeStore>,
     repo_id: &str,
-) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+) -> Result<jj_server_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
     reconcile_repo_op_heads_proto_with_policy(store, repo_id, None).await
 }
 
@@ -304,7 +304,7 @@ pub async fn reconcile_repo_op_heads_proto_with_policy(
     store: Arc<CompositeStore>,
     repo_id: &str,
     kill_switch: Option<&ReconcileKillSwitch>,
-) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+) -> Result<jj_server_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
     reconcile_repo_op_heads_proto_with_policy_and_metrics(store, repo_id, kill_switch, None).await
 }
 
@@ -313,7 +313,7 @@ pub(crate) async fn reconcile_repo_op_heads_with_limits(
     store: Arc<CompositeStore>,
     repo_id: &str,
     walk_limits: IndexWalkLimits,
-) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+) -> Result<jj_server_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
     reconcile_repo_op_heads_with_budgets(store, repo_id, walk_limits, MAX_OP_WALK_VISITED).await
 }
 
@@ -323,7 +323,7 @@ pub(crate) async fn reconcile_repo_op_heads_with_budgets(
     repo_id: &str,
     walk_limits: IndexWalkLimits,
     max_op_walk_visited: usize,
-) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+) -> Result<jj_server_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
     reconcile_repo_op_heads_with_slots(
         store,
         repo_id,
@@ -341,7 +341,7 @@ async fn reconcile_repo_op_heads_with_slots(
     walk_limits: IndexWalkLimits,
     max_op_walk_visited: usize,
     reconcile_slots: Arc<tokio::sync::Semaphore>,
-) -> Result<cc_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
+) -> Result<jj_server_common::op_store::ReconcileOpHeadsResponse, tonic::Status> {
     match reconcile_repo_op_heads_with_policy_and_budgets(
         store,
         repo_id,
@@ -604,7 +604,7 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
         match reconcile_result {
             Ok(Some(op_id)) => {
                 return Ok(ReconcileOutcome::Merged(
-                    cc_common::op_store::ReconcileOpHeadsResponse {
+                    jj_server_common::op_store::ReconcileOpHeadsResponse {
                         current_op_head_ids: vec![op_id.clone()],
                         op_head: op_id,
                         client_resolution_required: false,
@@ -614,7 +614,7 @@ async fn reconcile_repo_op_heads_with_policy_and_budgets(
             Ok(None) => {
                 check_quarantine(kill_switch, repo_id, Some(attempt))?;
                 return Ok(ReconcileOutcome::ClientFallback(
-                    cc_common::op_store::ReconcileOpHeadsResponse {
+                    jj_server_common::op_store::ReconcileOpHeadsResponse {
                         op_head: Vec::new(),
                         client_resolution_required: true,
                         current_op_head_ids: heads_snapshot,
@@ -730,7 +730,7 @@ where
     // Run the `!Send` `jj_lib` walk on a bounded OS thread outside Tokio's blocking pool so
     // inner `spawn_blocking` storage calls (e.g. SQLite) can never exhaust or deadlock the pool.
     if let Err(err) = std::thread::Builder::new()
-        .name("jj-cc-reconcile".to_string())
+        .name("jj-server-reconcile".to_string())
         .spawn(move || {
             let _dispatch = tracing::dispatcher::set_default(&dispatch);
             let _entered = span.enter();
@@ -827,7 +827,7 @@ async fn collect_exclusive_commits(
     // heads neither exhaust `MAX_COMMIT_WALK_VISITED` nor incur unnecessary commit fetches.
     let mut stack: Vec<CommitId> = wanted_heads
         .difference(unwanted_heads)
-        .filter(|cid| cid.as_bytes() != cc_common::ROOT_COMMIT_ID_BYTES)
+        .filter(|cid| cid.as_bytes() != jj_server_common::ROOT_COMMIT_ID_BYTES)
         .cloned()
         .collect();
     // Probe newly added heads (`unwanted_heads \ wanted_heads`) before unchanged heads so
@@ -880,18 +880,18 @@ async fn collect_exclusive_commits(
             .map_err(ReconcileError::from_store)?;
         let mut parents = Vec::with_capacity(proto_commit.parent_commit_ids.len());
         for p in &proto_commit.parent_commit_ids {
-            if p.len() != cc_common::COMMIT_ID_LENGTH {
+            if p.len() != jj_server_common::COMMIT_ID_LENGTH {
                 return Err(ReconcileError::from_store(StoreError::Corruption(format!(
                     "stored commit {} parent_commit_ids entry must be {} bytes (got {} bytes)",
                     cid.hex(),
-                    cc_common::COMMIT_ID_LENGTH,
+                    jj_server_common::COMMIT_ID_LENGTH,
                     p.len()
                 ))));
             }
             parents.push(CommitId::from_bytes(p));
         }
         for p in &parents {
-            if p.as_bytes() != cc_common::ROOT_COMMIT_ID_BYTES
+            if p.as_bytes() != jj_server_common::ROOT_COMMIT_ID_BYTES
                 && !unwanted_heads.contains(p)
                 && !visited.contains(p)
             {
@@ -1593,10 +1593,10 @@ async fn requires_client_rewrite_resolution(
 ) -> Result<bool, ReconcileError> {
     let mut head_ops = Vec::with_capacity(raw_head_ids.len());
     for raw in raw_head_ids {
-        if raw.len() != cc_common::OPERATION_ID_LENGTH {
+        if raw.len() != jj_server_common::OPERATION_ID_LENGTH {
             return Err(ReconcileError::from_store(StoreError::Corruption(format!(
                 "stored op_head in repo '{repo_id}' must be {} bytes (got {} bytes)",
-                cc_common::OPERATION_ID_LENGTH,
+                jj_server_common::OPERATION_ID_LENGTH,
                 raw.len()
             ))));
         }

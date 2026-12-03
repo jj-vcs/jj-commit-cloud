@@ -41,7 +41,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use cc_common::MAX_GRPC_MESSAGE_BYTES;
+use jj_server_common::MAX_GRPC_MESSAGE_BYTES;
 use lru::LruCache;
 use tokio::sync::watch;
 

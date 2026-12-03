@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use cc_common::backend::backend_service_client::BackendServiceClient;
-use cc_common::backend::{ReadFileRequest, RegisterRepositoryRequest, WriteFileRequest};
-use cc_common::op_store::GetOpHeadsRequest;
-use cc_common::op_store::op_store_service_client::OpStoreServiceClient;
-use cc_common::workspace::ListWorkspacesRequest;
-use cc_common::workspace::workspace_service_client::WorkspaceServiceClient;
+use jj_server_common::backend::backend_service_client::BackendServiceClient;
+use jj_server_common::backend::{ReadFileRequest, RegisterRepositoryRequest, WriteFileRequest};
+use jj_server_common::op_store::GetOpHeadsRequest;
+use jj_server_common::op_store::op_store_service_client::OpStoreServiceClient;
+use jj_server_common::workspace::ListWorkspacesRequest;
+use jj_server_common::workspace::workspace_service_client::WorkspaceServiceClient;
 use tonic::{Code, Request};
 use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_client::HealthClient;
@@ -51,7 +51,7 @@ async fn test_server_startup_succeeds() {
 #[tokio::test]
 async fn test_server_bearer_auth_enforces_tokens_while_keeping_health_open() {
     let server = testutils::spawn_server_with_env(
-        &[("JJ_CC_SERVER_AUTH_TOKEN", "active-token-1,rotated-token-2")],
+        &[("JJ_SERVER_AUTH_TOKEN", "active-token-1,rotated-token-2")],
         &[],
     )
     .await;
@@ -66,9 +66,9 @@ async fn test_server_bearer_auth_enforces_tokens_while_keeping_health_open() {
     let mut health = HealthClient::new(channel.clone());
     for service in [
         "",
-        "commit_cloud.backend.BackendService",
-        "commit_cloud.op_store.OpStoreService",
-        "commit_cloud.workspace.WorkspaceService",
+        "jj_server.backend.BackendService",
+        "jj_server.op_store.OpStoreService",
+        "jj_server.workspace.WorkspaceService",
     ] {
         let health_res = health
             .check(HealthCheckRequest {
@@ -202,7 +202,7 @@ async fn test_server_bearer_auth_enforces_tokens_while_keeping_health_open() {
         project_id: String::new(),
         repo_id: None,
         name: None,
-        hash_algorithm: cc_common::backend::HashAlgorithm::Sha256 as i32,
+        hash_algorithm: jj_server_common::backend::HashAlgorithm::Sha256 as i32,
     });
     sha256_req
         .metadata_mut()
@@ -258,7 +258,7 @@ fn run_server_cli(env_vars: &[(&str, &str)], args: &[&str]) -> std::process::Out
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("jj-cc-server binary should spawn");
+        .expect("jj-server binary should spawn");
     let mut child_stdout = child.stdout.take().expect("piped stdout");
     let mut child_stderr = child.stderr.take().expect("piped stderr");
     let out_handle = std::thread::spawn(move || {
@@ -279,7 +279,7 @@ fn run_server_cli(env_vars: &[(&str, &str)], args: &[&str]) -> std::process::Out
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("jj-cc-server {args:?} did not exit within 10s (unexpectedly started serving)");
+            panic!("jj-server {args:?} did not exit within 10s (unexpectedly started serving)");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -606,20 +606,20 @@ fn test_server_gcs_and_peer_flags_fail_fast_before_opening_metadata_store() {
 #[test]
 fn test_server_auth_rejects_empty_tokens_and_hides_env_in_help() {
     let secret = "super-secret-env-token-xyz";
-    let help = run_server_cli(&[("JJ_CC_SERVER_AUTH_TOKEN", secret)], &["--help"]);
+    let help = run_server_cli(&[("JJ_SERVER_AUTH_TOKEN", secret)], &["--help"]);
     assert!(help.status.success());
     let help_stdout = String::from_utf8_lossy(&help.stdout);
     let help_stderr = String::from_utf8_lossy(&help.stderr);
     assert!(
         !help_stdout.contains(secret) && !help_stderr.contains(secret),
-        "--help leaked JJ_CC_SERVER_AUTH_TOKEN value"
+        "--help leaked JJ_SERVER_AUTH_TOKEN value"
     );
 
     for bad_env in ["", " , "] {
-        let out = run_server_cli(&[("JJ_CC_SERVER_AUTH_TOKEN", bad_env)], &["--port=0"]);
+        let out = run_server_cli(&[("JJ_SERVER_AUTH_TOKEN", bad_env)], &["--port=0"]);
         assert!(
             !out.status.success(),
-            "empty JJ_CC_SERVER_AUTH_TOKEN={bad_env:?} must be rejected"
+            "empty JJ_SERVER_AUTH_TOKEN={bad_env:?} must be rejected"
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -638,10 +638,10 @@ fn test_server_auth_rejects_empty_tokens_and_hides_env_in_help() {
         );
     }
 
-    let empty_file_env = run_server_cli(&[("JJ_CC_SERVER_AUTH_TOKEN_FILE", "")], &["--port=0"]);
+    let empty_file_env = run_server_cli(&[("JJ_SERVER_AUTH_TOKEN_FILE", "")], &["--port=0"]);
     assert!(
         !empty_file_env.status.success(),
-        "empty JJ_CC_SERVER_AUTH_TOKEN_FILE must be rejected"
+        "empty JJ_SERVER_AUTH_TOKEN_FILE must be rejected"
     );
 
     let non_loopback = run_server_cli(&[], &["--host=0.0.0.0", "--port=0"]);
@@ -653,11 +653,11 @@ fn test_server_auth_rejects_empty_tokens_and_hides_env_in_help() {
     for expected in [
         "refusing to bind non-loopback",
         "--auth-token-file",
-        "JJ_CC_SERVER_AUTH_TOKEN_FILE",
+        "JJ_SERVER_AUTH_TOKEN_FILE",
         "--auth-token",
-        "JJ_CC_SERVER_AUTH_TOKEN",
+        "JJ_SERVER_AUTH_TOKEN",
         "--allow-unauthenticated",
-        "JJ_CC_ALLOW_UNAUTHENTICATED=true",
+        "JJ_SERVER_ALLOW_UNAUTHENTICATED=true",
     ] {
         assert!(
             non_loopback_stderr.contains(expected),
@@ -666,12 +666,12 @@ fn test_server_auth_rejects_empty_tokens_and_hides_env_in_help() {
     }
 
     let allow_unauth_false = run_server_cli(
-        &[("JJ_CC_ALLOW_UNAUTHENTICATED", "false")],
+        &[("JJ_SERVER_ALLOW_UNAUTHENTICATED", "false")],
         &["--host=0.0.0.0", "--port=0"],
     );
     assert!(
         !allow_unauth_false.status.success(),
-        "JJ_CC_ALLOW_UNAUTHENTICATED=false on 0.0.0.0 must fail closed"
+        "JJ_SERVER_ALLOW_UNAUTHENTICATED=false on 0.0.0.0 must fail closed"
     );
     let allow_unauth_false_stderr = String::from_utf8_lossy(&allow_unauth_false.stderr);
     assert!(
@@ -680,16 +680,16 @@ fn test_server_auth_rejects_empty_tokens_and_hides_env_in_help() {
     );
 
     let allow_unauth_empty = run_server_cli(
-        &[("JJ_CC_ALLOW_UNAUTHENTICATED", "")],
+        &[("JJ_SERVER_ALLOW_UNAUTHENTICATED", "")],
         &["--host=0.0.0.0", "--port=0"],
     );
     assert!(
         !allow_unauth_empty.status.success(),
-        "empty JJ_CC_ALLOW_UNAUTHENTICATED on 0.0.0.0 must fail closed"
+        "empty JJ_SERVER_ALLOW_UNAUTHENTICATED on 0.0.0.0 must fail closed"
     );
 
     let whitespace_tok = run_server_cli(
-        &[("JJ_CC_SERVER_AUTH_TOKEN", "Bearer leak-secret-99")],
+        &[("JJ_SERVER_AUTH_TOKEN", "Bearer leak-secret-99")],
         &["--port=0"],
     );
     assert!(!whitespace_tok.status.success());
@@ -700,7 +700,7 @@ fn test_server_auth_rejects_empty_tokens_and_hides_env_in_help() {
     );
 
     let embedded_hash_tok = run_server_cli(
-        &[("JJ_CC_SERVER_AUTH_TOKEN", "K#leak-secret-hash-99")],
+        &[("JJ_SERVER_AUTH_TOKEN", "K#leak-secret-hash-99")],
         &["--port=0"],
     );
     assert!(!embedded_hash_tok.status.success());
@@ -721,7 +721,7 @@ impl Drop for TempTokenFileGuard {
 #[tokio::test]
 async fn test_server_host_localhost_and_ipv6_and_token_file_inline_comments() {
     let token_guard = TempTokenFileGuard(std::env::temp_dir().join(format!(
-        "jj-cc-startup-tokens-{}-{}.txt",
+        "jj-server-startup-tokens-{}-{}.txt",
         std::process::id(),
         uuid::Uuid::new_v4()
     )));
@@ -792,7 +792,7 @@ async fn test_server_host_localhost_and_ipv6_and_token_file_inline_comments() {
 #[tokio::test]
 async fn test_server_env_token_file_and_allow_unauthenticated_non_loopback() {
     let token_guard = TempTokenFileGuard(std::env::temp_dir().join(format!(
-        "jj-cc-env-token-file-{}-{}.txt",
+        "jj-server-env-token-file-{}-{}.txt",
         std::process::id(),
         uuid::Uuid::new_v4()
     )));
@@ -801,8 +801,7 @@ async fn test_server_env_token_file_and_allow_unauthenticated_non_loopback() {
     let token_path = token_guard.0.to_str().expect("valid UTF-8 temp path");
 
     let env_file_server =
-        testutils::spawn_server_with_env(&[("JJ_CC_SERVER_AUTH_TOKEN_FILE", token_path)], &[])
-            .await;
+        testutils::spawn_server_with_env(&[("JJ_SERVER_AUTH_TOKEN_FILE", token_path)], &[]).await;
     drop(token_guard);
 
     let env_file_channel =
@@ -821,7 +820,7 @@ async fn test_server_env_token_file_and_allow_unauthenticated_non_loopback() {
             hash_algorithm: 0,
         }))
         .await
-        .expect_err("unauthenticated request must fail when JJ_CC_SERVER_AUTH_TOKEN_FILE is set");
+        .expect_err("unauthenticated request must fail when JJ_SERVER_AUTH_TOKEN_FILE is set");
     assert_eq!(unauth_err.code(), Code::Unauthenticated);
 
     let mut authed_req = Request::new(RegisterRepositoryRequest {
@@ -836,10 +835,10 @@ async fn test_server_env_token_file_and_allow_unauthenticated_non_loopback() {
     env_file_backend
         .register_repository(authed_req)
         .await
-        .expect("token loaded via JJ_CC_SERVER_AUTH_TOKEN_FILE should succeed");
+        .expect("token loaded via JJ_SERVER_AUTH_TOKEN_FILE should succeed");
 
     let unauth_remote = testutils::spawn_server_with_env(
-        &[("JJ_CC_ALLOW_UNAUTHENTICATED", "true")],
+        &[("JJ_SERVER_ALLOW_UNAUTHENTICATED", "true")],
         &["--host=0.0.0.0"],
     )
     .await;
@@ -878,7 +877,7 @@ async fn test_server_env_token_file_and_allow_unauthenticated_non_loopback() {
             hash_algorithm: 0,
         }))
         .await
-        .expect("unauthenticated RPC should succeed when JJ_CC_ALLOW_UNAUTHENTICATED=true");
+        .expect("unauthenticated RPC should succeed when JJ_SERVER_ALLOW_UNAUTHENTICATED=true");
 }
 
 #[tokio::test]
@@ -938,20 +937,20 @@ async fn test_server_oidc_and_k8s_auth_flags_validation_and_non_loopback_bind() 
     let no_k8s_aud_cli_stderr = String::from_utf8_lossy(&no_k8s_aud_cli.stderr);
     assert!(
         no_k8s_aud_cli_stderr.contains("--auth-k8s-tokenreview-aud")
-            && no_k8s_aud_cli_stderr.contains("JJ_CC_AUTH_K8S_TOKENREVIEW_AUD"),
+            && no_k8s_aud_cli_stderr.contains("JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD"),
         "unexpected stderr: {no_k8s_aud_cli_stderr}"
     );
 
     let no_k8s_aud_env = run_server_cli(
         &[(
-            "JJ_CC_AUTH_K8S_TOKENREVIEW_URL",
+            "JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL",
             "https://kubernetes.default.svc",
         )],
         &["--port=0"],
     );
     assert!(
         !no_k8s_aud_env.status.success(),
-        "JJ_CC_AUTH_K8S_TOKENREVIEW_URL without JJ_CC_AUTH_K8S_TOKENREVIEW_AUD must fail closed"
+        "JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL without JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD must fail closed"
     );
     let no_k8s_aud_env_stderr = String::from_utf8_lossy(&no_k8s_aud_env.stderr);
     assert!(
@@ -960,7 +959,7 @@ async fn test_server_oidc_and_k8s_auth_flags_validation_and_non_loopback_bind() 
     );
 
     // K8s sub-flags without TokenReview URL fail closed.
-    let no_k8s_url = run_server_cli(&[], &["--port=0", "--auth-k8s-tokenreview-aud=cloud-jj"]);
+    let no_k8s_url = run_server_cli(&[], &["--port=0", "--auth-k8s-tokenreview-aud=jj-server"]);
     assert!(!no_k8s_url.status.success());
     assert!(
         String::from_utf8_lossy(&no_k8s_url.stderr).contains("--auth-k8s-tokenreview-url"),
@@ -971,22 +970,25 @@ async fn test_server_oidc_and_k8s_auth_flags_validation_and_non_loopback_bind() 
     // Empty or whitespace values for any OIDC or K8s auth flag/env must fail closed rather than
     // silently disabling auth or dropping security constraints.
     for (env_var, flag) in [
-        ("JJ_CC_AUTH_OIDC_ISSUER", "--auth-oidc-issuer"),
-        ("JJ_CC_AUTH_OIDC_AUDIENCE", "--auth-oidc-audience"),
-        ("JJ_CC_AUTH_OIDC_JWKS_URI", "--auth-oidc-jwks-uri"),
-        ("JJ_CC_AUTH_OIDC_CA_CERT", "--auth-oidc-ca-cert"),
+        ("JJ_SERVER_AUTH_OIDC_ISSUER", "--auth-oidc-issuer"),
+        ("JJ_SERVER_AUTH_OIDC_AUDIENCE", "--auth-oidc-audience"),
+        ("JJ_SERVER_AUTH_OIDC_JWKS_URI", "--auth-oidc-jwks-uri"),
+        ("JJ_SERVER_AUTH_OIDC_CA_CERT", "--auth-oidc-ca-cert"),
         (
-            "JJ_CC_AUTH_K8S_TOKENREVIEW_URL",
+            "JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL",
             "--auth-k8s-tokenreview-url",
         ),
         (
-            "JJ_CC_AUTH_K8S_TOKENREVIEW_AUD",
+            "JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD",
             "--auth-k8s-tokenreview-aud",
         ),
-        ("JJ_CC_AUTH_K8S_CA_CERT", "--auth-k8s-ca-cert"),
-        ("JJ_CC_AUTH_K8S_SA_TOKEN_FILE", "--auth-k8s-sa-token-file"),
+        ("JJ_SERVER_AUTH_K8S_CA_CERT", "--auth-k8s-ca-cert"),
         (
-            "JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS",
+            "JJ_SERVER_AUTH_K8S_SA_TOKEN_FILE",
+            "--auth-k8s-sa-token-file",
+        ),
+        (
+            "JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS",
             "--auth-k8s-allowed-service-accounts",
         ),
     ] {
@@ -1008,8 +1010,8 @@ async fn test_server_oidc_and_k8s_auth_flags_validation_and_non_loopback_bind() 
     // OIDC auth satisfies non-loopback `--host=0.0.0.0` bind check without --allow-unauthenticated.
     let server = testutils::spawn_server_with_env(
         &[
-            ("JJ_CC_AUTH_OIDC_ISSUER", "https://idp.ate-system.svc"),
-            ("JJ_CC_AUTH_OIDC_AUDIENCE", "cloud-jj"),
+            ("JJ_SERVER_AUTH_OIDC_ISSUER", "https://idp.ate-system.svc"),
+            ("JJ_SERVER_AUTH_OIDC_AUDIENCE", "jj-server"),
         ],
         &["--host=0.0.0.0"],
     )
@@ -1050,10 +1052,10 @@ async fn test_server_oidc_and_k8s_auth_flags_validation_and_non_loopback_bind() 
     let k8s_server = testutils::spawn_server_with_env(
         &[
             (
-                "JJ_CC_AUTH_K8S_TOKENREVIEW_URL",
+                "JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL",
                 "https://kubernetes.default.svc",
             ),
-            ("JJ_CC_AUTH_K8S_TOKENREVIEW_AUD", "cloud-jj"),
+            ("JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD", "jj-server"),
         ],
         &["--host=0.0.0.0"],
     )
@@ -1702,7 +1704,7 @@ fn test_server_cloud_run_rejects_sqlite_and_local_blobs_fail_closed() {
             &[
                 "--port=0",
                 "--store-type=postgres",
-                "--postgres-url=postgres://127.0.0.1:1/commit_cloud",
+                "--postgres-url=postgres://127.0.0.1:1/jj_server",
                 "--blob-store=local",
             ],
         ),
@@ -1729,7 +1731,7 @@ fn test_server_cloud_run_rejects_sqlite_and_local_blobs_fail_closed() {
             &[
                 "--port=0",
                 "--store-type=postgres",
-                "--postgres-url=postgres://127.0.0.1:1/commit_cloud",
+                "--postgres-url=postgres://127.0.0.1:1/jj_server",
                 "--blob-store=memory",
             ],
         ),
@@ -1746,7 +1748,7 @@ fn test_server_cloud_run_rejects_sqlite_and_local_blobs_fail_closed() {
     ];
 
     for (label, args) in cases {
-        let out = run_server_cli(&[("K_SERVICE", "jj-cc-server")], args);
+        let out = run_server_cli(&[("K_SERVICE", "jj-server")], args);
         assert!(
             !out.status.success(),
             "Cloud Run case '{label}' must fail closed at startup"
@@ -1765,11 +1767,11 @@ fn test_server_cloud_run_rejects_sqlite_and_local_blobs_fail_closed() {
     // Valid shared metadata + shared object storage (with no local peer dirs) passes the
     // `K_SERVICE` storage guard and only fails later when connecting to the unreachable DB.
     let shared_out = run_server_cli(
-        &[("K_SERVICE", "jj-cc-server")],
+        &[("K_SERVICE", "jj-server")],
         &[
             "--port=0",
             "--store-type=postgres",
-            "--postgres-url=postgres://127.0.0.1:1/commit_cloud?sslmode=disable",
+            "--postgres-url=postgres://127.0.0.1:1/jj_server?sslmode=disable",
             "--s3-bucket=valid-bucket",
             "--s3-endpoint=http://127.0.0.1:1",
         ],
@@ -1804,7 +1806,7 @@ fn test_migrate_only_sqlite_skips_spill_blob_auth_and_is_idempotent() {
     let shared_env = [
         ("METRICS_LISTEN", "0.0.0.0:50052"),
         ("SPILL_DIR", unwritable_spill_str),
-        ("K_SERVICE", "jj-cc-server"),
+        ("K_SERVICE", "jj-server"),
     ];
     let out1 = run_server_cli(
         &shared_env,
@@ -1818,7 +1820,7 @@ fn test_migrate_only_sqlite_skips_spill_blob_auth_and_is_idempotent() {
     );
     assert!(
         out1.status.success(),
-        "first jj-cc-server --migrate-only failed: stderr={}",
+        "first jj-server --migrate-only failed: stderr={}",
         String::from_utf8_lossy(&out1.stderr)
     );
     assert!(
@@ -1876,7 +1878,7 @@ fn test_migrate_only_sqlite_skips_spill_blob_auth_and_is_idempotent() {
     );
     assert!(
         out2.status.success(),
-        "second jj-cc-server --migrate-only failed: stderr={}",
+        "second jj-server --migrate-only failed: stderr={}",
         String::from_utf8_lossy(&out2.stderr)
     );
 
@@ -1993,7 +1995,7 @@ fn test_migrate_only_fails_closed_on_memory_and_invalid_backend_configs() {
         &[
             "--migrate-only",
             "--store-type=postgres",
-            "--postgres-url=postgres://127.0.0.1:1/commit_cloud",
+            "--postgres-url=postgres://127.0.0.1:1/jj_server",
             "--postgres-max-conns=0",
         ],
     );
@@ -2008,7 +2010,7 @@ fn test_migrate_only_fails_closed_on_memory_and_invalid_backend_configs() {
     // fail closed without leaking passwords.
     let pg_blank_ca = run_server_cli(
         &[
-            ("POSTGRES_URL", "postgres://127.0.0.1:1/commit_cloud"),
+            ("POSTGRES_URL", "postgres://127.0.0.1:1/jj_server"),
             ("POSTGRES_CA_CERT", "   "),
         ],
         &["--migrate-only", "--store-type=postgres"],
@@ -2101,17 +2103,17 @@ async fn test_server_k8s_allowed_service_accounts_startup_validation() {
         let env_out = run_server_cli(
             &[
                 (
-                    "JJ_CC_AUTH_K8S_TOKENREVIEW_URL",
+                    "JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL",
                     "https://kubernetes.default.svc",
                 ),
-                ("JJ_CC_AUTH_K8S_TOKENREVIEW_AUD", "cloud-jj"),
-                ("JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS", bad),
+                ("JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD", "jj-server"),
+                ("JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS", bad),
             ],
             &["--port=0"],
         );
         assert!(
             !env_out.status.success(),
-            "JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS={bad:?} must fail closed"
+            "JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS={bad:?} must fail closed"
         );
         let env_stderr = String::from_utf8_lossy(&env_out.stderr);
         assert!(
@@ -2125,7 +2127,7 @@ async fn test_server_k8s_allowed_service_accounts_startup_validation() {
             &[
                 "--port=0",
                 "--auth-k8s-tokenreview-url=https://kubernetes.default.svc",
-                "--auth-k8s-tokenreview-aud=cloud-jj",
+                "--auth-k8s-tokenreview-aud=jj-server",
                 &cli_arg,
             ],
         );
@@ -2149,7 +2151,7 @@ async fn test_server_k8s_allowed_service_accounts_startup_validation() {
             &[
                 "--port=0",
                 "--auth-k8s-tokenreview-url=https://kubernetes.default.svc",
-                "--auth-k8s-tokenreview-aud=cloud-jj",
+                "--auth-k8s-tokenreview-aud=jj-server",
                 &cli_arg,
             ],
         );
@@ -2184,12 +2186,15 @@ async fn test_server_k8s_allowed_service_accounts_startup_validation() {
     );
 
     let no_url_env = run_server_cli(
-        &[("JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS", "local/console")],
+        &[(
+            "JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS",
+            "local/console",
+        )],
         &["--port=0"],
     );
     assert!(
         !no_url_env.status.success(),
-        "JJ_CC_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS without URL must fail closed"
+        "JJ_SERVER_AUTH_K8S_ALLOWED_SERVICE_ACCOUNTS without URL must fail closed"
     );
     assert!(
         String::from_utf8_lossy(&no_url_env.stderr).contains("--auth-k8s-tokenreview-url"),
@@ -2200,7 +2205,7 @@ async fn test_server_k8s_allowed_service_accounts_startup_validation() {
     // Valid comma-separated allowlist with TokenReview URL + audience starts cleanly.
     let server = testutils::spawn_server_with_args(&[
         "--auth-k8s-tokenreview-url=https://kubernetes.default.svc",
-        "--auth-k8s-tokenreview-aud=cloud-jj",
+        "--auth-k8s-tokenreview-aud=jj-server",
         "--auth-k8s-allowed-service-accounts=local/console,system:serviceaccount:local:seed",
     ])
     .await;
@@ -2235,7 +2240,7 @@ async fn test_server_k8s_allowed_service_accounts_startup_validation() {
     // Repeated CLI flags are also accepted cleanly.
     let repeated_server = testutils::spawn_server_with_args(&[
         "--auth-k8s-tokenreview-url=https://kubernetes.default.svc",
-        "--auth-k8s-tokenreview-aud=cloud-jj",
+        "--auth-k8s-tokenreview-aud=jj-server",
         "--auth-k8s-allowed-service-accounts=local/console",
         "--auth-k8s-allowed-service-accounts=system:serviceaccount:local:seed",
     ])

@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use bytes::Bytes;
-use cc_common::backend::{ReadTreeResponse, TreeEntry};
-use cc_common::op_store::View;
+use jj_server_common::backend::{ReadTreeResponse, TreeEntry};
+use jj_server_common::op_store::View;
 use prost::Message;
 use sha1::{Digest, Sha1};
 use tokio::sync::mpsc;

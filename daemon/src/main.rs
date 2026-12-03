@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! CLI entry point and process lifecycle wrapper for the `jj-cc-daemon` binary.
+//! CLI entry point and process lifecycle wrapper for the `jj-server-daemon` binary.
 //!
 //! # Authority and Crash-Safety Ordering
 //! Empty or whitespace-only path environment variables fall back to per-user defaults before
@@ -23,13 +23,13 @@
 //!
 //! # Concurrency and Merge Invariants
 //! All concurrency, singleflight, and state-directory lock enforcement live in
-//! [`jj_commit_cloud_daemon::run_daemon`]; this binary forwards `SIGINT`/`SIGTERM` into a
+//! [`jj_server_daemon::run_daemon`]; this binary forwards `SIGINT`/`SIGTERM` into a
 //! single graceful shutdown signal.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Accepts `--upstream` (legacy `--server`), `--allow-upstream`, `--socket`, `--listen`,
 //! `--memory-cache-mb`, `--max-disk-cache-mb`, `--disable-disk-cache`, and
-//! `--idle-timeout-secs` (legacy `--idle-timeout`) via CLI flags or `JJ_CC_*` environment vars.
+//! `--idle-timeout-secs` (legacy `--idle-timeout`) via CLI flags or `JJ_SERVER_*` environment vars.
 
 use std::ffi::OsStr;
 use std::net::SocketAddr;
@@ -37,7 +37,7 @@ use std::path::PathBuf;
 
 use clap::builder::{BoolishValueParser, OsStringValueParser, PossibleValue, TypedValueParser};
 use clap::{ArgAction, Parser};
-use jj_commit_cloud_daemon::{
+use jj_server_daemon::{
     DEFAULT_MAX_DISK_CACHE_MB, DaemonConfig, default_daemon_cache_dir, default_daemon_state_dir,
     run_daemon,
 };
@@ -81,42 +81,42 @@ impl TypedValueParser for EmptyOrBoolishValueParser {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "jj-cc-daemon",
-    about = "Local two-tier caching gRPC proxy daemon for jj-commit-cloud"
+    name = "jj-server-daemon",
+    about = "Local two-tier caching gRPC proxy daemon for jj-server"
 )]
 struct Args {
     /// Directory storing runtime discovery metadata (`daemon.json` and `daemon.stats.json`)
-    #[arg(long, env = "JJ_CC_DAEMON_DIR", value_parser = permissive_path_parser())]
+    #[arg(long, env = "JJ_SERVER_DAEMON_DIR", value_parser = permissive_path_parser())]
     state_dir: Option<PathBuf>,
 
     /// Unix domain socket path on Linux and macOS
-    #[arg(long, env = "JJ_CC_DAEMON_SOCKET", value_parser = permissive_path_parser())]
+    #[arg(long, env = "JJ_SERVER_DAEMON_SOCKET", value_parser = permissive_path_parser())]
     socket: Option<PathBuf>,
 
     /// Optional loopback TCP bind address (for example `127.0.0.1:0` or `127.0.0.1:50055`);
     /// TCP clients must send the secret recorded in `daemon.json`
-    #[arg(long, env = "JJ_CC_DAEMON_LISTEN")]
+    #[arg(long, env = "JJ_SERVER_DAEMON_LISTEN")]
     listen: Option<SocketAddr>,
 
     /// Local L2 content-addressed disk cache directory
-    #[arg(long, env = "JJ_CC_CACHE_DIR", value_parser = permissive_path_parser())]
+    #[arg(long, env = "JJ_SERVER_CACHE_DIR", value_parser = permissive_path_parser())]
     cache_dir: Option<PathBuf>,
 
-    /// Optional default upstream `jj-cc-server` URL when callers omit `x-jj-cc-upstream`
-    #[arg(long, alias = "server", env = "JJ_CC_UPSTREAM")]
+    /// Optional default upstream `jj-server` URL when callers omit `x-jj-server-upstream`
+    #[arg(long, alias = "server", env = "JJ_SERVER_UPSTREAM")]
     upstream: Option<String>,
 
-    /// Optional allowlist of permitted upstream `jj-cc-server` origins (comma-separated or
+    /// Optional allowlist of permitted upstream `jj-server` origins (comma-separated or
     /// repeatable; `--upstream` is automatically included when set)
     #[arg(
         long = "allow-upstream",
-        env = "JJ_CC_DAEMON_ALLOW_UPSTREAM",
+        env = "JJ_SERVER_DAEMON_ALLOW_UPSTREAM",
         value_delimiter = ','
     )]
     allow_upstreams: Vec<String>,
 
     /// Maximum L1 in-memory object cache capacity in MiB
-    #[arg(long, default_value_t = 256, env = "JJ_CC_DAEMON_MEMORY_MB")]
+    #[arg(long, default_value_t = 256, env = "JJ_SERVER_DAEMON_MEMORY_MB")]
     memory_cache_mb: usize,
 
     /// Maximum L2 disk cache size in MiB before automatic background LRU eviction (`0` disables
@@ -125,7 +125,7 @@ struct Args {
     #[arg(
         long,
         default_value_t = DEFAULT_MAX_DISK_CACHE_MB,
-        env = "JJ_CC_DAEMON_MAX_DISK_CACHE_MB"
+        env = "JJ_SERVER_DAEMON_MAX_DISK_CACHE_MB"
     )]
     max_disk_cache_mb: u64,
 
@@ -136,7 +136,7 @@ struct Args {
         long,
         action = ArgAction::SetTrue,
         default_value_t = false,
-        env = "JJ_CC_DISABLE_DISK_CACHE",
+        env = "JJ_SERVER_DISABLE_DISK_CACHE",
         value_parser = EmptyOrBoolishValueParser::new(),
     )]
     disable_disk_cache: bool,
@@ -146,7 +146,7 @@ struct Args {
         long,
         alias = "idle-timeout",
         default_value_t = 1800,
-        env = "JJ_CC_DAEMON_IDLE_SECS"
+        env = "JJ_SERVER_DAEMON_IDLE_SECS"
     )]
     idle_timeout_secs: u64,
 }
@@ -288,16 +288,16 @@ mod tests {
 
     /// Keep in sync with `testutils::SANITIZED_DAEMON_ENV_VARS`.
     const DAEMON_ENV_VARS: [&str; 10] = [
-        "JJ_CC_DAEMON_DIR",
-        "JJ_CC_DAEMON_SOCKET",
-        "JJ_CC_DAEMON_LISTEN",
-        "JJ_CC_CACHE_DIR",
-        "JJ_CC_UPSTREAM",
-        "JJ_CC_DAEMON_ALLOW_UPSTREAM",
-        "JJ_CC_DAEMON_MEMORY_MB",
-        "JJ_CC_DAEMON_MAX_DISK_CACHE_MB",
-        "JJ_CC_DISABLE_DISK_CACHE",
-        "JJ_CC_DAEMON_IDLE_SECS",
+        "JJ_SERVER_DAEMON_DIR",
+        "JJ_SERVER_DAEMON_SOCKET",
+        "JJ_SERVER_DAEMON_LISTEN",
+        "JJ_SERVER_CACHE_DIR",
+        "JJ_SERVER_UPSTREAM",
+        "JJ_SERVER_DAEMON_ALLOW_UPSTREAM",
+        "JJ_SERVER_DAEMON_MEMORY_MB",
+        "JJ_SERVER_DAEMON_MAX_DISK_CACHE_MB",
+        "JJ_SERVER_DISABLE_DISK_CACHE",
+        "JJ_SERVER_DAEMON_IDLE_SECS",
     ];
 
     fn clear_daemon_env_vars() -> Vec<EnvVarGuard> {
@@ -313,7 +313,7 @@ mod tests {
         let _clean_env = clear_daemon_env_vars();
 
         let legacy = Args::try_parse_from([
-            "jj-cc-daemon",
+            "jj-server-daemon",
             "--server",
             "http://127.0.0.1:8080",
             "--socket",
@@ -328,7 +328,7 @@ mod tests {
         assert!(!legacy.disable_disk_cache);
 
         let modern = Args::try_parse_from([
-            "jj-cc-daemon",
+            "jj-server-daemon",
             "--upstream",
             "http://127.0.0.1:9090",
             "--idle-timeout-secs",
@@ -354,12 +354,12 @@ mod tests {
 
         {
             let default_args =
-                Args::try_parse_from(["jj-cc-daemon"]).expect("default args should parse");
+                Args::try_parse_from(["jj-server-daemon"]).expect("default args should parse");
             assert!(!default_args.disable_disk_cache);
             assert!(!build_config(default_args).disable_disk_cache);
 
             let flag_args = Args::try_parse_from([
-                "jj-cc-daemon",
+                "jj-server-daemon",
                 "--disable-disk-cache",
                 "--cache-dir",
                 "/tmp/should-be-ignored",
@@ -372,13 +372,13 @@ mod tests {
         }
 
         for truthy in ["1", "true", "  true  ", "  1\t"] {
-            let _env = EnvVarGuard::set("JJ_CC_DISABLE_DISK_CACHE", Some(truthy));
-            let env_args = Args::try_parse_from(["jj-cc-daemon"]).unwrap_or_else(|e| {
-                panic!("JJ_CC_DISABLE_DISK_CACHE={truthy:?} should parse: {e}")
+            let _env = EnvVarGuard::set("JJ_SERVER_DISABLE_DISK_CACHE", Some(truthy));
+            let env_args = Args::try_parse_from(["jj-server-daemon"]).unwrap_or_else(|e| {
+                panic!("JJ_SERVER_DISABLE_DISK_CACHE={truthy:?} should parse: {e}")
             });
             assert!(
                 env_args.disable_disk_cache,
-                "expected true for JJ_CC_DISABLE_DISK_CACHE={truthy:?}"
+                "expected true for JJ_SERVER_DISABLE_DISK_CACHE={truthy:?}"
             );
             let env_cfg = build_config(env_args);
             assert!(env_cfg.disable_disk_cache);
@@ -386,25 +386,26 @@ mod tests {
         }
 
         for falsy in ["0", "false", "", "   ", "\t\n", "  false "] {
-            let _env = EnvVarGuard::set("JJ_CC_DISABLE_DISK_CACHE", Some(falsy));
-            let env_args = Args::try_parse_from(["jj-cc-daemon"])
-                .unwrap_or_else(|e| panic!("JJ_CC_DISABLE_DISK_CACHE={falsy:?} should parse: {e}"));
+            let _env = EnvVarGuard::set("JJ_SERVER_DISABLE_DISK_CACHE", Some(falsy));
+            let env_args = Args::try_parse_from(["jj-server-daemon"]).unwrap_or_else(|e| {
+                panic!("JJ_SERVER_DISABLE_DISK_CACHE={falsy:?} should parse: {e}")
+            });
             assert!(
                 !env_args.disable_disk_cache,
-                "expected false for JJ_CC_DISABLE_DISK_CACHE={falsy:?}"
+                "expected false for JJ_SERVER_DISABLE_DISK_CACHE={falsy:?}"
             );
 
             // Explicit CLI flag still overrides an empty or false env var.
-            let cli_override = Args::try_parse_from(["jj-cc-daemon", "--disable-disk-cache"])
+            let cli_override = Args::try_parse_from(["jj-server-daemon", "--disable-disk-cache"])
                 .expect("--disable-disk-cache should override falsy env var");
             assert!(cli_override.disable_disk_cache);
         }
 
         for invalid in ["invalid", "maybe", "2", "  bogus  "] {
-            let _env = EnvVarGuard::set("JJ_CC_DISABLE_DISK_CACHE", Some(invalid));
+            let _env = EnvVarGuard::set("JJ_SERVER_DISABLE_DISK_CACHE", Some(invalid));
             assert!(
-                Args::try_parse_from(["jj-cc-daemon"]).is_err(),
-                "JJ_CC_DISABLE_DISK_CACHE={invalid:?} must be rejected"
+                Args::try_parse_from(["jj-server-daemon"]).is_err(),
+                "JJ_SERVER_DISABLE_DISK_CACHE={invalid:?} must be rejected"
             );
         }
     }
@@ -414,7 +415,7 @@ mod tests {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _clean_env = clear_daemon_env_vars();
         let blank_args = Args::try_parse_from([
-            "jj-cc-daemon",
+            "jj-server-daemon",
             "--state-dir",
             "   ",
             "--socket",
@@ -437,7 +438,7 @@ mod tests {
         );
 
         let legacy_socket_args = Args::try_parse_from([
-            "jj-cc-daemon",
+            "jj-server-daemon",
             "--state-dir",
             "",
             "--socket",
@@ -459,7 +460,7 @@ mod tests {
         }
 
         let explicit_both_args = Args::try_parse_from([
-            "jj-cc-daemon",
+            "jj-server-daemon",
             "--state-dir",
             "/tmp/custom-state",
             "--socket",
@@ -475,7 +476,7 @@ mod tests {
         );
 
         let socket_with_tcp_args = Args::try_parse_from([
-            "jj-cc-daemon",
+            "jj-server-daemon",
             "--socket",
             "/tmp/adhoc.sock",
             "--listen",
@@ -490,29 +491,29 @@ mod tests {
     }
 
     #[test]
-    fn disable_disk_cache_decouples_state_dir_from_jj_cc_cache_dir() {
+    fn disable_disk_cache_decouples_state_dir_from_jj_server_cache_dir() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _clean_env = clear_daemon_env_vars();
         let _xdg_runtime = EnvVarGuard::set("XDG_RUNTIME_DIR", None);
-        let _cache_env = EnvVarGuard::set("JJ_CC_CACHE_DIR", Some("/tmp/forbidden-cache"));
+        let _cache_env = EnvVarGuard::set("JJ_SERVER_CACHE_DIR", Some("/tmp/forbidden-cache"));
 
         {
             let _xdg_cache = EnvVarGuard::set("XDG_CACHE_HOME", Some("/tmp/xdg-cache-home"));
-            let expected_state_dir = PathBuf::from("/tmp/xdg-cache-home/jj-commit-cloud/run");
+            let expected_state_dir = PathBuf::from("/tmp/xdg-cache-home/jj-server/run");
 
             let ram_only = build_config(
-                Args::try_parse_from(["jj-cc-daemon", "--disable-disk-cache"])
+                Args::try_parse_from(["jj-server-daemon", "--disable-disk-cache"])
                     .expect("--disable-disk-cache should parse"),
             );
             assert!(ram_only.disable_disk_cache);
             assert!(
                 ram_only.cache_dir.as_os_str().is_empty(),
-                "RAM-only mode must clear cache_dir even when JJ_CC_CACHE_DIR is set"
+                "RAM-only mode must clear cache_dir even when JJ_SERVER_CACHE_DIR is set"
             );
             assert_eq!(ram_only.state_dir, expected_state_dir);
             assert!(
                 !ram_only.state_dir.starts_with("/tmp/forbidden-cache"),
-                "state_dir must never fall back under JJ_CC_CACHE_DIR: {:?}",
+                "state_dir must never fall back under JJ_SERVER_CACHE_DIR: {:?}",
                 ram_only.state_dir
             );
             #[cfg(unix)]
@@ -521,10 +522,10 @@ mod tests {
                 Some(expected_state_dir.join("daemon.sock"))
             );
 
-            // With disk cache enabled, `cache_dir` still honors `JJ_CC_CACHE_DIR` while
-            // `state_dir` stays decoupled under `XDG_CACHE_HOME/jj-commit-cloud/run`.
+            // With disk cache enabled, `cache_dir` still honors `JJ_SERVER_CACHE_DIR` while
+            // `state_dir` stays decoupled under `XDG_CACHE_HOME/jj-server/run`.
             let disk_enabled = build_config(
-                Args::try_parse_from(["jj-cc-daemon"]).expect("default args should parse"),
+                Args::try_parse_from(["jj-server-daemon"]).expect("default args should parse"),
             );
             assert!(!disk_enabled.disable_disk_cache);
             assert_eq!(
@@ -536,17 +537,17 @@ mod tests {
 
         {
             // When `XDG_CACHE_HOME` is also unset, fallback resolves under `$HOME/.cache`
-            // and still never under `JJ_CC_CACHE_DIR`.
+            // and still never under `JJ_SERVER_CACHE_DIR`.
             let _xdg_cache = EnvVarGuard::set("XDG_CACHE_HOME", None);
             let ram_only = build_config(
-                Args::try_parse_from(["jj-cc-daemon", "--disable-disk-cache"])
+                Args::try_parse_from(["jj-server-daemon", "--disable-disk-cache"])
                     .expect("--disable-disk-cache should parse"),
             );
             assert!(ram_only.cache_dir.as_os_str().is_empty());
             assert_eq!(ram_only.state_dir, default_daemon_state_dir());
             assert!(
                 !ram_only.state_dir.starts_with("/tmp/forbidden-cache"),
-                "HOME fallback state_dir must never fall back under JJ_CC_CACHE_DIR: {:?}",
+                "HOME fallback state_dir must never fall back under JJ_SERVER_CACHE_DIR: {:?}",
                 ram_only.state_dir
             );
         }
@@ -555,7 +556,7 @@ mod tests {
             // Legacy `--socket` + `--disable-disk-cache` clears both `state_dir` and `cache_dir`.
             let legacy_ram_only = build_config(
                 Args::try_parse_from([
-                    "jj-cc-daemon",
+                    "jj-server-daemon",
                     "--socket",
                     "/tmp/adhoc.sock",
                     "--disable-disk-cache",

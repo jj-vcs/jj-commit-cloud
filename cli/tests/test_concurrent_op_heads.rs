@@ -17,10 +17,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cc_common::backend::RegisterRepositoryRequest;
-use cc_common::backend::backend_service_client::BackendServiceClient;
-use cc_common::op_store::op_store_service_client::OpStoreServiceClient;
-use cc_common::op_store::{
+use jj_server_common::backend::RegisterRepositoryRequest;
+use jj_server_common::backend::backend_service_client::BackendServiceClient;
+use jj_server_common::op_store::op_store_service_client::OpStoreServiceClient;
+use jj_server_common::op_store::{
     GetOpHeadsRequest, Operation, OperationMetadata, ReadOperationRequest, ReconcileOpHeadsRequest,
     UpdateOpHeadsRequest, WriteOperationRequest,
 };
@@ -38,7 +38,7 @@ async fn register_test_repo(server_url: &str) -> String {
             project_id: "test-project".to_string(),
             repo_id: None,
             name: None,
-            hash_algorithm: cc_common::backend::HashAlgorithm::Sha1 as i32,
+            hash_algorithm: jj_server_common::backend::HashAlgorithm::Sha1 as i32,
         }))
         .await
         .expect("Failed to register repository");
@@ -78,11 +78,11 @@ async fn test_sqlite_concurrent_write_race_preserves_sibling_heads_additively() 
         .await
         .unwrap();
 
-    let root_head = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
-    let make_op = |parent: Vec<u8>, desc: &str| cc_common::op_store::Operation {
+    let root_head = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let make_op = |parent: Vec<u8>, desc: &str| jj_server_common::op_store::Operation {
         parents: vec![parent],
-        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
-        metadata: Some(cc_common::op_store::OperationMetadata {
+        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        metadata: Some(jj_server_common::op_store::OperationMetadata {
             start_time_millis: 1000,
             end_time_millis: 1000,
             description: desc.to_string(),
@@ -99,7 +99,7 @@ async fn test_sqlite_concurrent_write_race_preserves_sibling_heads_additively() 
     // Start from a non-root head: a root-op parent is allowed to fork (a new
     // workspace joining the repository), so it cannot be stale.
     let base_head = op_client_1
-        .write_operation(cc_common::op_store::WriteOperationRequest {
+        .write_operation(jj_server_common::op_store::WriteOperationRequest {
             repo_id: repo_id.clone(),
             operation: Some(make_op(root_head.clone(), "base op")),
         })
@@ -118,7 +118,7 @@ async fn test_sqlite_concurrent_write_race_preserves_sibling_heads_additively() 
 
     // Client 1 persists op_1 and advances base_head -> op_1
     let op_1 = op_client_1
-        .write_operation(cc_common::op_store::WriteOperationRequest {
+        .write_operation(jj_server_common::op_store::WriteOperationRequest {
             repo_id: repo_id.clone(),
             operation: Some(make_op(base_head.clone(), "op 1")),
         })
@@ -137,7 +137,7 @@ async fn test_sqlite_concurrent_write_race_preserves_sibling_heads_additively() 
 
     // Client 2 persists op_2 and updates using stale base_head: op_1 is preserved alongside op_2.
     let op_2 = op_client_2
-        .write_operation(cc_common::op_store::WriteOperationRequest {
+        .write_operation(jj_server_common::op_store::WriteOperationRequest {
             repo_id: repo_id.clone(),
             operation: Some(make_op(base_head.clone(), "op 2")),
         })
@@ -192,12 +192,12 @@ async fn test_stress_concurrent_op_heads_writes_sqlite() {
                 .expect("Failed to connect client in worker");
 
             let worker_op = op_client
-                .write_operation(cc_common::op_store::WriteOperationRequest {
+                .write_operation(jj_server_common::op_store::WriteOperationRequest {
                     repo_id: repo_id.clone(),
-                    operation: Some(cc_common::op_store::Operation {
-                        parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
-                        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
-                        metadata: Some(cc_common::op_store::OperationMetadata {
+                    operation: Some(jj_server_common::op_store::Operation {
+                        parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
+                        metadata: Some(jj_server_common::op_store::OperationMetadata {
                             start_time_millis: (worker_idx as i64) + 1,
                             end_time_millis: (worker_idx as i64) + 1,
                             description: format!("worker {worker_idx}"),
@@ -272,7 +272,7 @@ async fn test_reconcile_op_heads_idempotent_on_single_head() {
         .await
         .expect("Failed to connect op store client");
 
-    let root_head = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+    let root_head = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
 
     let response = op_client
         .reconcile_op_heads(ReconcileOpHeadsRequest {
@@ -289,7 +289,7 @@ async fn test_reconcile_op_heads_idempotent_on_single_head() {
 #[tokio::test]
 async fn test_cli_command_auto_reconciles_divergent_op_heads() {
     let workspace = testutils::TestWorkspace::init().await;
-    let config = cc_lib::util::CommitCloudConfig::load_from_store(
+    let config = jj_server_lib::util::JjServerConfig::load_from_store(
         &workspace.repo_path().join(".jj/repo/store"),
     )
     .expect("Failed to load repo config");
@@ -423,10 +423,10 @@ async fn test_concurrent_agents_commit_and_reconcile_server_side_without_locks()
     let server_url = server.url().to_string();
     let daemon_sandbox_dir = server.daemon_socket_dir().to_path_buf();
     let apply_daemon_sandbox = |cmd: &mut tokio::process::Command, sandbox: &std::path::Path| {
-        cmd.env("JJ_CC_DAEMON_SOCKET_DIR", sandbox)
-            .env("JJ_CC_DAEMON_DIR", sandbox.join("daemon"))
-            .env("JJ_CC_CACHE_DIR", sandbox.join("cache"))
-            .env("JJ_CC_DAEMON_CONFIG", sandbox.join("daemon.toml"));
+        cmd.env("JJ_SERVER_DAEMON_SOCKET_DIR", sandbox)
+            .env("JJ_SERVER_DAEMON_DIR", sandbox.join("daemon"))
+            .env("JJ_SERVER_CACHE_DIR", sandbox.join("cache"))
+            .env("JJ_SERVER_DAEMON_CONFIG", sandbox.join("daemon.toml"));
     };
 
     let ws0 = dir.path().join("ws-0");
@@ -434,7 +434,7 @@ async fn test_concurrent_agents_commit_and_reconcile_server_side_without_locks()
     apply_daemon_sandbox(&mut init_cmd, &daemon_sandbox_dir);
     let init_status = init_cmd
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             &server_url,
@@ -451,8 +451,8 @@ async fn test_concurrent_agents_commit_and_reconcile_server_side_without_locks()
         .unwrap();
     assert!(init_status.success());
 
-    let cfg: cc_lib::util::CommitCloudConfig =
-        cc_lib::util::CommitCloudConfig::load_from_store(&ws0).unwrap();
+    let cfg: jj_server_lib::util::JjServerConfig =
+        jj_server_lib::util::JjServerConfig::load_from_store(&ws0).unwrap();
     let repo_id = cfg.repo_id;
 
     let agent_count = 6usize;
@@ -463,7 +463,7 @@ async fn test_concurrent_agents_commit_and_reconcile_server_side_without_locks()
         apply_daemon_sandbox(&mut ws_init_cmd, &daemon_sandbox_dir);
         let st = ws_init_cmd
             .args([
-                "cc",
+                "server",
                 "init",
                 "--server",
                 &server_url,
@@ -503,10 +503,10 @@ async fn test_concurrent_agents_commit_and_reconcile_server_side_without_locks()
             let st1 = tokio::process::Command::new(assert_cmd::cargo::cargo_bin!("jj"))
                 .current_dir(&ws)
                 .args(["describe", "-m", &format!("agent-{agent_num} commit")])
-                .env("JJ_CC_DAEMON_SOCKET_DIR", &sandbox)
-                .env("JJ_CC_DAEMON_DIR", sandbox.join("daemon"))
-                .env("JJ_CC_CACHE_DIR", sandbox.join("cache"))
-                .env("JJ_CC_DAEMON_CONFIG", sandbox.join("daemon.toml"))
+                .env("JJ_SERVER_DAEMON_SOCKET_DIR", &sandbox)
+                .env("JJ_SERVER_DAEMON_DIR", sandbox.join("daemon"))
+                .env("JJ_SERVER_CACHE_DIR", sandbox.join("cache"))
+                .env("JJ_SERVER_DAEMON_CONFIG", sandbox.join("daemon.toml"))
                 .env("XDG_CONFIG_HOME", &xdg)
                 .env("JJ_USER", format!("Agent {agent_num}"))
                 .env("JJ_EMAIL", format!("agent{agent_num}@example.com"))
@@ -526,10 +526,10 @@ async fn test_concurrent_agents_commit_and_reconcile_server_side_without_locks()
                     "-r",
                     "@",
                 ])
-                .env("JJ_CC_DAEMON_SOCKET_DIR", &sandbox)
-                .env("JJ_CC_DAEMON_DIR", sandbox.join("daemon"))
-                .env("JJ_CC_CACHE_DIR", sandbox.join("cache"))
-                .env("JJ_CC_DAEMON_CONFIG", sandbox.join("daemon.toml"))
+                .env("JJ_SERVER_DAEMON_SOCKET_DIR", &sandbox)
+                .env("JJ_SERVER_DAEMON_DIR", sandbox.join("daemon"))
+                .env("JJ_SERVER_CACHE_DIR", sandbox.join("cache"))
+                .env("JJ_SERVER_DAEMON_CONFIG", sandbox.join("daemon.toml"))
                 .env("XDG_CONFIG_HOME", &xdg)
                 .env("JJ_USER", format!("Agent {agent_num}"))
                 .env("JJ_EMAIL", format!("agent{agent_num}@example.com"))
@@ -567,7 +567,7 @@ async fn test_concurrent_agents_commit_and_reconcile_server_side_without_locks()
         );
     }
 
-    let heads_store = cc_lib::cc_op_heads_store::CommitCloudOpHeadsStore::new(repo_id, server_url);
+    let heads_store = jj_server_lib::op_heads_store::JjServerOpHeadsStore::new(repo_id, server_url);
     let raw_heads = heads_store
         .get_op_heads_without_reconciliation()
         .await
@@ -606,7 +606,7 @@ async fn test_concurrent_rewrite_rebases_descendant_without_divergent_change() {
     run_jj(
         dir.path(),
         &[
-            "cc",
+            "server",
             "init",
             "--server",
             &server_url,
@@ -614,14 +614,14 @@ async fn test_concurrent_rewrite_rebases_descendant_without_divergent_change() {
             ws1.to_str().unwrap(),
         ],
     );
-    let cfg = cc_lib::util::CommitCloudConfig::load_from_store(&ws1).unwrap();
+    let cfg = jj_server_lib::util::JjServerConfig::load_from_store(&ws1).unwrap();
     let repo_id = cfg.repo_id;
 
     // Attach ws-2 before X is authored so ws-2 starts on root().
     run_jj(
         dir.path(),
         &[
-            "cc",
+            "server",
             "init",
             "--server",
             &server_url,
@@ -671,7 +671,7 @@ async fn test_concurrent_rewrite_rebases_descendant_without_divergent_change() {
     // Branch 2 (ws-2): starting from `op_sync` (before X -> X'), create a child Y on top of X.
     run_jj(&ws2, &["--at-op", &op_sync, "new", &x_cid, "-m", "child Y"]);
 
-    let heads_store = cc_lib::cc_op_heads_store::CommitCloudOpHeadsStore::new(repo_id, server_url);
+    let heads_store = jj_server_lib::op_heads_store::JjServerOpHeadsStore::new(repo_id, server_url);
     let divergent_heads = heads_store
         .get_op_heads_without_reconciliation()
         .await

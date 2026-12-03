@@ -600,7 +600,7 @@ impl BlobStore for S3BlobStore {
                                     }
                                     let mut pos = 0usize;
                                     while pos < chunk.len() {
-                                        let end = (pos + cc_common::FILE_STREAM_CHUNK_SIZE)
+                                        let end = (pos + jj_server_common::FILE_STREAM_CHUNK_SIZE)
                                             .min(chunk.len());
                                         if tx.send(Ok(chunk.slice(pos..end))).await.is_err() {
                                             return;
@@ -675,7 +675,8 @@ impl BlobStore for S3BlobStore {
                                         let slice = chunk.slice(rel_start..rel_end);
                                         let mut pos = 0usize;
                                         while pos < slice.len() {
-                                            let end = (pos + cc_common::FILE_STREAM_CHUNK_SIZE)
+                                            let end = (pos
+                                                + jj_server_common::FILE_STREAM_CHUNK_SIZE)
                                                 .min(slice.len());
                                             if tx.send(Ok(slice.slice(pos..end))).await.is_err() {
                                                 return;
@@ -722,7 +723,7 @@ fn staged_file_body(async_file: tokio::fs::File, size: u64) -> Body {
             if remaining == 0 {
                 return Ok(None);
             }
-            let to_read = remaining.min(cc_common::FILE_STREAM_CHUNK_SIZE as u64) as usize;
+            let to_read = remaining.min(jj_server_common::FILE_STREAM_CHUNK_SIZE as u64) as usize;
             let mut buf = vec![0u8; to_read];
             let n = tokio::io::AsyncReadExt::read(&mut file, &mut buf).await?;
             if n == 0 {
@@ -756,7 +757,7 @@ fn hash_and_rewind_staged_file(
         ))
     })?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; cc_common::FILE_STREAM_CHUNK_SIZE];
+    let mut buf = vec![0u8; jj_server_common::FILE_STREAM_CHUNK_SIZE];
     let mut total = 0u64;
     loop {
         if deadline.is_some_and(|d| d <= std::time::Instant::now()) {

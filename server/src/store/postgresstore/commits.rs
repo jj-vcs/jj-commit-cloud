@@ -29,7 +29,7 @@
 
 use std::collections::HashMap;
 
-use cc_common::backend::Commit;
+use jj_server_common::backend::Commit;
 use prost::Message as _;
 use tokio_postgres::IsolationLevel;
 use tokio_postgres::error::SqlState;

@@ -14,7 +14,7 @@
 
 syntax = "proto3";
 
-package commit_cloud.backend;
+package jj_server.backend;
 
 // Content-addressed object storage service backing `jj_lib::backend::Backend`
 // and `jj-vfs`.
@@ -24,7 +24,7 @@ package commit_cloud.backend;
 //   `WriteTree`, `WriteCommit`) are idempotent content-addressed writes. In
 //   Milestone 1, canonical identifiers are 20-byte Git SHA-1 digests;
 //   identifier fields are variable-length `bytes` (`BYTES(64)` in storage) so
-//   Commit Cloud can evolve toward native prolly-tree directory digests and
+//   JJ Server can evolve toward native prolly-tree directory digests and
 //   Bonsai-style tree deltas with derived external VCS hashes
 //   (`Commit.external_ids`).
 // - Clients MUST write referenced child blobs and symlinks before calling
@@ -303,7 +303,7 @@ message Commit {
   bytes raw_git_commit = 11;
   // Optional external VCS commit identifiers (for example `git-sha1`,
   // `git-sha256`, or `perforce-cl`) attached at import time or derived after
-  // the fact when canonical Commit Cloud IDs diverge from flat Git Merkle
+  // the fact when canonical JJ Server IDs diverge from flat Git Merkle
   // hashes. Excluded from `commit_id` hashing. Keys are lowercase ASCII
   // `[a-z0-9._-]` (1 to 64 bytes, excluding `.` and `..`, at most 16 entries
   // per commit) and values are 1 to 64 bytes (20 bytes for `git-sha1`, 32

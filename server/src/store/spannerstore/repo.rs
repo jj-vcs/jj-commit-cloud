@@ -76,7 +76,7 @@ pub(super) fn clamp_max_delete_batch_iterations(limit: usize) -> usize {
 ///   (`actual != pinned`) or a live (`!is_tombstoned`) row -> `RepoGone` (`Ok(false)`), because
 ///   the original repository was already completely deleted and replaced (never return
 ///   `FailedPrecondition` after batch 0 already tombstoned the repo, so callers such as
-///   `jj-cc-daemon` still purge cached state).
+///   `jj-server-daemon` still purge cached state).
 /// - Batch 0 (`pinned_project_id == None`) with explicit `expected_project_id` mismatch ->
 ///   `FailedPrecondition`.
 /// - Batch 0 allows deleting an already-tombstoned row (`is_tombstoned == true`) so a retried
@@ -521,7 +521,7 @@ impl SpannerMetadataStore {
                         } else {
                             (
                                 name.clone(),
-                                vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                                vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                             )
                         };
 

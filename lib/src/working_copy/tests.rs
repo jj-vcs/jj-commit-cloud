@@ -141,13 +141,13 @@ fn test_finish_persists_locally_when_sync_lock_cannot_be_acquired() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let dir = TempDirGuard::new("jj-cc-wc-lock-fail");
+        let dir = TempDirGuard::new("jj-server-wc-lock-fail");
         let initial_op = OperationId::from_bytes(&[0x11; 64]);
         let next_op = OperationId::from_bytes(&[0x22; 64]);
         let (store, wc_path, state_path, settings, local_wc) =
             init_local_fixture(&dir.0, initial_op);
 
-        // Bind a local listener to verify remote sync is skipped when `cc_sync.lock` fails.
+        // Bind a local listener to verify remote sync is skipped when `jj_server_sync.lock` fails.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let saw_connection = Arc::new(AtomicBool::new(false));
@@ -158,15 +158,15 @@ fn test_finish_persists_locally_when_sync_lock_cannot_be_acquired() {
             }
         });
 
-        // A directory at `cc_sync.lock` deterministically causes `FileLock::lock` to fail.
-        fs::create_dir(state_path.join("cc_sync.lock")).unwrap();
+        // A directory at `jj_server_sync.lock` deterministically causes `FileLock::lock` to fail.
+        fs::create_dir(state_path.join("jj_server_sync.lock")).unwrap();
 
-        let config = CommitCloudConfig {
+        let config = JjServerConfig {
             server_url: format!("http://{addr}"),
             project_id: Some("proj-1".to_string()),
             repo_id: "repo-1".to_string(),
         };
-        let wc = CommitCloudWorkingCopy::new(
+        let wc = JjServerWorkingCopy::new(
             local_wc,
             config,
             state_path.clone(),
@@ -177,7 +177,7 @@ fn test_finish_persists_locally_when_sync_lock_cannot_be_acquired() {
         let finished = locked
             .finish(next_op.clone())
             .await
-            .expect("local finish must succeed even if cc_sync.lock fails");
+            .expect("local finish must succeed even if jj_server_sync.lock fails");
         assert_eq!(finished.operation_id(), &next_op);
 
         // Reload from disk to confirm local working copy persistence succeeded.
@@ -189,7 +189,7 @@ fn test_finish_persists_locally_when_sync_lock_cannot_be_acquired() {
         accept_task.abort();
         assert!(
             !saw_connection.load(Ordering::SeqCst),
-            "remote sync should be skipped when cc_sync.lock cannot be acquired"
+            "remote sync should be skipped when jj_server_sync.lock cannot be acquired"
         );
     });
 }
@@ -202,7 +202,7 @@ fn test_finish_times_out_hung_remote_sync_and_releases_sync_lock() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let dir = TempDirGuard::new("jj-cc-wc-timeout");
+        let dir = TempDirGuard::new("jj-server-wc-timeout");
         let initial_op = OperationId::from_bytes(&[0x33; 64]);
         let next_op = OperationId::from_bytes(&[0x44; 64]);
         let (store, wc_path, state_path, settings, local_wc) =
@@ -219,12 +219,12 @@ fn test_finish_times_out_hung_remote_sync_and_releases_sync_lock() {
             }
         });
 
-        let config = CommitCloudConfig {
+        let config = JjServerConfig {
             server_url: format!("http://{addr}"),
             project_id: Some("proj-1".to_string()),
             repo_id: "repo-1".to_string(),
         };
-        let wc = CommitCloudWorkingCopy::new(
+        let wc = JjServerWorkingCopy::new(
             local_wc,
             config,
             state_path.clone(),
@@ -249,15 +249,15 @@ fn test_finish_times_out_hung_remote_sync_and_releases_sync_lock() {
         );
         assert_eq!(finished.operation_id(), &next_op);
 
-        // Local state must be persisted on disk and `cc_sync.lock` released.
+        // Local state must be persisted on disk and `jj_server_sync.lock` released.
         let reloaded =
             LocalWorkingCopy::load(store, wc_path, state_path.clone(), &settings).unwrap();
         assert_eq!(reloaded.operation_id(), &next_op);
-        let relock = FileLock::try_lock(state_path.join("cc_sync.lock"))
-            .expect("cc_sync.lock should be lockable after timeout");
+        let relock = FileLock::try_lock(state_path.join("jj_server_sync.lock"))
+            .expect("jj_server_sync.lock should be lockable after timeout");
         assert!(
             relock.is_some(),
-            "cc_sync.lock must be released after remote sync times out"
+            "jj_server_sync.lock must be released after remote sync times out"
         );
     });
 }
@@ -271,18 +271,22 @@ struct MockWorkspaceService {
 }
 
 #[tonic::async_trait]
-impl cc_common::workspace::workspace_service_server::WorkspaceService for MockWorkspaceService {
+impl jj_server_common::workspace::workspace_service_server::WorkspaceService
+    for MockWorkspaceService
+{
     async fn get_workspace(
         &self,
-        _request: tonic::Request<cc_common::workspace::GetWorkspaceRequest>,
-    ) -> Result<tonic::Response<cc_common::workspace::GetWorkspaceResponse>, tonic::Status> {
+        _request: tonic::Request<jj_server_common::workspace::GetWorkspaceRequest>,
+    ) -> Result<tonic::Response<jj_server_common::workspace::GetWorkspaceResponse>, tonic::Status>
+    {
         Err(tonic::Status::unimplemented("not used in unit test"))
     }
 
     async fn update_workspace(
         &self,
         request: tonic::Request<UpdateWorkspaceRequest>,
-    ) -> Result<tonic::Response<cc_common::workspace::UpdateWorkspaceResponse>, tonic::Status> {
+    ) -> Result<tonic::Response<jj_server_common::workspace::UpdateWorkspaceResponse>, tonic::Status>
+    {
         let ws = request
             .into_inner()
             .workspace
@@ -300,7 +304,7 @@ impl cc_common::workspace::workspace_service_server::WorkspaceService for MockWo
         }
         self.recorded_updates.lock().unwrap().push(ws.clone());
         Ok(tonic::Response::new(
-            cc_common::workspace::UpdateWorkspaceResponse {
+            jj_server_common::workspace::UpdateWorkspaceResponse {
                 success: true,
                 workspace: Some(ws),
             },
@@ -309,29 +313,33 @@ impl cc_common::workspace::workspace_service_server::WorkspaceService for MockWo
 
     async fn list_workspaces(
         &self,
-        _request: tonic::Request<cc_common::workspace::ListWorkspacesRequest>,
-    ) -> Result<tonic::Response<cc_common::workspace::ListWorkspacesResponse>, tonic::Status> {
+        _request: tonic::Request<jj_server_common::workspace::ListWorkspacesRequest>,
+    ) -> Result<tonic::Response<jj_server_common::workspace::ListWorkspacesResponse>, tonic::Status>
+    {
         Err(tonic::Status::unimplemented("not used in unit test"))
     }
 
     async fn check_working_copy_changes(
         &self,
-        _request: tonic::Request<cc_common::workspace::CheckWorkingCopyChangesRequest>,
-    ) -> Result<tonic::Response<cc_common::workspace::CheckWorkingCopyChangesResponse>, tonic::Status>
-    {
+        _request: tonic::Request<jj_server_common::workspace::CheckWorkingCopyChangesRequest>,
+    ) -> Result<
+        tonic::Response<jj_server_common::workspace::CheckWorkingCopyChangesResponse>,
+        tonic::Status,
+    > {
         Err(tonic::Status::unimplemented("not used in unit test"))
     }
 
     async fn delete_workspace(
         &self,
         request: tonic::Request<DeleteWorkspaceRequest>,
-    ) -> Result<tonic::Response<cc_common::workspace::DeleteWorkspaceResponse>, tonic::Status> {
+    ) -> Result<tonic::Response<jj_server_common::workspace::DeleteWorkspaceResponse>, tonic::Status>
+    {
         self.recorded_deletes
             .lock()
             .unwrap()
             .push(request.into_inner().workspace_name);
         Ok(tonic::Response::new(
-            cc_common::workspace::DeleteWorkspaceResponse { existed: true },
+            jj_server_common::workspace::DeleteWorkspaceResponse { existed: true },
         ))
     }
 }
@@ -367,7 +375,7 @@ async fn spawn_mock_workspace_server(stall_on_op: Option<Vec<u8>>) -> MockServer
     let server_task = tokio::spawn(async move {
         let _ = tonic::transport::Server::builder()
             .add_service(
-                cc_common::workspace::workspace_service_server::WorkspaceServiceServer::new(
+                jj_server_common::workspace::workspace_service_server::WorkspaceServiceServer::new(
                     service,
                 ),
             )
@@ -385,14 +393,14 @@ async fn spawn_mock_workspace_server(stall_on_op: Option<Vec<u8>>) -> MockServer
     )
 }
 
-fn load_commit_cloud_wc(
+fn load_jj_server_wc(
     store: &Arc<Store>,
     wc_path: &Path,
     state_path: &Path,
     settings: &UserSettings,
-    config: &CommitCloudConfig,
+    config: &JjServerConfig,
     sync_timeout: Duration,
-) -> CommitCloudWorkingCopy {
+) -> JjServerWorkingCopy {
     let local_wc = LocalWorkingCopy::load(
         store.clone(),
         wc_path.to_path_buf(),
@@ -400,7 +408,7 @@ fn load_commit_cloud_wc(
         settings,
     )
     .unwrap();
-    CommitCloudWorkingCopy::with_reload_context(
+    JjServerWorkingCopy::with_reload_context(
         Box::new(local_wc),
         config.clone(),
         state_path.to_path_buf(),
@@ -465,7 +473,7 @@ fn test_overlap_with_hung_remote_sync_releases_working_copy_lock_immediately() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let dir = TempDirGuard::new("jj-cc-wc-overlap-hung");
+        let dir = TempDirGuard::new("jj-server-wc-overlap-hung");
         let initial_op = OperationId::from_bytes(&[0x50; 64]);
         let op1 = OperationId::from_bytes(&[0x51; 64]);
         let op2 = OperationId::from_bytes(&[0x52; 64]);
@@ -480,13 +488,13 @@ fn test_overlap_with_hung_remote_sync_releases_working_copy_lock_immediately() {
             release_tx,
             server_task,
         ) = spawn_mock_workspace_server(Some(op1.as_bytes().to_vec())).await;
-        let config = CommitCloudConfig {
+        let config = JjServerConfig {
             server_url,
             project_id: Some("proj-1".to_string()),
             repo_id: "repo-1".to_string(),
         };
 
-        let wc1 = load_commit_cloud_wc(
+        let wc1 = load_jj_server_wc(
             &store,
             &wc_path,
             &state_path,
@@ -499,7 +507,7 @@ fn test_overlap_with_hung_remote_sync_releases_working_copy_lock_immediately() {
         let caller1_task = tokio::spawn(async move { locked1.finish(op1_clone).await });
 
         // Wait until caller 1 is actively stalled inside remote `UpdateWorkspace(op1)`
-        // while holding `cc_sync.lock`.
+        // while holding `jj_server_sync.lock`.
         tokio::time::timeout(Duration::from_secs(5), in_flight_rx)
             .await
             .expect("caller 1 should reach remote UpdateWorkspace")
@@ -508,7 +516,7 @@ fn test_overlap_with_hung_remote_sync_releases_working_copy_lock_immediately() {
         // Caller 2 must persist locally and release `working_copy.lock` immediately
         // (well under `WORKSPACE_SYNC_TIMEOUT`) even while caller 1 remains stalled.
         let started = Instant::now();
-        let wc2 = load_commit_cloud_wc(
+        let wc2 = load_jj_server_wc(
             &store,
             &wc_path,
             &state_path,
@@ -559,8 +567,8 @@ fn test_overlap_with_hung_remote_sync_releases_working_copy_lock_immediately() {
             "newer caller 2 must publish after stalled caller 1 finishes"
         );
 
-        let relock = FileLock::try_lock(state_path.join("cc_sync.lock"))
-            .expect("cc_sync.lock should be lockable after overlap completes");
+        let relock = FileLock::try_lock(state_path.join("jj_server_sync.lock"))
+            .expect("jj_server_sync.lock should be lockable after overlap completes");
         assert!(relock.is_some());
         crate::util::evict_cached_channel(&config.server_url);
         server_task.abort();
@@ -574,7 +582,7 @@ fn test_superseded_caller_skips_stale_remote_sync() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let dir = TempDirGuard::new("jj-cc-wc-superseded");
+        let dir = TempDirGuard::new("jj-server-wc-superseded");
         let initial_op = OperationId::from_bytes(&[0x60; 64]);
         let op0 = OperationId::from_bytes(&[0x61; 64]);
         let op1 = OperationId::from_bytes(&[0x62; 64]);
@@ -590,14 +598,14 @@ fn test_superseded_caller_skips_stale_remote_sync() {
             release_tx,
             server_task,
         ) = spawn_mock_workspace_server(Some(op0.as_bytes().to_vec())).await;
-        let config = CommitCloudConfig {
+        let config = JjServerConfig {
             server_url,
             project_id: Some("proj-1".to_string()),
             repo_id: "repo-1".to_string(),
         };
 
-        // Stall caller 0 inside remote sync so callers 1 and 2 overlap while `cc_sync.lock` is held.
-        let wc0 = load_commit_cloud_wc(
+        // Stall caller 0 inside remote sync so callers 1 and 2 overlap while `jj_server_sync.lock` is held.
+        let wc0 = load_jj_server_wc(
             &store,
             &wc_path,
             &state_path,
@@ -613,8 +621,8 @@ fn test_superseded_caller_skips_stale_remote_sync() {
             .expect("caller 0 should reach remote UpdateWorkspace")
             .unwrap();
 
-        // Caller 1 persists `op1`, releases `working_copy.lock`, and queues on `cc_sync.lock`.
-        let wc1 = load_commit_cloud_wc(
+        // Caller 1 persists `op1`, releases `working_copy.lock`, and queues on `jj_server_sync.lock`.
+        let wc1 = load_jj_server_wc(
             &store,
             &wc_path,
             &state_path,
@@ -636,8 +644,8 @@ fn test_superseded_caller_skips_stale_remote_sync() {
         )
         .await;
 
-        // Caller 2 supersedes `op1` locally with `op2`, releases `working_copy.lock`, and queues on `cc_sync.lock`.
-        let wc2 = load_commit_cloud_wc(
+        // Caller 2 supersedes `op1` locally with `op2`, releases `working_copy.lock`, and queues on `jj_server_sync.lock`.
+        let wc2 = load_jj_server_wc(
             &store,
             &wc_path,
             &state_path,
@@ -659,7 +667,7 @@ fn test_superseded_caller_skips_stale_remote_sync() {
         )
         .await;
 
-        // Unblock caller 0. Regardless of which queued caller acquires `cc_sync.lock` first,
+        // Unblock caller 0. Regardless of which queued caller acquires `jj_server_sync.lock` first,
         // stale `op1` must detect `op2` on disk and skip publishing.
         release_tx.send(()).unwrap();
         caller0_task.await.unwrap().unwrap();
@@ -690,7 +698,7 @@ fn test_superseded_same_op_sparse_mutation_skips_stale_remote_sync() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let dir = TempDirGuard::new("jj-cc-wc-superseded-sparse");
+        let dir = TempDirGuard::new("jj-server-wc-superseded-sparse");
         let op = OperationId::from_bytes(&[0x70; 64]);
         let (store, wc_path, state_path, settings, _local_wc) =
             init_local_fixture(&dir.0, op.clone());
@@ -703,15 +711,15 @@ fn test_superseded_same_op_sparse_mutation_skips_stale_remote_sync() {
             _release_tx,
             server_task,
         ) = spawn_mock_workspace_server(None).await;
-        let config = CommitCloudConfig {
+        let config = JjServerConfig {
             server_url,
             project_id: Some("proj-1".to_string()),
             repo_id: "repo-1".to_string(),
         };
 
-        let held_sync_lock = FileLock::lock(state_path.join("cc_sync.lock")).unwrap();
+        let held_sync_lock = FileLock::lock(state_path.join("jj_server_sync.lock")).unwrap();
 
-        let wc1 = load_commit_cloud_wc(
+        let wc1 = load_jj_server_wc(
             &store,
             &wc_path,
             &state_path,
@@ -737,7 +745,7 @@ fn test_superseded_same_op_sparse_mutation_skips_stale_remote_sync() {
         )
         .await;
 
-        let wc2 = load_commit_cloud_wc(
+        let wc2 = load_jj_server_wc(
             &store,
             &wc_path,
             &state_path,
@@ -813,7 +821,7 @@ fn spawn_mock_workspace_server_on_shared_runtime() -> (
         tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
                 .add_service(
-                    cc_common::workspace::workspace_service_server::WorkspaceServiceServer::new(
+                    jj_server_common::workspace::workspace_service_server::WorkspaceServiceServer::new(
                         service,
                     ),
                 )
@@ -831,7 +839,7 @@ fn spawn_mock_workspace_server_on_shared_runtime() -> (
 
 #[test]
 fn test_sync_from_ephemeral_tokio_runtime_does_not_poison_pooled_channel() {
-    let dir = TempDirGuard::new("jj-cc-wc-ephemeral-rt");
+    let dir = TempDirGuard::new("jj-server-wc-ephemeral-rt");
     let initial_op = OperationId::from_bytes(&[0x80; 64]);
     let op1 = OperationId::from_bytes(&[0x81; 64]);
     let op2 = OperationId::from_bytes(&[0x82; 64]);
@@ -839,7 +847,7 @@ fn test_sync_from_ephemeral_tokio_runtime_does_not_poison_pooled_channel() {
 
     let (server_url, recorded_updates, recorded_deletes, shutdown_tx) =
         spawn_mock_workspace_server_on_shared_runtime();
-    let config = CommitCloudConfig {
+    let config = JjServerConfig {
         server_url: server_url.clone(),
         project_id: Some("proj-ephemeral".to_string()),
         repo_id: "repo-ephemeral".to_string(),
@@ -851,7 +859,7 @@ fn test_sync_from_ephemeral_tokio_runtime_does_not_poison_pooled_channel() {
         .build()
         .unwrap();
     ephemeral_rt.block_on(async {
-        let wc1 = load_commit_cloud_wc(
+        let wc1 = load_jj_server_wc(
             &store,
             &wc_path,
             &state_path,
@@ -872,7 +880,7 @@ fn test_sync_from_ephemeral_tokio_runtime_does_not_poison_pooled_channel() {
         .build()
         .unwrap();
     second_rt.block_on(async {
-        let wc2 = load_commit_cloud_wc(
+        let wc2 = load_jj_server_wc(
             &store,
             &wc_path,
             &state_path,
@@ -923,7 +931,7 @@ fn test_superseded_rename_deletes_stale_record_unless_reverted() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let dir = TempDirGuard::new("jj-cc-wc-superseded-rename");
+        let dir = TempDirGuard::new("jj-server-wc-superseded-rename");
         let initial_op = OperationId::from_bytes(&[0x90; 64]);
         let op1 = OperationId::from_bytes(&[0x91; 64]);
         let op2 = OperationId::from_bytes(&[0x92; 64]);
@@ -934,7 +942,7 @@ fn test_superseded_rename_deletes_stale_record_unless_reverted() {
 
         let (server_url, recorded_updates, recorded_deletes, shutdown_tx) =
             spawn_mock_workspace_server_on_shared_runtime();
-        let config = CommitCloudConfig {
+        let config = JjServerConfig {
             server_url: server_url.clone(),
             project_id: Some("proj-rename".to_string()),
             repo_id: "repo-rename".to_string(),
@@ -942,8 +950,8 @@ fn test_superseded_rename_deletes_stale_record_unless_reverted() {
 
         // Caller 1 renames `default` -> `ws-a` and is superseded by caller 2 updating
         // `ws-a`. Caller 1 must skip publishing stale `op1` yet still delete `default`.
-        let held_lock = FileLock::lock(state_path.join("cc_sync.lock")).unwrap();
-        let wc1 = load_commit_cloud_wc(
+        let held_lock = FileLock::lock(state_path.join("jj_server_sync.lock")).unwrap();
+        let wc1 = load_jj_server_wc(
             &store,
             &wc_path,
             &state_path,
@@ -966,7 +974,7 @@ fn test_superseded_rename_deletes_stale_record_unless_reverted() {
         )
         .await;
 
-        let wc2 = load_commit_cloud_wc(
+        let wc2 = load_jj_server_wc(
             &store,
             &wc_path,
             &state_path,
@@ -1013,9 +1021,9 @@ fn test_superseded_rename_deletes_stale_record_unless_reverted() {
         // Because on-disk workspace name is `ws-a` again, caller 3 must NOT delete `ws-a`.
         recorded_updates.lock().unwrap().clear();
         recorded_deletes.lock().unwrap().clear();
-        let held_lock = FileLock::lock(state_path.join("cc_sync.lock")).unwrap();
+        let held_lock = FileLock::lock(state_path.join("jj_server_sync.lock")).unwrap();
 
-        let wc3 = load_commit_cloud_wc(
+        let wc3 = load_jj_server_wc(
             &store,
             &wc_path,
             &state_path,
@@ -1038,7 +1046,7 @@ fn test_superseded_rename_deletes_stale_record_unless_reverted() {
         )
         .await;
 
-        let wc4 = load_commit_cloud_wc(
+        let wc4 = load_jj_server_wc(
             &store,
             &wc_path,
             &state_path,
@@ -1211,7 +1219,7 @@ fn test_finish_persists_locally_when_post_finish_state_extraction_fails() {
         .into_iter()
         .enumerate()
         {
-            let dir = TempDirGuard::new(&format!("jj-cc-wc-extract-fail-{idx}"));
+            let dir = TempDirGuard::new(&format!("jj-server-wc-extract-fail-{idx}"));
             let initial_op = OperationId::from_bytes(&[0xa0 + idx as u8; 64]);
             let next_op = OperationId::from_bytes(&[0xb0 + idx as u8; 64]);
             let (store, wc_path, state_path, settings, local_wc) =
@@ -1227,7 +1235,7 @@ fn test_finish_persists_locally_when_post_finish_state_extraction_fails() {
                 }
             });
 
-            let config = CommitCloudConfig {
+            let config = JjServerConfig {
                 server_url: format!("http://{addr}"),
                 project_id: Some("proj-1".to_string()),
                 repo_id: "repo-1".to_string(),
@@ -1237,7 +1245,7 @@ fn test_finish_persists_locally_when_post_finish_state_extraction_fails() {
                 fail_after_finish: None,
                 mode,
             });
-            let wc = CommitCloudWorkingCopy::new(
+            let wc = JjServerWorkingCopy::new(
                 failing_wc,
                 config,
                 state_path.clone(),
@@ -1249,7 +1257,7 @@ fn test_finish_persists_locally_when_post_finish_state_extraction_fails() {
                 .finish(next_op.clone())
                 .await
                 .expect("local finish must succeed even if post-finish state extraction fails");
-            assert_eq!(finished.name(), "commit_cloud");
+            assert_eq!(finished.name(), "jj_server");
             assert_eq!(finished.operation_id(), &next_op);
 
             // Local state is persisted on disk and `working_copy.lock` is released.
@@ -1274,7 +1282,7 @@ fn test_finish_persists_locally_when_post_finish_state_extraction_fails() {
 #[test]
 fn test_remote_sync_warnings_are_actionable() {
     let sync_warn = format_remote_sync_warning(
-        "failed to sync working-copy `@` state to Commit Cloud",
+        "failed to sync working-copy `@` state to JJ Server",
         &"connection refused",
         None,
     );
@@ -1283,7 +1291,7 @@ fn test_remote_sync_warnings_are_actionable() {
         "connection refused",
         "local working-copy state was saved",
         "remote `@` state",
-        "Commit Cloud server is reachable",
+        "JJ Server is reachable",
         "jj status",
     ] {
         assert!(
@@ -1293,7 +1301,7 @@ fn test_remote_sync_warnings_are_actionable() {
     }
 
     let rename_sync_warn = format_remote_sync_warning(
-        "failed to sync working-copy `@` state to Commit Cloud",
+        "failed to sync working-copy `@` state to JJ Server",
         &"connection refused",
         Some("old-ws"),
     );
@@ -1304,7 +1312,7 @@ fn test_remote_sync_warnings_are_actionable() {
         "local working-copy state was saved",
         "later jj commands (such as `jj status`) will republish `@` under the new workspace name",
         "will not automatically delete",
-        "jj cc workspace delete old-ws",
+        "jj server workspace delete old-ws",
     ] {
         assert!(
             rename_sync_warn.contains(expected),
@@ -1323,8 +1331,8 @@ fn test_remote_sync_warnings_are_actionable() {
         "unavailable",
         "local workspace rename was saved",
         "only sync `@` under the new workspace name",
-        "remain on the Commit Cloud server until removed",
-        "jj cc workspace delete old-ws",
+        "remain on JJ Server until removed",
+        "jj server workspace delete old-ws",
     ] {
         assert!(
             rename_warn.contains(expected),

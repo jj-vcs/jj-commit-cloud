@@ -24,7 +24,7 @@
 
 use std::collections::HashSet;
 
-use cc_common::op_store::*;
+use jj_server_common::op_store::*;
 
 use super::CompositeStore;
 use crate::store::{IdPrefixResolution, OpId, StoreError, StoreResult, hex_prefix_byte_bounds};
@@ -41,7 +41,7 @@ impl CompositeStore {
         let mut op_commits: Vec<Vec<u8>> = Vec::new();
 
         fn push_commit<'a>(seen: &mut HashSet<&'a [u8]>, dest: &mut Vec<Vec<u8>>, id: &'a [u8]) {
-            if id != cc_common::ROOT_COMMIT_ID_BYTES && seen.insert(id) {
+            if id != jj_server_common::ROOT_COMMIT_ID_BYTES && seen.insert(id) {
                 dest.push(id.to_vec());
             }
         }
@@ -113,7 +113,7 @@ impl CompositeStore {
     async fn validate_operation_parents(&self, repo_id: &str, op: &Operation) -> StoreResult<()> {
         let mut seen: HashSet<&[u8]> = HashSet::with_capacity(op.parents.len());
         for parent_id in &op.parents {
-            if parent_id.as_slice() != cc_common::ROOT_OPERATION_ID_BYTES
+            if parent_id.as_slice() != jj_server_common::ROOT_OPERATION_ID_BYTES
                 && seen.insert(parent_id.as_slice())
                 && self
                     .metadata
@@ -222,7 +222,7 @@ impl CompositeStore {
         op: &Operation,
     ) -> StoreResult<()> {
         if self.config.validate_dependencies {
-            if op.view_id.as_slice() != cc_common::ROOT_VIEW_ID_BYTES
+            if op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES
                 && self
                     .metadata
                     .get_view(repo_id, &op.view_id)
@@ -322,7 +322,7 @@ impl CompositeStore {
     ) -> StoreResult<IdPrefixResolution> {
         let normalized = hex_prefix.to_ascii_lowercase();
         let Some((min_id, max_id)) =
-            hex_prefix_byte_bounds(&normalized, cc_common::OPERATION_ID_LENGTH)?
+            hex_prefix_byte_bounds(&normalized, jj_server_common::OPERATION_ID_LENGTH)?
         else {
             return Ok(IdPrefixResolution::NoMatch);
         };
@@ -334,7 +334,7 @@ impl CompositeStore {
         self.evict_repo_project_on_error(repo_id, None, &res);
         let mut matches = res?;
 
-        let root_id = cc_common::ROOT_OPERATION_ID_BYTES.to_vec();
+        let root_id = jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec();
         if root_id.as_slice() >= min_id.as_slice()
             && root_id.as_slice() <= max_id.as_slice()
             && !matches.contains(&root_id)
@@ -381,7 +381,7 @@ impl CompositeStore {
         let (project_id, heads) = res?;
         self.evict_repo_project_if_cached_differs(repo_id, &project_id);
         let heads = if heads.is_empty() {
-            vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()]
+            vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()]
         } else {
             heads
         };
@@ -410,7 +410,7 @@ impl CompositeStore {
         old_ids: &[Vec<u8>],
         new_id: &[u8],
     ) -> StoreResult<Vec<OpId>> {
-        if new_id == cc_common::ROOT_OPERATION_ID_BYTES {
+        if new_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
             return Err(StoreError::InvalidArgument(
                 "new_op_head_id must not be ROOT_OPERATION_ID".to_string(),
             ));
@@ -429,7 +429,7 @@ impl CompositeStore {
         old_ids: &[Vec<u8>],
         new_id: &[u8],
     ) -> StoreResult<Vec<OpId>> {
-        if new_id == cc_common::ROOT_OPERATION_ID_BYTES {
+        if new_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
             return Err(StoreError::InvalidArgument(
                 "new_op_head_id must not be ROOT_OPERATION_ID".to_string(),
             ));
@@ -457,7 +457,7 @@ impl CompositeStore {
         op: &Operation,
         old_ids: &[Vec<u8>],
     ) -> StoreResult<Vec<OpId>> {
-        if op_id == cc_common::ROOT_OPERATION_ID_BYTES {
+        if op_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
             return Err(StoreError::InvalidArgument(
                 "op_id must not be ROOT_OPERATION_ID".to_string(),
             ));
@@ -467,7 +467,7 @@ impl CompositeStore {
             .await?;
         if self.config.validate_dependencies {
             if op.view_id.as_slice() != view_id
-                && op.view_id.as_slice() != cc_common::ROOT_VIEW_ID_BYTES
+                && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES
                 && self
                     .metadata
                     .get_view(repo_id, &op.view_id)
@@ -523,7 +523,7 @@ impl CompositeStore {
         expected_old_ids: &[Vec<u8>],
         new_id: &[u8],
     ) -> StoreResult<()> {
-        if new_id == cc_common::ROOT_OPERATION_ID_BYTES {
+        if new_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
             return Err(StoreError::InvalidArgument(
                 "new_op_head_id must not be ROOT_OPERATION_ID".to_string(),
             ));
@@ -542,7 +542,7 @@ impl CompositeStore {
         expected_old_ids: &[Vec<u8>],
         new_id: &[u8],
     ) -> StoreResult<()> {
-        if new_id == cc_common::ROOT_OPERATION_ID_BYTES {
+        if new_id == jj_server_common::ROOT_OPERATION_ID_BYTES {
             return Err(StoreError::InvalidArgument(
                 "new_op_head_id must not be ROOT_OPERATION_ID".to_string(),
             ));
@@ -566,7 +566,7 @@ pub(crate) fn collect_non_root_op_parents(op: &Operation) -> Vec<Vec<u8>> {
     let mut seen: HashSet<&[u8]> = HashSet::with_capacity(op.parents.len());
     let mut parents = Vec::with_capacity(op.parents.len());
     for parent_id in &op.parents {
-        if parent_id.as_slice() != cc_common::ROOT_OPERATION_ID_BYTES
+        if parent_id.as_slice() != jj_server_common::ROOT_OPERATION_ID_BYTES
             && seen.insert(parent_id.as_slice())
         {
             parents.push(parent_id.clone());
@@ -603,7 +603,7 @@ pub fn op_heads_sets_equal(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
     set_a == set_b
 }
 
-/// Applies the canonical jj Commit Cloud operation-head transition rules to `current_heads`:
+/// Applies the canonical JJ Server operation-head transition rules to `current_heads`:
 /// - Removes all entries listed in `old_ids`.
 /// - Preserves any concurrent sibling heads not listed in `old_ids`.
 /// - Appends `new_id` so concurrent writers diverge instead of overwriting each other.

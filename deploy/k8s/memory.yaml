@@ -14,18 +14,18 @@
 
 # Local single-node memory manifest for Podman (`podman kube play deploy/k8s/memory.yaml`,
 # which binds 127.0.0.1:8080 via hostIP/hostPort) or Kubernetes
-# (`kubectl apply -f deploy/k8s/memory.yaml`, then `kubectl port-forward svc/jj-cc-server 8080:8080`).
+# (`kubectl apply -f deploy/k8s/memory.yaml`, then `kubectl port-forward svc/jj-server 8080:8080`).
 apiVersion: v1
 kind: Pod
 metadata:
-  name: jj-cc-memory
+  name: jj-server-memory
   labels:
-    app: jj-cc-server
+    app: jj-server
     mode: memory
 spec:
   containers:
-    - name: jj-cc-server
-      image: localhost/jj-cc-server:local
+    - name: jj-server
+      image: localhost/jj-server:local
       imagePullPolicy: IfNotPresent
       securityContext:
         runAsNonRoot: true
@@ -40,7 +40,7 @@ spec:
           value: "0.0.0.0"
         - name: PORT
           value: "8080"
-        - name: JJ_CC_ALLOW_UNAUTHENTICATED
+        - name: JJ_SERVER_ALLOW_UNAUTHENTICATED
           value: "true"
         - name: STORE_TYPE
           value: "memory"
@@ -76,11 +76,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: jj-cc-server
+  name: jj-server
 spec:
   type: ClusterIP
   selector:
-    app: jj-cc-server
+    app: jj-server
   ports:
     - name: grpc
       port: 8080

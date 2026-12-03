@@ -2,7 +2,7 @@
 
 ## Summary
 
-jj-commit-cloud builds as a Cargo workspace producing four binaries: jj-cc-server (the remote gRPC storage service), a custom [jj](https://github.com/jj-vcs/jj) CLI with `jj cc` subcommands, jj-cc-daemon (an optional per-user two-tier caching proxy), and a cross-platform `cargo xtask` workflow driver. Contributors build and test on the host with `cargo`, run containerized stacks via [compose.yaml](../compose.yaml) or [deploy/k8s/](../deploy/k8s/), or deploy single-region and multi-region stacks to Google Cloud, then verify checkouts with `cargo xtask smoke`.
+JJ Server builds as a Cargo workspace producing four binaries: jj-server (the remote gRPC storage service), a custom [jj](https://github.com/jj-vcs/jj) CLI with `jj server` subcommands, jj-server-daemon (an optional per-user two-tier caching proxy), and a cross-platform `cargo xtask` workflow driver. Contributors build and test on the host with `cargo`, run containerized stacks via [compose.yaml](../compose.yaml) or [deploy/k8s/](../deploy/k8s/), or deploy single-region and multi-region stacks to Google Cloud, then verify checkouts with `cargo xtask smoke`.
 
 For the conceptual architecture and domain schemas, read [System Design](design.md) and [Data Model](data-model.md) first.
 
@@ -10,7 +10,7 @@ For the conceptual architecture and domain schemas, read [System Design](design.
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart TD with rounded nodes, curvy basis arrows, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for client and daemon crates, medium blue (#4C7BD924 / #4C7BD9) for shared cc-common stubs, solid indigo (#4051B5 / #6C7EE1) for jj-cc-server, soft violet (#8E6CC424 / #8E6CC4) for xtask and testutils tooling, and #4C7BD9 arrows.
+- Mermaid flowchart TD with rounded nodes, curvy basis arrows, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for client and daemon crates, medium blue (#4C7BD924 / #4C7BD9) for shared jj-server-common stubs, solid indigo (#4051B5 / #6C7EE1) for jj-server, soft violet (#8E6CC424 / #8E6CC4) for xtask and testutils tooling, and #4C7BD9 arrows.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
@@ -21,11 +21,11 @@ flowchart TD
     classDef server fill:#4051B5,stroke:#6C7EE1,stroke-width:1.5px,color:#FFFFFF,rx:10,ry:10;
     classDef tooling fill:#8E6CC424,stroke:#8E6CC4,stroke-width:1.5px,rx:10,ry:10;
 
-    Cli("cli<br/>Custom jj Binary &<br/>jj cc Commands"):::client
-    Lib("lib (cc-lib)<br/>Pluggable jj_lib<br/>Storage Traits"):::client
-    Daemon("daemon<br/>jj-cc-daemon Local<br/>L1/L2 Cache"):::client
-    Common("common (cc-common)<br/>Protobuf Stubs &<br/>Hash Constants"):::core
-    Server("server<br/>jj-cc-server &<br/>Storage Engines"):::server
+    Cli("cli<br/>Custom jj Binary &<br/>jj server Commands"):::client
+    Lib("lib (jj-server-lib)<br/>Pluggable jj_lib<br/>Storage Traits"):::client
+    Daemon("daemon<br/>jj-server-daemon Local<br/>L1/L2 Cache"):::client
+    Common("common (jj-server-common)<br/>Protobuf Stubs &<br/>Hash Constants"):::core
+    Server("server<br/>jj-server &<br/>Storage Engines"):::server
     Xtask("xtask & testutils<br/>Orchestration, Smoke<br/>& Test Harnesses"):::tooling
 
     Cli --> Lib
@@ -44,10 +44,10 @@ Workspace members declared in [Cargo.toml](../Cargo.toml):
 
 * **Protocol Definitions ([common](../common/)):** Compiles [common/proto/backend.proto](../common/proto/backend.proto), [common/proto/op_store.proto](../common/proto/op_store.proto), and [common/proto/workspace.proto](../common/proto/workspace.proto) into `tonic` client and server stubs and exports digest-length and virtual-root constants.
 * **Client Storage Adapters ([lib](../lib/)):** Implements `jj_lib`'s `Backend`, `OpStore`, `OpHeadsStore`, `IndexStore`, and `WorkingCopy` traits, plus Git import and export, over gRPC.
-* **Commit Cloud Server ([server](../server/)):** Hosts jj-cc-server, canonical object hashing, server-side operation-head reconciliation, and pluggable storage adapters.
-* **Local Caching Proxy Daemon ([daemon](../daemon/)):** Builds jj-cc-daemon, which caches immutable objects across an L1 memory LRU and an L2 local disk cache, or runs in RAM-only L1 mode with `--disable-disk-cache` (`JJ_CC_DISABLE_DISK_CACHE`) for restricted tenants (zero disk cache directory creation or writes). `BackendService` objects (`Commit`, `Tree`, `Symlink`, `File`) are partitioned by `(server, project_id)` and `OpStoreService` objects (`View`, `Operation`) by `(server, repo_id)`, isolated per caller (see [Architecture](design.md#local-caching-daemon)).
-* **Custom CLI Binary ([cli](../cli/)):** Embeds `jj_cli` registered with the Commit Cloud backend factories and the `jj cc` command family.
-* **Test Harness ([testutils](../testutils/)):** Compiles jj-cc-server and jj-cc-daemon during `cargo test` and manages ephemeral test servers and emulators.
+* **JJ Server ([server](../server/)):** Hosts the jj-server gRPC service, canonical object hashing, server-side operation-head reconciliation, and pluggable storage adapters.
+* **Local Caching Proxy Daemon ([daemon](../daemon/)):** Builds jj-server-daemon, which caches immutable objects across an L1 memory LRU and an L2 local disk cache, or runs in RAM-only L1 mode with `--disable-disk-cache` (`JJ_SERVER_DISABLE_DISK_CACHE`) for restricted tenants (zero disk cache directory creation or writes). `BackendService` objects (`Commit`, `Tree`, `Symlink`, `File`) are partitioned by `(server, project_id)` and `OpStoreService` objects (`View`, `Operation`) by `(server, repo_id)`, isolated per caller (see [Architecture](design.md#local-caching-daemon)).
+* **Custom CLI Binary ([cli](../cli/)):** Embeds `jj_cli` registered with the JJ Server backend factories and the `jj server` command family.
+* **Test Harness ([testutils](../testutils/)):** Compiles jj-server and jj-server-daemon during `cargo test` and manages ephemeral test servers and emulators.
 * **Workflow Driver ([xtask](../xtask/)):** Implements `cargo xtask build`, `up`, `status`, `smoke`, `bench`, and `down` in Rust across Linux, macOS, and Windows without requiring `make` or Bash scripts.
 
 ## Building and Running Tests
@@ -100,7 +100,7 @@ Graph metadata and raw file byte streams have distinct consistency and scaling r
 
 ## Launching Topologies With `cargo xtask` and Compose
 
-`cargo xtask up [mode]` (defaulting to `sqlite`) records the active topology, ownership metadata, and endpoint URLs in `.jj-cc/state.json` for the `default` slot or `.jj-cc/<name>.json` for named `--env <name>` slots (`state` is reserved). `cargo xtask status`, `cargo xtask smoke`, `cargo xtask bench`, and `cargo xtask down` read that state file without extra flags:
+`cargo xtask up [mode]` (defaulting to `sqlite`) records the active topology, ownership metadata, and endpoint URLs in `.jj-server/state.json` for the `default` slot or `.jj-server/<name>.json` for named `--env <name>` slots (`state` is reserved). `cargo xtask status`, `cargo xtask smoke`, `cargo xtask bench`, and `cargo xtask down` read that state file without extra flags:
 
 <!--
 Diagram styling and update instructions:
@@ -115,7 +115,7 @@ flowchart TD
     classDef target fill:#4C7BD90F,stroke:#4C7BD9,stroke-width:1.5px,rx:10,ry:10;
 
     Xtask("cargo xtask<br/>up / status /<br/>smoke / down"):::runner
-    State[("Active Stack State<br/>.jj-cc/state.json or<br/>.jj-cc/&lt;env&gt;.json")]:::state
+    State[("Active Stack State<br/>.jj-server/state.json or<br/>.jj-server/&lt;env&gt;.json")]:::state
     Local("Local Containers<br/>Docker / Podman / Native"):::target
     K8s("Local Kubernetes<br/>kind / podman kube play"):::target
     Cloud("Google Cloud<br/>Run / GCE / GKE"):::target
@@ -150,15 +150,15 @@ On machines without a local Rust toolchain (or when running container engines wi
 ```bash
 # Standalone Docker or Podman containers (no Compose plugin required):
 CONTAINER=docker   # or: CONTAINER=podman
-$CONTAINER build --target server -t jj-cc-server:local .
-$CONTAINER build --target cli -t jj-cc-cli:local .
-$CONTAINER network create jj-cc-net
-$CONTAINER run -d --name jj-cc-server --network jj-cc-net -p 127.0.0.1:8080:8080 \
-  -e JJ_CC_ALLOW_UNAUTHENTICATED=true \
-  -e STORE_TYPE=sqlite -e BLOB_STORE=local -e SQLITE_PATH=/data/commit_cloud.db -e BLOB_PATH=/data/blobs jj-cc-server:local
-$CONTAINER run --rm --network jj-cc-net --entrypoint xtask jj-cc-cli:local \
-  smoke --jj-bin /usr/local/bin/jj --server http://jj-cc-server:8080
-$CONTAINER rm -f jj-cc-server && $CONTAINER network rm jj-cc-net
+$CONTAINER build --target server -t jj-server:local .
+$CONTAINER build --target cli -t jj-server-cli:local .
+$CONTAINER network create jj-server-net
+$CONTAINER run -d --name jj-server --network jj-server-net -p 127.0.0.1:8080:8080 \
+  -e JJ_SERVER_ALLOW_UNAUTHENTICATED=true \
+  -e STORE_TYPE=sqlite -e BLOB_STORE=local -e SQLITE_PATH=/data/jj_server.db -e BLOB_PATH=/data/blobs jj-server:local
+$CONTAINER run --rm --network jj-server-net --entrypoint xtask jj-server-cli:local \
+  smoke --jj-bin /usr/local/bin/jj --server http://jj-server:8080
+$CONTAINER rm -f jj-server && $CONTAINER network rm jj-server-net
 
 # Docker Compose (requires the `docker compose` plugin):
 docker compose --profile postgres up -d --build
@@ -168,14 +168,14 @@ docker compose down -v
 
 # Local Kubernetes via Podman (`podman kube play`, no Compose plugin or `kind` required):
 # For PostgreSQL under Podman, prefer `cargo xtask up k8s-postgres --k8s-provider podman-kube`
-# so xtask waits for Postgres initdb and restarts jj-cc-server if it exits on cold start.
+# so xtask waits for Postgres initdb and restarts jj-server if it exits on cold start.
 podman kube play deploy/k8s/spanner.yaml
 podman kube down deploy/k8s/spanner.yaml
 ```
 
 ### Concurrent Operation-Head Reconciliation Flow
 
-When two workspaces mutate the same cloud repository in parallel, jj-cc-server retains both sibling operation heads and reconciles them on the next load via pinned-snapshot compare-and-swap (`ServerOpHeadsStore::with_expected_heads_for_project` backed by `compare_and_swap_op_heads_for_project`), falling back to `client_resolution_required` when cross-branch commit rewrites require client-side descendant rebasing:
+When two workspaces mutate the same remote repository in parallel, jj-server retains both sibling operation heads and reconciles them on the next load via pinned-snapshot compare-and-swap (`ServerOpHeadsStore::with_expected_heads_for_project` backed by `compare_and_swap_op_heads_for_project`), falling back to `client_resolution_required` when cross-branch commit rewrites require client-side descendant rebasing:
 
 <!--
 Diagram styling and update instructions:
@@ -187,11 +187,11 @@ Diagram styling and update instructions:
 sequenceDiagram
     autonumber
     participant WsA as Workspace A<br/>(default)
-    participant Server as jj-cc-server<br/>(OpStoreService)
+    participant Server as jj-server<br/>(OpStoreService)
     participant WsB as Workspace B<br/>(ws-clone)
 
     WsA->>Server: RegisterRepository + UpdateOpHeads<br/>(Heads = [Op1])
-    WsB->>Server: ReconcileOpHeads + ReadOperation(Op1)<br/>(jj cc clone)
+    WsB->>Server: ReconcileOpHeads + ReadOperation(Op1)<br/>(jj server clone)
     par Concurrent Lock-Free Mutations
         WsA->>Server: WriteCommit + UpdateOpHeads<br/>([Op1] -> [Op2a])
     and
@@ -213,11 +213,11 @@ sequenceDiagram
 Start a local server, author revisions across two workspaces, exercise Git round-tripping, and test both the per-user caching daemon and the isolated multi-agent benchmark:
 
 ```bash
-# Start a local Commit Cloud stack:
+# Start a local JJ Server stack:
 cargo xtask up sqlite
 
-# Create a cloud repository and author two revisions in Workspace 1:
-cargo run -p cli -- cc init --server http://127.0.0.1:8080 --create /tmp/ws1
+# Create a remote repository and author two revisions in Workspace 1:
+cargo run -p cli -- server init --server http://127.0.0.1:8080 --create /tmp/ws1
 printf 'pub const VERSION: &str = "v1";\n' > /tmp/ws1/lib.rs
 cargo run -p cli -- -R /tmp/ws1 describe -m "release v1"
 V1=$(cargo run -p cli -- -R /tmp/ws1 log --no-graph -r @ -T commit_id)
@@ -228,21 +228,21 @@ cargo run -p cli -- -R /tmp/ws1 describe -m "release v2"
 REPO_ID=$(sed -n 's/^repo_id = "\(.*\)"/\1/p' /tmp/ws1/.jj/repo/store/config.toml)
 
 # Clone into Workspace 2 and check out historical revision v1:
-cargo run -p cli -- cc clone --server http://127.0.0.1:8080 "$REPO_ID" /tmp/ws2
+cargo run -p cli -- server clone --server http://127.0.0.1:8080 "$REPO_ID" /tmp/ws2
 cargo run -p cli -- -R /tmp/ws2 new "$V1"
 
-# Export Commit Cloud commits and bookmarks to a standard Git repo (read-only via GetOpHeads, never calling ReconcileOpHeads), or import an existing Git repo:
+# Export JJ Server commits and bookmarks to a standard Git repo (read-only via GetOpHeads, never calling ReconcileOpHeads), or import an existing Git repo:
 cargo run -p cli -- -R /tmp/ws1 bookmark set main -r @
-cargo run -p cli -- -R /tmp/ws1 cc export-git --bare --git-dir /tmp/exported.git
-cargo run -p cli -- cc import-git --server http://127.0.0.1:8080 --create --git-dir /tmp/exported.git
+cargo run -p cli -- -R /tmp/ws1 server export-git --bare --git-dir /tmp/exported.git
+cargo run -p cli -- server import-git --server http://127.0.0.1:8080 --create --git-dir /tmp/exported.git
 
-# Optional: enable the global per-user jj-cc-daemon (pass --disable-disk-cache or set
-# JJ_CC_DISABLE_DISK_CACHE=1 on jj-cc-daemon for RAM-only mode on restricted tenants):
-cargo run -p cli -- cc daemon enable
-cargo run -p cli -- cc daemon status
+# Optional: enable the global per-user jj-server-daemon (pass --disable-disk-cache or set
+# JJ_SERVER_DISABLE_DISK_CACHE=1 on jj-server-daemon for RAM-only mode on restricted tenants):
+cargo run -p cli -- server daemon enable
+cargo run -p cli -- server daemon status
 
-# Run a 16-agent concurrent benchmark (spawns its own isolated temporary jj-cc-daemon;
-# pass --isolated-repos for per-agent UUIDv4 repos with JJ_CC_SYNC_PROJECT_COMMITS=0):
+# Run a 16-agent concurrent benchmark (spawns its own isolated temporary jj-server-daemon;
+# pass --isolated-repos for per-agent UUIDv4 repos with JJ_SERVER_SYNC_PROJECT_COMMITS=0):
 cargo xtask bench --agents 16 --commits-per-agent 4 --daemon
 
 cargo xtask down --purge
@@ -250,7 +250,7 @@ cargo xtask down --purge
 
 ## Deploying to Google Cloud and Spanner Omni
 
-jj-cc-server supports three Google Cloud compute targets sharing a common [Cloud Spanner](https://cloud.google.com/spanner) ([server/sql/spanner_schema.sql](../server/sql/spanner_schema.sql)) and [Cloud Storage](https://cloud.google.com/storage) persistence tier. Passing `--peer-region` to `cargo xtask up` deploys a second regional server and bucket on `cloud-run` and `gce` (while `gke` deploys a single-region cluster):
+JJ Server supports three Google Cloud compute targets sharing a common [Cloud Spanner](https://cloud.google.com/spanner) ([server/sql/spanner_schema.sql](../server/sql/spanner_schema.sql)) and [Cloud Storage](https://cloud.google.com/storage) persistence tier. Passing `--peer-region` to `cargo xtask up` deploys a second regional server and bucket on `cloud-run` and `gce` (while `gke` deploys a single-region cluster):
 
 <!--
 Diagram styling and update instructions:
@@ -311,50 +311,50 @@ cargo xtask smoke
 cargo xtask down
 ```
 
-Cloud Run enforces IAM identity tokens. Because the default [Dockerfile](../Dockerfile) sets `STORE_TYPE=sqlite` at `/data/commit_cloud.db` for standalone local containers, jj-cc-server checks for `K_SERVICE` on startup and fails closed whenever SQLite or local filesystem blobs are configured on Cloud Run, requiring `STORE_TYPE=spanner` or `STORE_TYPE=postgres` paired with `GCS_BUCKET` or `S3_BUCKET`. Compute Engine stores the generated bearer token in [Secret Manager](https://cloud.google.com/secret-manager) (granting `roles/secretmanager.secretAccessor` on that secret alone to the VM service account and deleting the secret on `cargo xtask down`) and launches a Container-Optimized OS (`cos-stable`) VM with a startup script (`--metadata-from-file=startup-script=...`) that fetches the token from Secret Manager at boot, writes a `0600` `/run/jjcc/env` file containing the storage configuration and `JJ_CC_SERVER_AUTH_TOKEN` (also saved in `.jj-cc/state.json` or `.jj-cc/<env>.json`), configures Artifact Registry Docker credentials via `docker-credential-gcr`, and runs the pinned digest image with `docker run --env-file /run/jjcc/env`. The token is never placed in GCE instance metadata, and the VM fails closed without starting jj-cc-server if the Secret Manager fetch fails. The bearer token provides defense-in-depth against VPC-internal traffic (`default-allow-internal`), and VMs default to private networking (`--no-address`) reached over an Identity-Aware Proxy TCP tunnel. GKE applies [deploy/k8s/gcp/gke.yaml](../deploy/k8s/gcp/gke.yaml) with a generated Kubernetes `Secret` (`jj-cc-server-auth`) mounted read-only at `/etc/jj-cc/auth/tokens`, explicit `ephemeral-storage` requests and limits sized above the `2Gi` `/tmp` `emptyDir` volume (`STREAM_SPILL_BUDGET_MB=1536`), and a private `ClusterIP` service over `kubectl port-forward`.
+Cloud Run enforces IAM identity tokens. Because the default [Dockerfile](../Dockerfile) sets `STORE_TYPE=sqlite` at `/data/jj_server.db` for standalone local containers, jj-server checks for `K_SERVICE` on startup and fails closed whenever SQLite or local filesystem blobs are configured on Cloud Run, requiring `STORE_TYPE=spanner` or `STORE_TYPE=postgres` paired with `GCS_BUCKET` or `S3_BUCKET`. Compute Engine stores the generated bearer token in [Secret Manager](https://cloud.google.com/secret-manager) (granting `roles/secretmanager.secretAccessor` on that secret alone to the VM service account and deleting the secret on `cargo xtask down`) and launches a Container-Optimized OS (`cos-stable`) VM with a startup script (`--metadata-from-file=startup-script=...`) that fetches the token from Secret Manager at boot, writes a `0600` `/run/jj-server/env` file containing the storage configuration and `JJ_SERVER_AUTH_TOKEN` (also saved in `.jj-server/state.json` or `.jj-server/<env>.json`), configures Artifact Registry Docker credentials via `docker-credential-gcr`, and runs the pinned digest image with `docker run --env-file /run/jj-server/env`. The token is never placed in GCE instance metadata, and the VM fails closed without starting jj-server if the Secret Manager fetch fails. The bearer token provides defense-in-depth against VPC-internal traffic (`default-allow-internal`), and VMs default to private networking (`--no-address`) reached over an Identity-Aware Proxy TCP tunnel. GKE applies [deploy/k8s/gcp/gke.yaml](../deploy/k8s/gcp/gke.yaml) with a generated Kubernetes `Secret` (`jj-server-auth`) mounted read-only at `/etc/jj-server/auth/tokens`, explicit `ephemeral-storage` requests and limits sized above the `2Gi` `/tmp` `emptyDir` volume (`STREAM_SPILL_BUDGET_MB=1536`), and a private `ClusterIP` service over `kubectl port-forward`.
 
-Passing `--gce-public-ip` assigns an external IP and requires `--allow-cidr` to restrict external ingress. Because jj-cc-server serves plaintext HTTP/2 gRPC inside the VM or pod, put a TLS-terminating load balancer, ingress, or service mesh in front of it, or keep the default IAP tunnel on untrusted networks. Separate `--env <name>` slots isolate Cloud Storage bucket, Cloud Spanner database, Cloud Run service, GKE cluster, and Artifact Registry container image references by tagging builds per environment and pinning immutable `@sha256:...` digests when available. Running `cargo xtask down` without `--purge` keeps created storage (and created `kind` clusters and PVCs) in the state file so a later `cargo xtask down --purge` deletes only resources created by that environment. Project-level resources stay in place after `cargo xtask down --purge`: the `jj-cc-server-sa` service account, the `jj-commit-cloud` Artifact Registry repository and its images, enabled Google Cloud APIs, and Private Google Access on the `default` subnet.
+Passing `--gce-public-ip` assigns an external IP and requires `--allow-cidr` to restrict external ingress. Because jj-server serves plaintext HTTP/2 gRPC inside the VM or pod, put a TLS-terminating load balancer, ingress, or service mesh in front of it, or keep the default IAP tunnel on untrusted networks. Separate `--env <name>` slots isolate Cloud Storage bucket, Cloud Spanner database, Cloud Run service, GKE cluster, and Artifact Registry container image references by tagging builds per environment and pinning immutable `@sha256:...` digests when available. Running `cargo xtask down` without `--purge` keeps created storage (and created `kind` clusters and PVCs) in the state file so a later `cargo xtask down --purge` deletes only resources created by that environment. Project-level resources stay in place after `cargo xtask down --purge`: the `jj-server-sa` service account, the `jj-server` Artifact Registry repository and its images, enabled Google Cloud APIs, and Private Google Access on the `default` subnet.
 
-For self-hosted Kubernetes or on-premises [Spanner Omni](https://cloud.google.com/products/spanner/omni) deployments, pass `--spanner-omni` along with the endpoint URL, TLS/mTLS certificates, a bearer token file via `--auth-token-file` (or `--allow-unauthenticated` on an isolated private network), and shared object storage via `--gcs-bucket` or `--s3-bucket`. Use `--blob-path` only for single-replica deployments backed by a persistent volume; jj-cc-server emits a startup warning when local filesystem blobs are paired with Cloud Spanner or PostgreSQL:
+For self-hosted Kubernetes or on-premises [Spanner Omni](https://cloud.google.com/products/spanner/omni) deployments, pass `--spanner-omni` along with the endpoint URL, TLS/mTLS certificates, a bearer token file via `--auth-token-file` (or `--allow-unauthenticated` on an isolated private network), and shared object storage via `--gcs-bucket` or `--s3-bucket`. Use `--blob-path` only for single-replica deployments backed by a persistent volume; jj-server emits a startup warning when local filesystem blobs are paired with Cloud Spanner or PostgreSQL:
 
 ```bash
-jj-cc-server \
+jj-server \
   --host=0.0.0.0 \
   --port=8080 \
-  --auth-token-file=/etc/jj-cc/auth-tokens \
+  --auth-token-file=/etc/jj-server/auth-tokens \
   --store-type=spanner \
   --spanner-omni \
   --spanner-endpoint=https://spanner-omni.internal:9010 \
-  --spanner-database=projects/omni/instances/default/databases/commit-cloud \
-  --spanner-omni-ca-cert=/etc/jj-cc/ca.pem \
-  --spanner-omni-client-cert=/etc/jj-cc/client.pem \
-  --spanner-omni-client-key=/etc/jj-cc/client.key \
+  --spanner-database=projects/omni/instances/default/databases/jj-server \
+  --spanner-omni-ca-cert=/etc/jj-server/ca.pem \
+  --spanner-omni-client-cert=/etc/jj-server/client.pem \
+  --spanner-omni-client-key=/etc/jj-server/client.key \
   --blob-store=s3 \
-  --s3-bucket=s3://jj-cc-blobs \
+  --s3-bucket=s3://jj-server-blobs \
   --s3-endpoint=https://minio.internal:9000
 ```
 
-Binding jj-cc-server to a non-loopback `--host` (such as `0.0.0.0`) fails closed at startup unless one of the following modes is configured:
+Binding jj-server to a non-loopback `--host` (such as `0.0.0.0`) fails closed at startup unless one of the following modes is configured:
 
-* **Static Bearer Tokens:** Pass `--auth-token-file` (`JJ_CC_SERVER_AUTH_TOKEN_FILE`), which keeps secrets out of process arguments, or `--auth-token` (`JJ_CC_SERVER_AUTH_TOKEN`).
-* **OIDC JWT Validation:** Pass `--auth-oidc-issuer` (`JJ_CC_AUTH_OIDC_ISSUER`) and `--auth-oidc-audience` (`JJ_CC_AUTH_OIDC_AUDIENCE`), with optional `--auth-oidc-jwks-uri`, `--auth-oidc-ca-cert`, and `--auth-enforce-actor-repo-suffix`.
-* **Kubernetes `TokenReview`:** Pass `--auth-k8s-tokenreview-url` (`JJ_CC_AUTH_K8S_TOKENREVIEW_URL`) and `--auth-k8s-tokenreview-aud` (`JJ_CC_AUTH_K8S_TOKENREVIEW_AUD`), with optional `--auth-k8s-ca-cert` and `--auth-k8s-sa-token-file`.
-* **Explicit Unauthenticated Mode:** Set `--allow-unauthenticated` (`JJ_CC_ALLOW_UNAUTHENTICATED=true`) behind an authenticating proxy such as Cloud Run IAM or an isolated container network.
+* **Static Bearer Tokens:** Pass `--auth-token-file` (`JJ_SERVER_AUTH_TOKEN_FILE`), which keeps secrets out of process arguments, or `--auth-token` (`JJ_SERVER_AUTH_TOKEN`).
+* **OIDC JWT Validation:** Pass `--auth-oidc-issuer` (`JJ_SERVER_AUTH_OIDC_ISSUER`) and `--auth-oidc-audience` (`JJ_SERVER_AUTH_OIDC_AUDIENCE`), with optional `--auth-oidc-jwks-uri`, `--auth-oidc-ca-cert`, and `--auth-enforce-actor-repo-suffix`.
+* **Kubernetes `TokenReview`:** Pass `--auth-k8s-tokenreview-url` (`JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL`) and `--auth-k8s-tokenreview-aud` (`JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD`), with optional `--auth-k8s-ca-cert` and `--auth-k8s-sa-token-file`.
+* **Explicit Unauthenticated Mode:** Set `--allow-unauthenticated` (`JJ_SERVER_ALLOW_UNAUTHENTICATED=true`) behind an authenticating proxy such as Cloud Run IAM or an isolated container network.
 
-Clients authenticate by setting `JJ_CC_AUTH_TOKEN`. gRPC health probes and optional HTTP observability endpoints (`--metrics-listen` / `METRICS_LISTEN` serving `/healthz`, `/statz`, and Prometheus `/metrics`) stay open for probes and scrapers.
+Clients authenticate by setting `JJ_SERVER_CLIENT_AUTH_TOKEN`. gRPC health probes and optional HTTP observability endpoints (`--metrics-listen` / `METRICS_LISTEN` serving `/healthz`, `/statz`, and Prometheus `/metrics`) stay open for probes and scrapers.
 
 ## Self-Hosted PostgreSQL, S3-Compatible Storage, and Multi-Agent GKE Profiles
 
-All storage backends compile into jj-cc-server with no Cargo feature flags. For self-hosted PostgreSQL 17 and S3-compatible object storage (such as MinIO, Cloudflare R2, or Amazon S3), pair `--store-type=postgres` with `--blob-store=s3` (or Cloud Storage via `--gcs-bucket` / `GCS_BUCKET`). Supply PostgreSQL connection URLs with `POSTGRES_URL` or `DATABASE_URL` environment variables whenever a password is present so credentials stay out of process arguments; `--postgres-url`, `--postgres-max-conns`, `--postgres-auto-migrate`, and `--postgres-ca-cert` configure pool sizing, migrations, and TLS verification. PostgreSQL runs mutable transactions under explicit `READ COMMITTED` isolation with narrow row locks and lock-free `commits.commit_xid` (`xid8` / `pg_snapshot_xmin()`) incremental commit watermarks (no per-project mutable counter row lock). S3 accepts `--s3-bucket` plus optional `--s3-endpoint`, `--s3-location-id` (`S3_LOCATION_ID`), `--s3-region`, `--s3-access-key` (`S3_ACCESS_KEY_ID` or `AWS_ACCESS_KEY_ID`), `--s3-path-style`, `--s3-auto-create-bucket`, and `--s3-peer-buckets`, reading secret credentials from `S3_SECRET_ACCESS_KEY` (or `AWS_SECRET_ACCESS_KEY`) and optional temporary session tokens from `S3_SESSION_TOKEN` (or `AWS_SESSION_TOKEN`) environment variables. Grant bucket credentials `s3:ListBucket` in addition to `s3:GetObject` and `s3:PutObject` so bucket existence probes and missing-object lookups return `404` rather than `403`. Set `--s3-location-id` (`S3_LOCATION_ID`) in multi-site shared-metadata deployments where separate S3 or MinIO clusters are reached through identical internal endpoint URLs such as `http://minio:9000`. Like `--store-type=spanner`, PostgreSQL requires an explicit blob store: Cloud Storage (`--gcs-bucket`) or S3 (`--s3-bucket`) is recommended, while `--blob-path` is safe only on single-replica deployments backed by a persistent volume and logs a startup warning when paired with PostgreSQL or Cloud Spanner. Cross-request in-process server caches are opt-in and disabled by default (`--server-project-cache-entries` and `--blob-cache-mb`, both defaulting to `0`), while operation-head reconciliation uses per-request caches.
+All storage backends compile into jj-server with no Cargo feature flags. For self-hosted PostgreSQL 17 and S3-compatible object storage (such as MinIO, Cloudflare R2, or Amazon S3), pair `--store-type=postgres` with `--blob-store=s3` (or Cloud Storage via `--gcs-bucket` / `GCS_BUCKET`). Supply PostgreSQL connection URLs with `POSTGRES_URL` or `DATABASE_URL` environment variables whenever a password is present so credentials stay out of process arguments; `--postgres-url`, `--postgres-max-conns`, `--postgres-auto-migrate`, and `--postgres-ca-cert` configure pool sizing, migrations, and TLS verification. PostgreSQL runs mutable transactions under explicit `READ COMMITTED` isolation with narrow row locks and lock-free `commits.commit_xid` (`xid8` / `pg_snapshot_xmin()`) incremental commit watermarks (no per-project mutable counter row lock). S3 accepts `--s3-bucket` plus optional `--s3-endpoint`, `--s3-location-id` (`S3_LOCATION_ID`), `--s3-region`, `--s3-access-key` (`S3_ACCESS_KEY_ID` or `AWS_ACCESS_KEY_ID`), `--s3-path-style`, `--s3-auto-create-bucket`, and `--s3-peer-buckets`, reading secret credentials from `S3_SECRET_ACCESS_KEY` (or `AWS_SECRET_ACCESS_KEY`) and optional temporary session tokens from `S3_SESSION_TOKEN` (or `AWS_SESSION_TOKEN`) environment variables. Grant bucket credentials `s3:ListBucket` in addition to `s3:GetObject` and `s3:PutObject` so bucket existence probes and missing-object lookups return `404` rather than `403`. Set `--s3-location-id` (`S3_LOCATION_ID`) in multi-site shared-metadata deployments where separate S3 or MinIO clusters are reached through identical internal endpoint URLs such as `http://minio:9000`. Like `--store-type=spanner`, PostgreSQL requires an explicit blob store: Cloud Storage (`--gcs-bucket`) or S3 (`--s3-bucket`) is recommended, while `--blob-path` is safe only on single-replica deployments backed by a persistent volume and logs a startup warning when paired with PostgreSQL or Cloud Spanner. Cross-request in-process server caches are opt-in and disabled by default (`--server-project-cache-entries` and `--blob-cache-mb`, both defaulting to `0`), while operation-head reconciliation uses per-request caches.
 
-Two multi-replica GKE Agent Substrate manifests deploy the same jj-cc-server image with OIDC actor JWT + Kubernetes `TokenReview` authentication, opt-in 16 KiB inline blobs and 2 GiB in-memory LRU blob caching, and `/statz` + `/metrics` on port `50052`:
+Two multi-replica GKE Agent Substrate manifests deploy the same jj-server image with OIDC actor JWT + Kubernetes `TokenReview` authentication, opt-in 16 KiB inline blobs and 2 GiB in-memory LRU blob caching, and `/statz` + `/metrics` on port `50052`:
 
 * **Cloud Spanner + Cloud Storage ([deploy/k8s/gcp/gke-substrate.yaml](../deploy/k8s/gcp/gke-substrate.yaml)):** Runs 4 stateless replicas over native Cloud Spanner and Cloud Storage using Workload Identity (`Service` exposes gRPC on `50051 -> 8080` and observability on `50052 -> 50052`).
-* **PostgreSQL + MinIO / S3 ([deploy/k8s/gcp/gke-substrate-postgres.yaml](../deploy/k8s/gcp/gke-substrate-postgres.yaml)):** Runs 4 stateless replicas targeting CloudNativePG (`DATABASE_URL` from Secret `jj-cc-postgres-app` and CA bundle Secret `jj-cc-pg-ca`) and S3-compatible object storage (`jj-cc-s3-credentials`) with the same auth and observability configuration.
-* **Actor Sandbox Bootstrap ([deploy/k8s/gcp/substrate-actor-init.sh](../deploy/k8s/gcp/substrate-actor-init.sh)):** Requires `ATESPACE` and `ACTOR_NAME`, computes an injective `<8-hex>_<atespace>_<actorName>` `REPO_ID` within the 128-byte limit, initializes a local working copy (`--working-copy-type=local --index-commit="$BASE_COMMIT"`), disables jj-cc-daemon, and sets `JJ_CC_SYNC_PROJECT_COMMITS=0` and `JJ_CC_USE_DAEMON=0`.
+* **PostgreSQL + MinIO / S3 ([deploy/k8s/gcp/gke-substrate-postgres.yaml](../deploy/k8s/gcp/gke-substrate-postgres.yaml)):** Runs 4 stateless replicas targeting CloudNativePG (`DATABASE_URL` from Secret `jj-server-postgres-app` and CA bundle Secret `jj-server-pg-ca`) and S3-compatible object storage (`jj-server-s3-credentials`) with the same auth and observability configuration.
+* **Actor Sandbox Bootstrap ([deploy/k8s/gcp/substrate-actor-init.sh](../deploy/k8s/gcp/substrate-actor-init.sh)):** Requires `ATESPACE` and `ACTOR_NAME`, computes an injective `<8-hex>_<atespace>_<actorName>` `REPO_ID` within the 128-byte limit, initializes a local working copy (`--working-copy-type=local --index-commit="$BASE_COMMIT"`), disables jj-server-daemon, and sets `JJ_SERVER_SYNC_PROJECT_COMMITS=0` and `JJ_SERVER_USE_DAEMON=0`.
 
 ### PostgreSQL Operational Guidance
 
-* **Cluster-Wide Watermark Horizon:** Incremental commit sync advances watermarks using `pg_snapshot_xmin(pg_current_snapshot())`, which tracks the oldest active transaction across the entire PostgreSQL cluster. Keep Commit Cloud on a dedicated cluster or avoid unrelated long-running transactions on the same cluster so watermarks stay current. Pooled server sessions enforce default `statement_timeout`, `lock_timeout`, and `idle_in_transaction_session_timeout` settings to bound stuck queries and idle transactions.
+* **Cluster-Wide Watermark Horizon:** Incremental commit sync advances watermarks using `pg_snapshot_xmin(pg_current_snapshot())`, which tracks the oldest active transaction across the entire PostgreSQL cluster. Keep JJ Server on a dedicated cluster or avoid unrelated long-running transactions on the same cluster so watermarks stay current. Pooled server sessions enforce default `statement_timeout`, `lock_timeout`, and `idle_in_transaction_session_timeout` settings to bound stuck queries and idle transactions.
 * **Logical Backup and Restore (`pg_dump` / `pg_restore`):** Restoring a logical dump onto a new PostgreSQL cluster changes the cluster's `system_identifier`. Commit sync watermarks include the cluster identity, so clients detect the cluster change and fall back to a full index sync. Avoid replaying raw `xid8` values from an earlier cluster into a new one.
 * **Production TLS Verification:** Specify `sslmode=verify-full` (or `sslmode=verify-ca` paired with `--postgres-ca-cert` / `POSTGRES_CA_CERT`) in production PostgreSQL connection URLs. Omitting `sslmode` defaults to `prefer` for `libpq` compatibility in local and Compose development only when `--postgres-ca-cert` / `POSTGRES_CA_CERT` is unset. When `--postgres-ca-cert` / `POSTGRES_CA_CERT` is set, omitting `sslmode` enforces `verify-full` against that CA bundle, and `sslmode=disable`, `sslmode=prefer`, and Unix-domain socket hosts are rejected fail-closed.

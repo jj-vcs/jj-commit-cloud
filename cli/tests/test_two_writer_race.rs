@@ -21,10 +21,10 @@ use std::sync::Arc;
 use tempfile::NamedTempFile;
 use tokio::sync::Barrier;
 
-use cc_common::backend::backend_service_client::BackendServiceClient;
-use cc_common::backend::{HashAlgorithm, RegisterRepositoryRequest};
-use cc_common::op_store::op_store_service_client::OpStoreServiceClient;
-use cc_common::op_store::{
+use jj_server_common::backend::backend_service_client::BackendServiceClient;
+use jj_server_common::backend::{HashAlgorithm, RegisterRepositoryRequest};
+use jj_server_common::op_store::op_store_service_client::OpStoreServiceClient;
+use jj_server_common::op_store::{
     GetOpHeadsRequest, Operation, OperationMetadata, ReconcileOpHeadsRequest, UpdateOpHeadsRequest,
     WriteOperationRequest,
 };
@@ -35,7 +35,7 @@ const ROUNDS: usize = 50;
 fn make_op(parent: Vec<u8>, desc: String, ts: i64) -> Operation {
     Operation {
         parents: vec![parent],
-        view_id: cc_common::ROOT_VIEW_ID_BYTES.to_vec(),
+        view_id: jj_server_common::ROOT_VIEW_ID_BYTES.to_vec(),
         metadata: Some(OperationMetadata {
             start_time_millis: ts,
             end_time_millis: ts,
@@ -75,7 +75,7 @@ async fn run_two_writer_race(server_url: String) {
         .write_operation(WriteOperationRequest {
             repo_id: repo_id.clone(),
             operation: Some(make_op(
-                cc_common::ROOT_OPERATION_ID_BYTES.to_vec(),
+                jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec(),
                 "base".to_string(),
                 1,
             )),
@@ -87,7 +87,7 @@ async fn run_two_writer_race(server_url: String) {
     setup
         .update_op_heads(UpdateOpHeadsRequest {
             repo_id: repo_id.clone(),
-            old_op_head_ids: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+            old_op_head_ids: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
             new_op_head_id: base.clone(),
         })
         .await
@@ -187,10 +187,10 @@ async fn test_two_writer_race_sqlite() {
 }
 
 /// Runs against an already-started server, e.g. one on the Spanner store or the emulator:
-/// CC_RACE_SERVER_URL=http://127.0.0.1:8080 cargo test --test test_two_writer_race -- --ignored
+/// JJ_SERVER_RACE_URL=http://127.0.0.1:8080 cargo test --test test_two_writer_race -- --ignored
 #[tokio::test]
 #[ignore]
 async fn test_two_writer_race_external_server() {
-    let url = std::env::var("CC_RACE_SERVER_URL").expect("set CC_RACE_SERVER_URL");
+    let url = std::env::var("JJ_SERVER_RACE_URL").expect("set JJ_SERVER_RACE_URL");
     run_two_writer_race(url).await;
 }

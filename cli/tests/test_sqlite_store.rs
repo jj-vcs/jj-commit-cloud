@@ -50,7 +50,14 @@ async fn test_sqlite_and_local_blobs_persist_across_server_restarts() {
         .current_dir(ws_dir.path())
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
-        .args(["cc", "init", "--server", server_1.url(), "--create", "."])
+        .args([
+            "server",
+            "init",
+            "--server",
+            server_1.url(),
+            "--create",
+            ".",
+        ])
         .assert()
         .success();
 
@@ -104,7 +111,7 @@ async fn test_sqlite_and_local_blobs_persist_across_server_restarts() {
         .env("JJ_USER", "Test User")
         .env("JJ_EMAIL", "test.user@example.com")
         .args([
-            "cc",
+            "server",
             "init",
             "--server",
             server_2.url(),
@@ -204,7 +211,7 @@ fn test_server_fails_when_home_directory_is_unwritable_for_default_sqlite_path()
     let blocker_file = temp_dir.path().join("fake_home_file");
     fs::write(&blocker_file, "blocking").unwrap();
 
-    let expected_default_dir = blocker_file.join(".jj-cc-server");
+    let expected_default_dir = blocker_file.join(".jj-server");
     let expected_io_err = fs::create_dir_all(&expected_default_dir).unwrap_err();
     let expected_stderr = format!(
         "Error: storage backend error: failed to create SQLite parent directory {}: {}\n",

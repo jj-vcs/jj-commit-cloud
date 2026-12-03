@@ -15,16 +15,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cc_common::backend::{
-    Commit, File, SecureSig, Signature, Timestamp, TreeEntry, TreeValue, tree_value,
-};
-use cc_common::op_store::op_store_service_server::OpStoreServiceServer;
-use cc_common::op_store::{RefTarget, RefTargetTerm};
-use cc_common::{
-    CHANGE_ID_LENGTH, COMMIT_ID_LENGTH, EMPTY_TREE_ID_BYTES, ROOT_COMMIT_ID_BYTES, TREE_ID_LENGTH,
-};
 use gix::objs::WriteTo as _;
 use gix::prelude::Write as _;
+use jj_server_common::backend::{
+    Commit, File, SecureSig, Signature, Timestamp, TreeEntry, TreeValue, tree_value,
+};
+use jj_server_common::op_store::op_store_service_server::OpStoreServiceServer;
+use jj_server_common::op_store::{RefTarget, RefTargetTerm};
+use jj_server_common::{
+    CHANGE_ID_LENGTH, COMMIT_ID_LENGTH, EMPTY_TREE_ID_BYTES, ROOT_COMMIT_ID_BYTES, TREE_ID_LENGTH,
+};
 
 use super::*;
 use crate::util::connect_backend_client;
@@ -122,7 +122,9 @@ async fn export_tree_recursive_rejects_cyclic_trees_and_allows_diamonds() {
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -211,7 +213,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
     let mut trees = HashMap::new();
     trees.insert(
         tid_mismatch.clone(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: vec![0xff; TREE_ID_LENGTH],
             entries: vec![file_entry("ok.txt")],
             next_page_token: String::new(),
@@ -219,7 +221,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
     );
     trees.insert(
         tid_empty_page.clone(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: tid_empty_page.clone(),
             entries: Vec::new(),
             next_page_token: "0001".to_string(),
@@ -235,7 +237,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
     );
     trees.insert(
         tid_missing_val.clone(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: tid_missing_val.clone(),
             entries: vec![
                 file_entry("valid_first.txt"),
@@ -249,7 +251,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
     );
     trees.insert(
         tid_missing_inner.clone(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: tid_missing_inner.clone(),
             entries: vec![
                 file_entry("valid_first.txt"),
@@ -263,7 +265,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
     );
     trees.insert(
         tid_dup_same.clone(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: tid_dup_same.clone(),
             entries: vec![file_entry("dup.txt"), file_entry("dup.txt")],
             next_page_token: String::new(),
@@ -272,12 +274,12 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
     trees.insert(
         tid_dup_paged.clone(),
         MockTreeBehavior::Pages(vec![
-            cc_common::backend::ReadTreeResponse {
+            jj_server_common::backend::ReadTreeResponse {
                 tree_id: tid_dup_paged.clone(),
                 entries: vec![file_entry("a.txt"), file_entry("dup.txt")],
                 next_page_token: "0001".to_string(),
             },
-            cc_common::backend::ReadTreeResponse {
+            jj_server_common::backend::ReadTreeResponse {
                 tree_id: tid_dup_paged.clone(),
                 entries: vec![file_entry("dup.txt")],
                 next_page_token: String::new(),
@@ -286,7 +288,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
     );
     trees.insert(
         tid_bad_oid_len.clone(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: tid_bad_oid_len.clone(),
             entries: vec![
                 file_entry("valid_first.txt"),
@@ -307,7 +309,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
     );
     trees.insert(
         tid_non_empty_copy_id.clone(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: tid_non_empty_copy_id.clone(),
             entries: vec![
                 file_entry("valid_first.txt"),
@@ -345,7 +347,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
         let tid = vec![0x20 + i as u8; TREE_ID_LENGTH];
         trees.insert(
             tid.clone(),
-            MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+            MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
                 tree_id: tid.clone(),
                 entries: vec![
                     // Put valid file and subtree entries first to verify validation runs BEFORE child fetches.
@@ -375,7 +377,7 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
     let tid_nul_symlink = vec![0x40; TREE_ID_LENGTH];
     trees.insert(
         tid_nul_symlink.clone(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: tid_nul_symlink.clone(),
             entries: vec![TreeEntry {
                 name: "bad.link".to_string(),
@@ -416,12 +418,12 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
     trees.insert(
         valid_tid.clone(),
         MockTreeBehavior::Pages(vec![
-            cc_common::backend::ReadTreeResponse {
+            jj_server_common::backend::ReadTreeResponse {
                 tree_id: valid_tid.clone(),
                 entries: vec![file_entry("a.txt")],
                 next_page_token: "0001".to_string(),
             },
-            cc_common::backend::ReadTreeResponse {
+            jj_server_common::backend::ReadTreeResponse {
                 tree_id: valid_tid.clone(),
                 entries: vec![file_entry("b.txt")],
                 next_page_token: String::new(),
@@ -450,7 +452,9 @@ async fn export_tree_recursive_validates_pagination_and_entries_before_fetching_
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -886,7 +890,7 @@ async fn export_fails_closed_on_corrupt_or_mismatched_raw_git_commit() {
             read_file_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let op_store = MockOpStoreService {
-            initial_view: cc_common::op_store::View {
+            initial_view: jj_server_common::op_store::View {
                 head_ids: vec![test_cid.clone()],
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: HashMap::from([(
@@ -912,7 +916,9 @@ async fn export_fails_closed_on_corrupt_or_mismatched_raw_git_commit() {
             tonic::transport::Server::builder()
                 .add_service(OpStoreServiceServer::new(op_store))
                 .add_service(
-                    cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                    jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                        backend,
+                    ),
                 )
                 .serve_with_incoming(incoming),
         );
@@ -983,7 +989,7 @@ async fn export_git_reports_root_commit_bookmarks_in_skipped_bookmarks() {
     let mut stored_good = good_commit;
     stored_good.commit_id = good_cid.clone();
 
-    let initial_view = cc_common::op_store::View {
+    let initial_view = jj_server_common::op_store::View {
         head_ids: vec![good_cid.clone()],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::from([
@@ -1028,7 +1034,9 @@ async fn export_git_reports_root_commit_bookmarks_in_skipped_bookmarks() {
         tonic::transport::Server::builder()
             .add_service(OpStoreServiceServer::new(op_store))
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -1101,7 +1109,7 @@ async fn export_tree_recursive_rejects_oversized_read_file_stream() {
             .unwrap()
             .as_bytes()
             .to_vec();
-        let resp = cc_common::backend::ReadTreeResponse {
+        let resp = jj_server_common::backend::ReadTreeResponse {
             tree_id: tid.clone(),
             entries: vec![TreeEntry {
                 name: name.to_string(),
@@ -1155,7 +1163,9 @@ async fn export_tree_recursive_rejects_oversized_read_file_stream() {
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -1310,7 +1320,7 @@ async fn export_rejects_malformed_commit_structure_without_silent_fallbacks() {
 
     // End-to-end `GitExporter::run` with `empty_trees` must fail before creating dst.
     let op_store = MockOpStoreService {
-        initial_view: cc_common::op_store::View {
+        initial_view: jj_server_common::op_store::View {
             head_ids: vec![valid_oid.as_bytes().to_vec()],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::from([(
@@ -1340,7 +1350,9 @@ async fn export_rejects_malformed_commit_structure_without_silent_fallbacks() {
         tonic::transport::Server::builder()
             .add_service(OpStoreServiceServer::new(op_store))
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -1483,7 +1495,7 @@ async fn export_rejects_existing_repo_df_ref_conflict_before_fetching_objects() 
             read_file_calls: Arc::clone(&read_file_calls),
         };
         let op_store = MockOpStoreService {
-            initial_view: cc_common::op_store::View {
+            initial_view: jj_server_common::op_store::View {
                 head_ids: vec![commit.commit_id.clone()],
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: HashMap::from([(
@@ -1508,7 +1520,9 @@ async fn export_rejects_existing_repo_df_ref_conflict_before_fetching_objects() 
             tonic::transport::Server::builder()
                 .add_service(OpStoreServiceServer::new(op_store))
                 .add_service(
-                    cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                    jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                        backend,
+                    ),
                 )
                 .serve_with_incoming(incoming),
         );
@@ -1598,7 +1612,7 @@ async fn export_deduplicates_read_commit_for_working_copy_heads() {
         read_file_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     let op_store = MockOpStoreService {
-        initial_view: cc_common::op_store::View {
+        initial_view: jj_server_common::op_store::View {
             head_ids: vec![empty_wc.commit_id.clone(), described_wc.commit_id.clone()],
             wc_commit_ids: HashMap::from([
                 ("ws1".to_string(), empty_wc.commit_id.clone()),
@@ -1618,7 +1632,9 @@ async fn export_deduplicates_read_commit_for_working_copy_heads() {
         tonic::transport::Server::builder()
             .add_service(OpStoreServiceServer::new(op_store))
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -1742,7 +1758,7 @@ async fn export_validates_symlink_even_when_regular_file_shares_sha1() {
     let mut trees = HashMap::new();
     trees.insert(
         nul_tree_id.clone(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: nul_tree_id.clone(),
             entries: file_and_link_entries(nul_oid),
             next_page_token: String::new(),
@@ -1750,7 +1766,7 @@ async fn export_validates_symlink_even_when_regular_file_shares_sha1() {
     );
     trees.insert(
         missing_sym_tree_id.clone(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: missing_sym_tree_id.clone(),
             entries: file_and_link_entries(missing_sym_oid),
             next_page_token: String::new(),
@@ -1758,7 +1774,7 @@ async fn export_validates_symlink_even_when_regular_file_shares_sha1() {
     );
     trees.insert(
         shared_tree_id.clone(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: shared_tree_id.clone(),
             entries: vec![
                 TreeEntry {
@@ -1809,7 +1825,9 @@ async fn export_validates_symlink_even_when_regular_file_shares_sha1() {
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -1918,7 +1936,7 @@ async fn export_verifies_blob_symlink_and_tree_sha1_before_writing_odb() {
     let mut trees = HashMap::new();
     trees.insert(
         tid_bad_blob.clone(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: tid_bad_blob.clone(),
             entries: vec![TreeEntry {
                 name: "corrupt.bin".to_string(),
@@ -1936,7 +1954,7 @@ async fn export_verifies_blob_symlink_and_tree_sha1_before_writing_odb() {
     );
     trees.insert(
         tid_bad_sym.clone(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: tid_bad_sym.clone(),
             entries: vec![TreeEntry {
                 name: "corrupt.link".to_string(),
@@ -1951,7 +1969,7 @@ async fn export_verifies_blob_symlink_and_tree_sha1_before_writing_odb() {
     );
     trees.insert(
         expected_tree_oid.as_bytes().to_vec(),
-        MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: expected_tree_oid.as_bytes().to_vec(),
             entries: vec![TreeEntry {
                 name: "sub".to_string(),
@@ -1982,7 +2000,9 @@ async fn export_verifies_blob_symlink_and_tree_sha1_before_writing_odb() {
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -2288,7 +2308,7 @@ async fn export_preflights_non_raw_commits_before_init_and_tree_fetches() {
             read_file_calls: Arc::clone(&read_file_calls),
         };
         let op_store = MockOpStoreService {
-            initial_view: cc_common::op_store::View {
+            initial_view: jj_server_common::op_store::View {
                 head_ids: vec![cid.clone()],
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: HashMap::from([(
@@ -2312,7 +2332,9 @@ async fn export_preflights_non_raw_commits_before_init_and_tree_fetches() {
             tonic::transport::Server::builder()
                 .add_service(OpStoreServiceServer::new(op_store))
                 .add_service(
-                    cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                    jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                        backend,
+                    ),
                 )
                 .serve_with_incoming(incoming),
         );
@@ -2412,7 +2434,7 @@ async fn export_tree_recursive_handles_opaque_page_tokens_and_rejects_repeated_o
         MockTreeBehavior::TokenMap(HashMap::from([
             (
                 String::new(),
-                cc_common::backend::ReadTreeResponse {
+                jj_server_common::backend::ReadTreeResponse {
                     tree_id: opaque_tid.clone(),
                     entries: vec![file_entry("a.txt")],
                     next_page_token: "zzz".to_string(),
@@ -2420,7 +2442,7 @@ async fn export_tree_recursive_handles_opaque_page_tokens_and_rejects_repeated_o
             ),
             (
                 "zzz".to_string(),
-                cc_common::backend::ReadTreeResponse {
+                jj_server_common::backend::ReadTreeResponse {
                     tree_id: opaque_tid.clone(),
                     entries: vec![file_entry("b.txt")],
                     next_page_token: "aaa".to_string(),
@@ -2428,7 +2450,7 @@ async fn export_tree_recursive_handles_opaque_page_tokens_and_rejects_repeated_o
             ),
             (
                 "aaa".to_string(),
-                cc_common::backend::ReadTreeResponse {
+                jj_server_common::backend::ReadTreeResponse {
                     tree_id: opaque_tid.clone(),
                     entries: vec![file_entry("c.txt")],
                     next_page_token: String::new(),
@@ -2442,7 +2464,7 @@ async fn export_tree_recursive_handles_opaque_page_tokens_and_rejects_repeated_o
         MockTreeBehavior::TokenMap(HashMap::from([
             (
                 String::new(),
-                cc_common::backend::ReadTreeResponse {
+                jj_server_common::backend::ReadTreeResponse {
                     tree_id: repeat_tid.clone(),
                     entries: vec![file_entry("a.txt")],
                     next_page_token: "tok1".to_string(),
@@ -2450,7 +2472,7 @@ async fn export_tree_recursive_handles_opaque_page_tokens_and_rejects_repeated_o
             ),
             (
                 "tok1".to_string(),
-                cc_common::backend::ReadTreeResponse {
+                jj_server_common::backend::ReadTreeResponse {
                     tree_id: repeat_tid.clone(),
                     entries: vec![file_entry("b.txt")],
                     next_page_token: "tok1".to_string(),
@@ -2464,7 +2486,7 @@ async fn export_tree_recursive_handles_opaque_page_tokens_and_rejects_repeated_o
         MockTreeBehavior::TokenMap(HashMap::from([
             (
                 String::new(),
-                cc_common::backend::ReadTreeResponse {
+                jj_server_common::backend::ReadTreeResponse {
                     tree_id: cycle_tid.clone(),
                     entries: vec![file_entry("a.txt")],
                     next_page_token: "tok_b".to_string(),
@@ -2472,7 +2494,7 @@ async fn export_tree_recursive_handles_opaque_page_tokens_and_rejects_repeated_o
             ),
             (
                 "tok_b".to_string(),
-                cc_common::backend::ReadTreeResponse {
+                jj_server_common::backend::ReadTreeResponse {
                     tree_id: cycle_tid.clone(),
                     entries: vec![file_entry("b.txt")],
                     next_page_token: "tok_a".to_string(),
@@ -2480,7 +2502,7 @@ async fn export_tree_recursive_handles_opaque_page_tokens_and_rejects_repeated_o
             ),
             (
                 "tok_a".to_string(),
-                cc_common::backend::ReadTreeResponse {
+                jj_server_common::backend::ReadTreeResponse {
                     tree_id: cycle_tid.clone(),
                     entries: vec![file_entry("c.txt")],
                     next_page_token: "tok_b".to_string(),
@@ -2510,7 +2532,9 @@ async fn export_tree_recursive_handles_opaque_page_tokens_and_rejects_repeated_o
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -2594,7 +2618,7 @@ async fn export_tree_recursive_skips_existing_odb_blobs_but_validates_wrong_kind
         let tree_oid =
             gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Tree, &buf).unwrap();
         let tid = tree_oid.as_bytes().to_vec();
-        let resp = cc_common::backend::ReadTreeResponse {
+        let resp = jj_server_common::backend::ReadTreeResponse {
             tree_id: tid.clone(),
             entries: vec![TreeEntry {
                 name: name.to_string(),
@@ -2793,7 +2817,9 @@ async fn export_tree_recursive_skips_existing_odb_blobs_but_validates_wrong_kind
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -2922,7 +2948,7 @@ async fn export_tree_recursive_skips_existing_odb_blobs_but_validates_wrong_kind
 /// `reconcile_op_heads`.
 struct ReadOnlyOpStore {
     op_head_ids: Option<Vec<Vec<u8>>>,
-    initial_view: cc_common::op_store::View,
+    initial_view: jj_server_common::op_store::View,
     get_op_heads_calls: Arc<std::sync::atomic::AtomicUsize>,
     reconcile_op_heads_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -2935,8 +2961,8 @@ impl OpStoreService for ReadOnlyOpStore {
     ) -> Result<Response<ReadOperationResponse>, Status> {
         Ok(Response::new(ReadOperationResponse {
             operation: Some(Operation {
-                view_id: vec![1; cc_common::VIEW_ID_LENGTH],
-                parents: vec![cc_common::ROOT_OPERATION_ID_BYTES.to_vec()],
+                view_id: vec![1; jj_server_common::VIEW_ID_LENGTH],
+                parents: vec![jj_server_common::ROOT_OPERATION_ID_BYTES.to_vec()],
                 ..Default::default()
             }),
         }))
@@ -2963,7 +2989,7 @@ impl OpStoreService for ReadOnlyOpStore {
         _request: Request<ReadViewRequest>,
     ) -> Result<Response<ReadViewResponse>, Status> {
         Ok(Response::new(ReadViewResponse {
-            view_id: vec![1; cc_common::VIEW_ID_LENGTH],
+            view_id: vec![1; jj_server_common::VIEW_ID_LENGTH],
             view: Some(self.initial_view.clone()),
         }))
     }
@@ -3033,7 +3059,7 @@ async fn get_single_op_head_is_pure_read_only_across_empty_single_invalid_and_di
         let reconcile_calls = Arc::new(AtomicUsize::new(0));
         let store = ReadOnlyOpStore {
             op_head_ids: Some(op_head_ids),
-            initial_view: cc_common::op_store::View::default(),
+            initial_view: jj_server_common::op_store::View::default(),
             get_op_heads_calls: Arc::clone(&get_calls),
             reconcile_op_heads_calls: Arc::clone(&reconcile_calls),
         };
@@ -3057,14 +3083,14 @@ async fn get_single_op_head_is_pure_read_only_across_empty_single_invalid_and_di
         let head = get_single_op_head(&mut client, "repo-empty")
             .await
             .expect("0 heads should fall back to root operation ID");
-        assert_eq!(head, cc_common::ROOT_OPERATION_ID_BYTES);
+        assert_eq!(head, jj_server_common::ROOT_OPERATION_ID_BYTES);
         assert_eq!(get_calls.load(Ordering::SeqCst), 1);
         assert_eq!(reconcile_calls.load(Ordering::SeqCst), 0);
     }
 
     // 1 valid head -> returned directly, zero ReconcileOpHeads calls.
     {
-        let expected = vec![0xab; cc_common::OPERATION_ID_LENGTH];
+        let expected = vec![0xab; jj_server_common::OPERATION_ID_LENGTH];
         let (url, get_calls, reconcile_calls) = spawn_ro_op_store(vec![expected.clone()]).await;
         let mut client = connect_op_store_client(url).await.unwrap();
         let head = get_single_op_head(&mut client, "repo-single")
@@ -3077,7 +3103,7 @@ async fn get_single_op_head_is_pure_read_only_across_empty_single_invalid_and_di
 
     // Duplicate identical valid heads `[H, H]` -> deduplicated to `Ok(H)`.
     {
-        let expected = vec![0xef; cc_common::OPERATION_ID_LENGTH];
+        let expected = vec![0xef; jj_server_common::OPERATION_ID_LENGTH];
         let (url, get_calls, reconcile_calls) =
             spawn_ro_op_store(vec![expected.clone(), expected.clone()]).await;
         let mut client = connect_op_store_client(url).await.unwrap();
@@ -3095,7 +3121,10 @@ async fn get_single_op_head_is_pure_read_only_across_empty_single_invalid_and_di
         ("single bad_len", vec![vec![0xcd; 8]]),
         (
             "valid plus bad_len",
-            vec![vec![0xab; cc_common::OPERATION_ID_LENGTH], vec![0xcd; 8]],
+            vec![
+                vec![0xab; jj_server_common::OPERATION_ID_LENGTH],
+                vec![0xcd; 8],
+            ],
         ),
         ("duplicate bad_len", vec![vec![0xcd; 8], vec![0xcd; 8]]),
     ] {
@@ -3118,16 +3147,16 @@ async fn get_single_op_head_is_pure_read_only_across_empty_single_invalid_and_di
         (
             "two distinct heads",
             vec![
-                vec![0x11; cc_common::OPERATION_ID_LENGTH],
-                vec![0x22; cc_common::OPERATION_ID_LENGTH],
+                vec![0x11; jj_server_common::OPERATION_ID_LENGTH],
+                vec![0x22; jj_server_common::OPERATION_ID_LENGTH],
             ],
         ),
         (
             "duplicated plus distinct head [H1, H1, H2]",
             vec![
-                vec![0x11; cc_common::OPERATION_ID_LENGTH],
-                vec![0x11; cc_common::OPERATION_ID_LENGTH],
-                vec![0x22; cc_common::OPERATION_ID_LENGTH],
+                vec![0x11; jj_server_common::OPERATION_ID_LENGTH],
+                vec![0x11; jj_server_common::OPERATION_ID_LENGTH],
+                vec![0x22; jj_server_common::OPERATION_ID_LENGTH],
             ],
         ),
     ] {
@@ -3142,7 +3171,7 @@ async fn get_single_op_head_is_pure_read_only_across_empty_single_invalid_and_di
                 && msg.contains("2 divergent operation heads")
                 && msg.contains("write credentials")
                 && msg.contains("jj op log")
-                && msg.contains("jj cc export-git"),
+                && msg.contains("jj server export-git"),
             "{label}: unexpected divergent-heads error: {msg}"
         );
         assert_eq!(get_calls.load(Ordering::SeqCst), 1);
@@ -3268,8 +3297,8 @@ async fn resolve_single_op_head_validates_and_deduplicates_current_and_fallback_
         (url, get_calls)
     };
 
-    let h1 = vec![0x31; cc_common::OPERATION_ID_LENGTH];
-    let h2 = vec![0x32; cc_common::OPERATION_ID_LENGTH];
+    let h1 = vec![0x31; jj_server_common::OPERATION_ID_LENGTH];
+    let h2 = vec![0x32; jj_server_common::OPERATION_ID_LENGTH];
     let bad = vec![0xde; 8];
 
     for (mode, reconcile_unimplemented) in [
@@ -3362,7 +3391,7 @@ async fn export_git_succeeds_when_reconcile_op_heads_is_permission_denied_and_re
     let mut stored_commit = commit;
     stored_commit.commit_id = commit_id.clone();
 
-    let initial_view = cc_common::op_store::View {
+    let initial_view = jj_server_common::op_store::View {
         head_ids: vec![commit_id.clone()],
         wc_commit_ids: HashMap::new(),
         local_bookmarks: HashMap::from([(
@@ -3377,7 +3406,7 @@ async fn export_git_succeeds_when_reconcile_op_heads_is_permission_denied_and_re
         remote_bookmarks: HashMap::new(),
     };
 
-    let spawn_server = |op_head_ids: Vec<Vec<u8>>, view: cc_common::op_store::View| {
+    let spawn_server = |op_head_ids: Vec<Vec<u8>>, view: jj_server_common::op_store::View| {
         let commits = HashMap::from([(commit_id.clone(), stored_commit.clone())]);
         async move {
             let get_calls = Arc::new(AtomicUsize::new(0));
@@ -3402,7 +3431,7 @@ async fn export_git_succeeds_when_reconcile_op_heads_is_permission_denied_and_re
                 tonic::transport::Server::builder()
                     .add_service(OpStoreServiceServer::new(op_store))
                     .add_service(
-                        cc_common::backend::backend_service_server::BackendServiceServer::new(
+                        jj_server_common::backend::backend_service_server::BackendServiceServer::new(
                             backend,
                         ),
                     )
@@ -3416,7 +3445,7 @@ async fn export_git_succeeds_when_reconcile_op_heads_is_permission_denied_and_re
     // and `ReconcileOpHeads` is called 0 times.
     {
         let (url, get_calls, reconcile_calls) = spawn_server(
-            vec![vec![0x02; cc_common::OPERATION_ID_LENGTH]],
+            vec![vec![0x02; jj_server_common::OPERATION_ID_LENGTH]],
             initial_view.clone(),
         )
         .await;
@@ -3453,8 +3482,8 @@ async fn export_git_succeeds_when_reconcile_op_heads_is_permission_denied_and_re
     {
         let (url, get_calls, reconcile_calls) = spawn_server(
             vec![
-                vec![0x10; cc_common::OPERATION_ID_LENGTH],
-                vec![0x20; cc_common::OPERATION_ID_LENGTH],
+                vec![0x10; jj_server_common::OPERATION_ID_LENGTH],
+                vec![0x20; jj_server_common::OPERATION_ID_LENGTH],
             ],
             initial_view,
         )
@@ -3477,7 +3506,7 @@ async fn export_git_succeeds_when_reconcile_op_heads_is_permission_denied_and_re
                 && msg.contains("2 divergent operation heads")
                 && msg.contains("write credentials")
                 && msg.contains("jj op log")
-                && msg.contains("jj cc export-git"),
+                && msg.contains("jj server export-git"),
             "unexpected divergent-heads export error: {msg}"
         );
         assert_eq!(get_calls.load(Ordering::SeqCst), 1);
@@ -3502,22 +3531,23 @@ async fn export_git_propagates_not_found_without_reconciling_registering_or_crea
     }
 
     #[tonic::async_trait]
-    impl cc_common::backend::backend_service_server::BackendService for RegisterTrackingBackend {
+    impl jj_server_common::backend::backend_service_server::BackendService for RegisterTrackingBackend {
         type ReadFileStream = futures::stream::Iter<
-            std::vec::IntoIter<Result<cc_common::backend::ReadFileResponse, Status>>,
+            std::vec::IntoIter<Result<jj_server_common::backend::ReadFileResponse, Status>>,
         >;
 
         async fn register_project(
             &self,
-            _request: Request<cc_common::backend::RegisterProjectRequest>,
-        ) -> Result<Response<cc_common::backend::RegisterProjectResponse>, Status> {
+            _request: Request<jj_server_common::backend::RegisterProjectRequest>,
+        ) -> Result<Response<jj_server_common::backend::RegisterProjectResponse>, Status> {
             Err(Status::unimplemented("register_project"))
         }
 
         async fn register_repository(
             &self,
             _request: Request<RegisterRepositoryRequest>,
-        ) -> Result<Response<cc_common::backend::RegisterRepositoryResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::RegisterRepositoryResponse>, Status>
+        {
             self.register_repository_calls
                 .fetch_add(1, Ordering::SeqCst);
             Err(Status::permission_denied(
@@ -3527,57 +3557,59 @@ async fn export_git_propagates_not_found_without_reconciling_registering_or_crea
 
         async fn delete_repository(
             &self,
-            _request: Request<cc_common::backend::DeleteRepositoryRequest>,
-        ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+            _request: Request<jj_server_common::backend::DeleteRepositoryRequest>,
+        ) -> Result<Response<jj_server_common::backend::DeleteRepositoryResponse>, Status> {
             Err(Status::unimplemented("delete_repository"))
         }
 
         async fn read_commit(
             &self,
             _request: Request<ReadCommitRequest>,
-        ) -> Result<Response<cc_common::backend::ReadCommitResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::ReadCommitResponse>, Status> {
             Err(Status::unimplemented("read_commit"))
         }
 
         async fn write_commit(
             &self,
             _request: Request<WriteCommitRequest>,
-        ) -> Result<Response<cc_common::backend::WriteCommitResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::WriteCommitResponse>, Status> {
             Err(Status::unimplemented("write_commit"))
         }
 
         async fn list_commits(
             &self,
-            _request: Request<cc_common::backend::ListCommitsRequest>,
-        ) -> Result<Response<cc_common::backend::ListCommitsResponse>, Status> {
+            _request: Request<jj_server_common::backend::ListCommitsRequest>,
+        ) -> Result<Response<jj_server_common::backend::ListCommitsResponse>, Status> {
             Err(Status::unimplemented("list_commits"))
         }
 
         async fn resolve_commit_prefix(
             &self,
-            _request: Request<cc_common::backend::ResolveCommitPrefixRequest>,
-        ) -> Result<Response<cc_common::backend::ResolveCommitPrefixResponse>, Status> {
+            _request: Request<jj_server_common::backend::ResolveCommitPrefixRequest>,
+        ) -> Result<Response<jj_server_common::backend::ResolveCommitPrefixResponse>, Status>
+        {
             Err(Status::unimplemented("resolve_commit_prefix"))
         }
 
         async fn resolve_change_prefix(
             &self,
-            _request: Request<cc_common::backend::ResolveChangePrefixRequest>,
-        ) -> Result<Response<cc_common::backend::ResolveChangePrefixResponse>, Status> {
+            _request: Request<jj_server_common::backend::ResolveChangePrefixRequest>,
+        ) -> Result<Response<jj_server_common::backend::ResolveChangePrefixResponse>, Status>
+        {
             Err(Status::unimplemented("resolve_change_prefix"))
         }
 
         async fn read_tree(
             &self,
             _request: Request<ReadTreeRequest>,
-        ) -> Result<Response<cc_common::backend::ReadTreeResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::ReadTreeResponse>, Status> {
             Err(Status::unimplemented("read_tree"))
         }
 
         async fn write_tree(
             &self,
             _request: Request<WriteTreeRequest>,
-        ) -> Result<Response<cc_common::backend::WriteTreeResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::WriteTreeResponse>, Status> {
             Err(Status::unimplemented("write_tree"))
         }
 
@@ -3591,28 +3623,28 @@ async fn export_git_propagates_not_found_without_reconciling_registering_or_crea
         async fn write_file(
             &self,
             _request: Request<WriteFileRequest>,
-        ) -> Result<Response<cc_common::backend::WriteFileResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::WriteFileResponse>, Status> {
             Err(Status::unimplemented("write_file"))
         }
 
         async fn write_file_stream(
             &self,
             _request: Request<tonic::Streaming<WriteFileChunk>>,
-        ) -> Result<Response<cc_common::backend::WriteFileResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::WriteFileResponse>, Status> {
             Err(Status::unimplemented("write_file_stream"))
         }
 
         async fn read_symlink(
             &self,
             _request: Request<ReadSymlinkRequest>,
-        ) -> Result<Response<cc_common::backend::ReadSymlinkResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::ReadSymlinkResponse>, Status> {
             Err(Status::unimplemented("read_symlink"))
         }
 
         async fn write_symlink(
             &self,
             _request: Request<WriteSymlinkRequest>,
-        ) -> Result<Response<cc_common::backend::WriteSymlinkResponse>, Status> {
+        ) -> Result<Response<jj_server_common::backend::WriteSymlinkResponse>, Status> {
             Err(Status::unimplemented("write_symlink"))
         }
     }
@@ -3623,7 +3655,7 @@ async fn export_git_propagates_not_found_without_reconciling_registering_or_crea
 
     let op_store = ReadOnlyOpStore {
         op_head_ids: None,
-        initial_view: cc_common::op_store::View::default(),
+        initial_view: jj_server_common::op_store::View::default(),
         get_op_heads_calls: Arc::clone(&get_calls),
         reconcile_op_heads_calls: Arc::clone(&reconcile_calls),
     };
@@ -3640,7 +3672,9 @@ async fn export_git_propagates_not_found_without_reconciling_registering_or_crea
         tonic::transport::Server::builder()
             .add_service(OpStoreServiceServer::new(op_store))
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -3766,7 +3800,7 @@ async fn export_selects_deterministic_fallback_main_and_reports_unbookmarked_hea
     .enumerate()
     {
         let op_store = MockOpStoreService {
-            initial_view: cc_common::op_store::View {
+            initial_view: jj_server_common::op_store::View {
                 head_ids: head_order,
                 wc_commit_ids: HashMap::new(),
                 local_bookmarks: HashMap::new(),
@@ -3788,7 +3822,9 @@ async fn export_selects_deterministic_fallback_main_and_reports_unbookmarked_hea
             tonic::transport::Server::builder()
                 .add_service(OpStoreServiceServer::new(op_store))
                 .add_service(
-                    cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                    jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                        backend,
+                    ),
                 )
                 .serve_with_incoming(incoming),
         );
@@ -3821,7 +3857,7 @@ async fn export_selects_deterministic_fallback_main_and_reports_unbookmarked_hea
 
     // Case 3: Local bookmark + extra unbookmarked visible head + present & absent remote bookmarks.
     let op_store = MockOpStoreService {
-        initial_view: cc_common::op_store::View {
+        initial_view: jj_server_common::op_store::View {
             head_ids: vec![older_cid.clone(), newer_cid.clone()],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::from([(
@@ -3836,7 +3872,7 @@ async fn export_selects_deterministic_fallback_main_and_reports_unbookmarked_hea
             remote_bookmarks: HashMap::from([
                 (
                     "feature@origin".to_string(),
-                    cc_common::op_store::RemoteRef {
+                    jj_server_common::op_store::RemoteRef {
                         target: Some(RefTarget {
                             removes: Vec::new(),
                             adds: vec![RefTargetTerm {
@@ -3848,7 +3884,7 @@ async fn export_selects_deterministic_fallback_main_and_reports_unbookmarked_hea
                 ),
                 (
                     "deleted@origin".to_string(),
-                    cc_common::op_store::RemoteRef {
+                    jj_server_common::op_store::RemoteRef {
                         target: Some(RefTarget::default()),
                         is_tracked: true,
                     },
@@ -3871,7 +3907,9 @@ async fn export_selects_deterministic_fallback_main_and_reports_unbookmarked_hea
         tonic::transport::Server::builder()
             .add_service(OpStoreServiceServer::new(op_store))
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -3935,7 +3973,7 @@ async fn export_preflights_non_fast_forward_before_fetching_trees_or_writing_obj
                 .unwrap();
         let entry = TreeEntry {
             name: filename.to_string(),
-            value: Some(cc_common::backend::TreeValue {
+            value: Some(jj_server_common::backend::TreeValue {
                 value: Some(tree_value::Value::File(File {
                     id: blob_oid.as_bytes().to_vec(),
                     executable: false,
@@ -3983,7 +4021,7 @@ async fn export_preflights_non_fast_forward_before_fetching_trees_or_writing_obj
     // Build commit graph:
     //   c1 (root) -> c2 (incoming main, with new tree/blob not in local repo)
     //   c1 -> c_side -> c_merge(parents: c2, c_side) (multi-parent fast-forward target)
-    //   c1 -> c_local (diverged local-only commit, absent from Commit Cloud)
+    //   c1 -> c_local (diverged local-only commit, absent from JJ Server)
     let (b1_oid, b1_bytes, t1_oid, t1_buf, t1_entries) = make_blob_and_tree("a.txt", b"v1\n");
     let (b2_oid, b2_bytes, t2_oid, _t2_buf, t2_entries) = make_blob_and_tree("a.txt", b"v2\n");
     let (bs_oid, bs_bytes, ts_oid, ts_buf, ts_entries) = make_blob_and_tree("side.txt", b"side\n");
@@ -4010,7 +4048,7 @@ async fn export_preflights_non_fast_forward_before_fetching_trees_or_writing_obj
     let trees = HashMap::from([
         (
             t1_oid.as_bytes().to_vec(),
-            MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+            MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
                 tree_id: t1_oid.as_bytes().to_vec(),
                 entries: t1_entries,
                 next_page_token: String::new(),
@@ -4018,7 +4056,7 @@ async fn export_preflights_non_fast_forward_before_fetching_trees_or_writing_obj
         ),
         (
             t2_oid.as_bytes().to_vec(),
-            MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+            MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
                 tree_id: t2_oid.as_bytes().to_vec(),
                 entries: t2_entries,
                 next_page_token: String::new(),
@@ -4026,7 +4064,7 @@ async fn export_preflights_non_fast_forward_before_fetching_trees_or_writing_obj
         ),
         (
             ts_oid.as_bytes().to_vec(),
-            MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+            MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
                 tree_id: ts_oid.as_bytes().to_vec(),
                 entries: ts_entries,
                 next_page_token: String::new(),
@@ -4075,7 +4113,7 @@ async fn export_preflights_non_fast_forward_before_fetching_trees_or_writing_obj
                 })
                 .collect();
             let op_store = MockOpStoreService {
-                initial_view: cc_common::op_store::View {
+                initial_view: jj_server_common::op_store::View {
                     head_ids,
                     wc_commit_ids: HashMap::new(),
                     local_bookmarks,
@@ -4092,7 +4130,7 @@ async fn export_preflights_non_fast_forward_before_fetching_trees_or_writing_obj
                 tonic::transport::Server::builder()
                     .add_service(OpStoreServiceServer::new(op_store))
                     .add_service(
-                        cc_common::backend::backend_service_server::BackendServiceServer::new(
+                        jj_server_common::backend::backend_service_server::BackendServiceServer::new(
                             backend,
                         ),
                     )
@@ -4374,7 +4412,7 @@ async fn export_preflights_non_fast_forward_before_fetching_trees_or_writing_obj
 
 #[tokio::test]
 async fn export_rechecks_checked_out_branch_conflict_before_writing_refs() {
-    use cc_common::backend::{
+    use jj_server_common::backend::{
         ReadCommitResponse, ReadFileResponse, ReadSymlinkResponse, ReadTreeResponse,
         RegisterProjectRequest, RegisterProjectResponse, RegisterRepositoryResponse,
         WriteCommitResponse, WriteFileResponse, WriteSymlinkResponse, WriteTreeResponse,
@@ -4389,7 +4427,9 @@ async fn export_rechecks_checked_out_branch_conflict_before_writing_refs() {
     }
 
     #[tonic::async_trait]
-    impl cc_common::backend::backend_service_server::BackendService for CheckoutDuringDownloadBackend {
+    impl jj_server_common::backend::backend_service_server::BackendService
+        for CheckoutDuringDownloadBackend
+    {
         type ReadFileStream =
             futures::stream::Iter<std::vec::IntoIter<Result<ReadFileResponse, Status>>>;
 
@@ -4409,8 +4449,8 @@ async fn export_rechecks_checked_out_branch_conflict_before_writing_refs() {
 
         async fn delete_repository(
             &self,
-            _request: Request<cc_common::backend::DeleteRepositoryRequest>,
-        ) -> Result<Response<cc_common::backend::DeleteRepositoryResponse>, Status> {
+            _request: Request<jj_server_common::backend::DeleteRepositoryRequest>,
+        ) -> Result<Response<jj_server_common::backend::DeleteRepositoryResponse>, Status> {
             Err(Status::unimplemented("delete_repository"))
         }
 
@@ -4438,22 +4478,24 @@ async fn export_rechecks_checked_out_branch_conflict_before_writing_refs() {
 
         async fn list_commits(
             &self,
-            _request: Request<cc_common::backend::ListCommitsRequest>,
-        ) -> Result<Response<cc_common::backend::ListCommitsResponse>, Status> {
+            _request: Request<jj_server_common::backend::ListCommitsRequest>,
+        ) -> Result<Response<jj_server_common::backend::ListCommitsResponse>, Status> {
             Err(Status::unimplemented("list_commits"))
         }
 
         async fn resolve_commit_prefix(
             &self,
-            _request: Request<cc_common::backend::ResolveCommitPrefixRequest>,
-        ) -> Result<Response<cc_common::backend::ResolveCommitPrefixResponse>, Status> {
+            _request: Request<jj_server_common::backend::ResolveCommitPrefixRequest>,
+        ) -> Result<Response<jj_server_common::backend::ResolveCommitPrefixResponse>, Status>
+        {
             Err(Status::unimplemented("resolve_commit_prefix"))
         }
 
         async fn resolve_change_prefix(
             &self,
-            _request: Request<cc_common::backend::ResolveChangePrefixRequest>,
-        ) -> Result<Response<cc_common::backend::ResolveChangePrefixResponse>, Status> {
+            _request: Request<jj_server_common::backend::ResolveChangePrefixRequest>,
+        ) -> Result<Response<jj_server_common::backend::ResolveChangePrefixResponse>, Status>
+        {
             Err(Status::unimplemented("resolve_change_prefix"))
         }
 
@@ -4645,7 +4687,7 @@ async fn export_rechecks_checked_out_branch_conflict_before_writing_refs() {
         triggered: Arc::clone(&triggered),
     };
     let op_store = MockOpStoreService {
-        initial_view: cc_common::op_store::View {
+        initial_view: jj_server_common::op_store::View {
             head_ids: vec![c2_oid.as_bytes().to_vec()],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::from([(
@@ -4671,7 +4713,9 @@ async fn export_rechecks_checked_out_branch_conflict_before_writing_refs() {
         tonic::transport::Server::builder()
             .add_service(OpStoreServiceServer::new(op_store))
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -4742,7 +4786,7 @@ async fn export_skips_existing_commits_trees_and_blobs_on_incremental_export() {
                 value: Some(TreeValue { value: Some(val) }),
             })
             .collect();
-        let behavior = MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+        let behavior = MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
             tree_id: tree_oid.as_bytes().to_vec(),
             entries: proto_entries,
             next_page_token: String::new(),
@@ -4909,7 +4953,7 @@ async fn export_skips_existing_commits_trees_and_blobs_on_incremental_export() {
                 })
                 .collect();
             let op_store = MockOpStoreService {
-                initial_view: cc_common::op_store::View {
+                initial_view: jj_server_common::op_store::View {
                     head_ids,
                     wc_commit_ids: HashMap::new(),
                     local_bookmarks,
@@ -4926,7 +4970,7 @@ async fn export_skips_existing_commits_trees_and_blobs_on_incremental_export() {
                 tonic::transport::Server::builder()
                     .add_service(OpStoreServiceServer::new(op_store))
                     .add_service(
-                        cc_common::backend::backend_service_server::BackendServiceServer::new(
+                        jj_server_common::backend::backend_service_server::BackendServiceServer::new(
                             backend,
                         ),
                     )
@@ -5283,7 +5327,7 @@ async fn export_disables_commit_or_tree_skip_for_promisor_shallow_and_alternates
         let trees = HashMap::from([
             (
                 t0_oid.as_bytes().to_vec(),
-                MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+                MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
                     tree_id: t0_oid.as_bytes().to_vec(),
                     entries: t0_entries.clone(),
                     next_page_token: String::new(),
@@ -5291,7 +5335,7 @@ async fn export_disables_commit_or_tree_skip_for_promisor_shallow_and_alternates
             ),
             (
                 t1_oid.as_bytes().to_vec(),
-                MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+                MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
                     tree_id: t1_oid.as_bytes().to_vec(),
                     entries: t1_entries.clone(),
                     next_page_token: String::new(),
@@ -5317,7 +5361,7 @@ async fn export_disables_commit_or_tree_skip_for_promisor_shallow_and_alternates
                 read_file_calls: Arc::clone(&read_file_calls),
             };
             let op_store = MockOpStoreService {
-                initial_view: cc_common::op_store::View {
+                initial_view: jj_server_common::op_store::View {
                     head_ids: vec![c1_oid.as_bytes().to_vec()],
                     wc_commit_ids: HashMap::new(),
                     local_bookmarks: HashMap::from([(
@@ -5342,7 +5386,7 @@ async fn export_disables_commit_or_tree_skip_for_promisor_shallow_and_alternates
                 tonic::transport::Server::builder()
                     .add_service(OpStoreServiceServer::new(op_store))
                     .add_service(
-                        cc_common::backend::backend_service_server::BackendServiceServer::new(
+                        jj_server_common::backend::backend_service_server::BackendServiceServer::new(
                             backend,
                         ),
                     )
@@ -5665,7 +5709,7 @@ async fn export_heals_existing_local_commit_missing_jj_trees() {
         trees: HashMap::from([
             (
                 t1_oid.as_bytes().to_vec(),
-                MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+                MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
                     tree_id: t1_oid.as_bytes().to_vec(),
                     entries: vec![TreeEntry {
                         name: "a.txt".to_string(),
@@ -5683,7 +5727,7 @@ async fn export_heals_existing_local_commit_missing_jj_trees() {
             ),
             (
                 t2_oid.as_bytes().to_vec(),
-                MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+                MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
                     tree_id: t2_oid.as_bytes().to_vec(),
                     entries: vec![TreeEntry {
                         name: "a.txt".to_string(),
@@ -5711,7 +5755,7 @@ async fn export_heals_existing_local_commit_missing_jj_trees() {
         read_file_calls: Arc::clone(&read_file_calls),
     };
     let op_store = MockOpStoreService {
-        initial_view: cc_common::op_store::View {
+        initial_view: jj_server_common::op_store::View {
             head_ids: vec![c_conf_oid.as_bytes().to_vec()],
             wc_commit_ids: HashMap::new(),
             local_bookmarks: HashMap::from([(
@@ -5736,7 +5780,9 @@ async fn export_heals_existing_local_commit_missing_jj_trees() {
         tonic::transport::Server::builder()
             .add_service(OpStoreServiceServer::new(op_store))
             .add_service(
-                cc_common::backend::backend_service_server::BackendServiceServer::new(backend),
+                jj_server_common::backend::backend_service_server::BackendServiceServer::new(
+                    backend,
+                ),
             )
             .serve_with_incoming(incoming),
     );
@@ -5916,7 +5962,7 @@ async fn export_prunes_healed_local_ancestor_from_leaf_heads() {
         let trees = HashMap::from([
             (
                 t1_oid.as_bytes().to_vec(),
-                MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+                MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
                     tree_id: t1_oid.as_bytes().to_vec(),
                     entries: vec![TreeEntry {
                         name: "a.txt".to_string(),
@@ -5934,7 +5980,7 @@ async fn export_prunes_healed_local_ancestor_from_leaf_heads() {
             ),
             (
                 t2_oid.as_bytes().to_vec(),
-                MockTreeBehavior::Pages(vec![cc_common::backend::ReadTreeResponse {
+                MockTreeBehavior::Pages(vec![jj_server_common::backend::ReadTreeResponse {
                     tree_id: t2_oid.as_bytes().to_vec(),
                     entries: vec![TreeEntry {
                         name: "a.txt".to_string(),
@@ -5967,7 +6013,7 @@ async fn export_prunes_healed_local_ancestor_from_leaf_heads() {
                 read_file_calls: Arc::new(AtomicUsize::new(0)),
             };
             let op_store = MockOpStoreService {
-                initial_view: cc_common::op_store::View {
+                initial_view: jj_server_common::op_store::View {
                     head_ids: vec![a_oid.as_bytes().to_vec(), b_oid.as_bytes().to_vec()],
                     wc_commit_ids: HashMap::new(),
                     local_bookmarks,
@@ -5984,7 +6030,7 @@ async fn export_prunes_healed_local_ancestor_from_leaf_heads() {
                 tonic::transport::Server::builder()
                     .add_service(OpStoreServiceServer::new(op_store))
                     .add_service(
-                        cc_common::backend::backend_service_server::BackendServiceServer::new(
+                        jj_server_common::backend::backend_service_server::BackendServiceServer::new(
                             backend,
                         ),
                     )
@@ -6052,7 +6098,7 @@ async fn export_prunes_healed_local_ancestor_from_leaf_heads() {
 }
 
 #[test]
-fn serialize_proto_commit_to_git_matches_cc_backend_canonical_bytes() {
+fn serialize_proto_commit_to_git_matches_jj_server_backend_canonical_bytes() {
     let commit = Commit {
         commit_id: Vec::new(),
         change_id: vec![0x3a; CHANGE_ID_LENGTH],
@@ -6080,7 +6126,7 @@ fn serialize_proto_commit_to_git_matches_cc_backend_canonical_bytes() {
                 tz_offset: 330,
             }),
         }),
-        secure_sig: Some(cc_common::backend::SecureSig {
+        secure_sig: Some(jj_server_common::backend::SecureSig {
             data: Vec::new(),
             sig: b"-----BEGIN SSH SIGNATURE-----\nfake\n-----END SSH SIGNATURE-----\n".to_vec(),
         }),
@@ -6090,7 +6136,7 @@ fn serialize_proto_commit_to_git_matches_cc_backend_canonical_bytes() {
     let sig_bytes = commit.secure_sig.as_ref().map(|s| s.sig.as_slice());
     let via_bridge = serialize_proto_commit_to_git(&commit, true).unwrap();
     let via_codec =
-        crate::cc_backend::codec::canonical_git_commit_bytes(&commit, sig_bytes, true).unwrap();
+        crate::backend::codec::canonical_git_commit_bytes(&commit, sig_bytes, true).unwrap();
     assert_eq!(via_bridge, via_codec);
 
     let without_change_id = serialize_proto_commit_to_git(&commit, false).unwrap();

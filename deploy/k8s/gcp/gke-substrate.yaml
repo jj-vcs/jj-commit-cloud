@@ -12,16 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# GKE Agent Substrate manifest for jj-cc-server backed by native Cloud Spanner + Cloud Storage.
+# GKE Agent Substrate manifest for jj-server backed by native Cloud Spanner + Cloud Storage.
 # Runs 4 stateless replicas with Workload Identity, OIDC Actor JWT + Kubernetes TokenReview auth,
 # 16 KiB inline blob threshold, 2 GiB in-memory LRU blob cache, and /healthz /statz /metrics on
 # port 50052.
 #
 # Prerequisites:
-#   1. Grant jj-cc-server-ksa TokenReview permissions in your target namespace:
-#        kubectl create clusterrolebinding jj-cc-server-auth-delegator \
+#   1. Grant jj-server-ksa TokenReview permissions in your target namespace:
+#        kubectl create clusterrolebinding jj-server-auth-delegator \
 #          --clusterrole=system:auth-delegator \
-#          --serviceaccount=default:jj-cc-server-ksa
+#          --serviceaccount=default:jj-server-ksa
 #   2. Create the ConfigMap holding the internal OIDC IDP PEM CA bundle:
 #        kubectl create configmap substrate-idp-ca --from-file=ca.crt=./idp-ca.crt
 #   3. Substitute template placeholders and apply:
@@ -32,41 +32,41 @@
 #          -e "s|__GCS_BUCKET__|${GCS_BUCKET}|g" \
 #          -e "s|__GCS_PEER_BUCKETS__|${GCS_PEER_BUCKETS:-}|g" \
 #          -e "s|__OIDC_ISSUER__|${OIDC_ISSUER:-https://idp.ate-system.svc}|g" \
-#          -e "s|__OIDC_AUDIENCE__|${OIDC_AUDIENCE:-cloud-jj}|g" \
+#          -e "s|__OIDC_AUDIENCE__|${OIDC_AUDIENCE:-jj-server}|g" \
 #          deploy/k8s/gcp/gke-substrate.yaml | kubectl apply -f -
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: jj-cc-server-ksa
+  name: jj-server-ksa
   annotations:
     iam.gke.io/gcp-service-account: "__GCP_SERVICE_ACCOUNT__"
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: jj-cc-server
+  name: jj-server
   labels:
-    app: jj-cc-server
+    app: jj-server
     profile: substrate-spanner
 spec:
   replicas: 4
   selector:
     matchLabels:
-      app: jj-cc-server
+      app: jj-server
   template:
     metadata:
       labels:
-        app: jj-cc-server
+        app: jj-server
         profile: substrate-spanner
     spec:
-      serviceAccountName: jj-cc-server-ksa
+      serviceAccountName: jj-server-ksa
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
       containers:
-        - name: jj-cc-server
+        - name: jj-server
           image: "__IMAGE_URI__"
           securityContext:
             runAsNonRoot: true
@@ -101,25 +101,25 @@ spec:
               value: "/tmp"
             - name: STREAM_SPILL_BUDGET_MB
               value: "1536"
-            - name: JJ_CC_AUTH_OIDC_ISSUER
+            - name: JJ_SERVER_AUTH_OIDC_ISSUER
               value: "__OIDC_ISSUER__"
-            - name: JJ_CC_AUTH_OIDC_AUDIENCE
+            - name: JJ_SERVER_AUTH_OIDC_AUDIENCE
               value: "__OIDC_AUDIENCE__"
-            - name: JJ_CC_AUTH_OIDC_CA_CERT
-              value: "/etc/jj-cc/oidc-ca/ca.crt"
-            - name: JJ_CC_AUTH_ENFORCE_ACTOR_REPO_SUFFIX
+            - name: JJ_SERVER_AUTH_OIDC_CA_CERT
+              value: "/etc/jj-server/oidc-ca/ca.crt"
+            - name: JJ_SERVER_AUTH_ENFORCE_ACTOR_REPO_SUFFIX
               value: "true"
-            - name: JJ_CC_AUTH_K8S_TOKENREVIEW_URL
+            - name: JJ_SERVER_AUTH_K8S_TOKENREVIEW_URL
               value: "https://kubernetes.default.svc"
-            - name: JJ_CC_AUTH_K8S_TOKENREVIEW_AUD
+            - name: JJ_SERVER_AUTH_K8S_TOKENREVIEW_AUD
               value: "__OIDC_AUDIENCE__"
-            - name: JJ_CC_AUTH_K8S_CA_CERT
+            - name: JJ_SERVER_AUTH_K8S_CA_CERT
               value: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
-            - name: JJ_CC_AUTH_K8S_SA_TOKEN_FILE
+            - name: JJ_SERVER_AUTH_K8S_SA_TOKEN_FILE
               value: "/var/run/secrets/kubernetes.io/serviceaccount/token"
           volumeMounts:
             - name: oidc-ca
-              mountPath: /etc/jj-cc/oidc-ca
+              mountPath: /etc/jj-server/oidc-ca
               readOnly: true
             - name: tmp
               mountPath: /tmp
@@ -160,11 +160,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: jj-cc-server
+  name: jj-server
 spec:
   type: ClusterIP
   selector:
-    app: jj-cc-server
+    app: jj-server
   ports:
     - name: grpc
       port: 50051

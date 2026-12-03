@@ -22,7 +22,7 @@
 
 use std::collections::HashSet;
 
-use cc_common::op_store::{Operation, View};
+use jj_server_common::op_store::{Operation, View};
 use prost::Message as _;
 use tokio_postgres::Transaction;
 use tokio_postgres::error::SqlState;
@@ -111,7 +111,7 @@ impl PostgresMetadataStore {
         let expected_project_id = expected_project_id.to_string();
         let op_id = op_id.to_vec();
         let required_view_id = (require_dependencies_exist
-            && op.view_id.as_slice() != cc_common::ROOT_VIEW_ID_BYTES)
+            && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES)
             .then(|| op.view_id.clone());
         let required_parents = if require_dependencies_exist {
             crate::store::collect_non_root_op_parents(op)
@@ -438,7 +438,7 @@ impl PostgresMetadataStore {
         let old_ids = old_ids.to_vec();
         let external_view_id = (require_dependencies_exist
             && op.view_id.as_slice() != view_id.as_slice()
-            && op.view_id.as_slice() != cc_common::ROOT_VIEW_ID_BYTES)
+            && op.view_id.as_slice() != jj_server_common::ROOT_VIEW_ID_BYTES)
             .then(|| op.view_id.clone());
         let required_parents = if require_dependencies_exist {
             crate::store::collect_non_root_op_parents(op)

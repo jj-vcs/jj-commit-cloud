@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Binary discovery, detached process spawning, cross-process spawn locking, OS
-//! PID verification, and safe termination for jj-cc-daemon.
+//! PID verification, and safe termination for jj-server-daemon.
 //!
 //! # Authority and Crash-Safety Ordering
 //! Cross-process auto-spawn serializes on an advisory file lock at
@@ -23,7 +23,7 @@
 //!
 //! # Cross-Process and RPC Boundaries
 //! Spawned daemons run in an independent process group on Unix with stdout and
-//! stderr appended to `0600` `<state_dir>/daemon.log` and `JJ_CC_AUTH_TOKEN`
+//! stderr appended to `0600` `<state_dir>/daemon.log` and `JJ_SERVER_CLIENT_AUTH_TOKEN`
 //! cleared from the child environment. Termination checks OS process identity
 //! (or Unix `SO_PEERCRED` peer verification) before signaling a PID.
 
@@ -39,7 +39,7 @@ use super::{DaemonRuntimeInfo, ensure_private_state_dir};
 const DAEMON_SPAWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn locate_daemon_binary() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("JJ_CC_DAEMON_BIN")
+    if let Ok(explicit) = std::env::var("JJ_SERVER_DAEMON_BIN")
         && !explicit.trim().is_empty()
     {
         let p = PathBuf::from(explicit);
@@ -48,7 +48,7 @@ pub fn locate_daemon_binary() -> Option<PathBuf> {
         }
         return None;
     }
-    let bin_name = format!("jj-cc-daemon{}", std::env::consts::EXE_SUFFIX);
+    let bin_name = format!("jj-server-daemon{}", std::env::consts::EXE_SUFFIX);
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -125,13 +125,13 @@ pub(super) fn spawn_daemon_child(
     let socket_override = socket_override.filter(|p| is_non_empty_os_str(p.as_os_str()));
     #[cfg(unix)]
     {
-        let env_socket = std::env::var_os("JJ_CC_DAEMON_SOCKET");
+        let env_socket = std::env::var_os("JJ_SERVER_DAEMON_SOCKET");
         let target_socket =
             resolve_spawn_unix_socket_path(state_dir, socket_override, env_socket.as_deref());
-        cc_common::resolve_unix_socket_path_or_ancestors(&target_socket)?;
+        jj_server_common::resolve_unix_socket_path_or_ancestors(&target_socket)?;
     }
-    let bin =
-        locate_daemon_binary().ok_or("jj-cc-daemon binary not found alongside jj or in PATH")?;
+    let bin = locate_daemon_binary()
+        .ok_or("jj-server-daemon binary not found alongside jj or in PATH")?;
 
     let stdout_log = open_daemon_log(state_dir)?;
     let stderr_log = stdout_log.try_clone()?;
@@ -141,7 +141,7 @@ pub(super) fn spawn_daemon_child(
         .arg(state_dir)
         .arg("--cache-dir")
         .arg(cache_dir)
-        .env_remove("JJ_CC_AUTH_TOKEN")
+        .env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_log))
         .stderr(Stdio::from(stderr_log));
@@ -258,7 +258,7 @@ pub(super) async fn wait_for_spawned_daemon(
                 .and_then(|s| s.lines().last().map(str::to_owned))
                 .unwrap_or_default();
             return Err(format!(
-                "jj-cc-daemon (pid {pid}) exited during startup ({status}){}",
+                "jj-server-daemon (pid {pid}) exited during startup ({status}){}",
                 if log_tail.is_empty() {
                     String::new()
                 } else {
@@ -285,7 +285,7 @@ pub(super) async fn wait_for_spawned_daemon(
         tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
     }
     Err(format!(
-        "timed out waiting for jj-cc-daemon (pid {pid}) in {}",
+        "timed out waiting for jj-server-daemon (pid {pid}) in {}",
         state_dir.display()
     )
     .into())
@@ -306,10 +306,10 @@ fn exe_name_matches_daemon(raw_exe: &str, case_insensitive: bool) -> bool {
     }
     let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
     if case_insensitive {
-        basename.eq_ignore_ascii_case("jj-cc-daemon")
-            || basename.eq_ignore_ascii_case("jj-cc-daemon.exe")
+        basename.eq_ignore_ascii_case("jj-server-daemon")
+            || basename.eq_ignore_ascii_case("jj-server-daemon.exe")
     } else {
-        basename == "jj-cc-daemon" || basename == "jj-cc-daemon.exe"
+        basename == "jj-server-daemon" || basename == "jj-server-daemon.exe"
     }
 }
 
@@ -553,7 +553,7 @@ pub(super) fn send_terminate_signal(pid: u32) -> Result<(), String> {
             return Ok(());
         }
         Err(format!(
-            "Failed to send SIGTERM to jj-cc-daemon (pid {pid}): {err}"
+            "Failed to send SIGTERM to jj-server-daemon (pid {pid}): {err}"
         ))
     }
     #[cfg(windows)]
@@ -567,7 +567,9 @@ pub(super) fn send_terminate_signal(pid: u32) -> Result<(), String> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
-            .map_err(|e| format!("Failed to invoke taskkill for jj-cc-daemon (pid {pid}): {e}"))?;
+            .map_err(|e| {
+                format!("Failed to invoke taskkill for jj-server-daemon (pid {pid}): {e}")
+            })?;
         if output.status.success() {
             return Ok(());
         }
@@ -577,7 +579,7 @@ pub(super) fn send_terminate_signal(pid: u32) -> Result<(), String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
         Err(format!(
-            "taskkill failed for jj-cc-daemon (pid {pid}) ({}){}",
+            "taskkill failed for jj-server-daemon (pid {pid}) ({}){}",
             output.status,
             if detail.is_empty() {
                 String::new()
@@ -589,7 +591,7 @@ pub(super) fn send_terminate_signal(pid: u32) -> Result<(), String> {
     #[cfg(not(any(unix, windows)))]
     {
         Err(format!(
-            "Stopping jj-cc-daemon (pid {pid}) is not supported on this platform"
+            "Stopping jj-server-daemon (pid {pid}) is not supported on this platform"
         ))
     }
 }
@@ -601,7 +603,7 @@ pub fn terminate_daemon_pid(pid: u32) {
     let _ = send_terminate_signal(pid);
 }
 
-/// Signals `pid` if OS process inspection confirms it is `jj-cc-daemon`, or if OS inspection is
+/// Signals `pid` if OS process inspection confirms it is `jj-server-daemon`, or if OS inspection is
 /// inconclusive (`PidMatch::Unknown`) and `peer_pid_verified` confirms `pid` matched UDS
 /// `SO_PEERCRED` + `tonic_health`. Returns `Ok(true)` when signaled, `Ok(false)` when OS
 /// inspection reports `PidMatch::NotDaemon`, and `Err` when `PidMatch::Unknown` without peer PID
@@ -639,7 +641,7 @@ where
                 Ok(true)
             } else {
                 Err(format!(
-                    "Cannot verify that pid {pid} is jj-cc-daemon (OS process inspection unavailable and peer PID was not verified via Unix socket credentials); refusing to signal or remove live runtime files"
+                    "Cannot verify that pid {pid} is jj-server-daemon (OS process inspection unavailable and peer PID was not verified via Unix socket credentials); refusing to signal or remove live runtime files"
                 ))
             }
         }
@@ -675,7 +677,7 @@ pub fn try_lock_existing_daemon_instance_lock(
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(fs::TryLockError::WouldBlock) => Err(
-            "jj-cc-daemon is still running (holding daemon.instance.lock); stop it first with `jj cc daemon stop` before clearing the L2 cache"
+            "jj-server-daemon is still running (holding daemon.instance.lock); stop it first with `jj server daemon stop` before clearing the L2 cache"
                 .to_string(),
         ),
         Err(fs::TryLockError::Error(err)) => Err(format!(

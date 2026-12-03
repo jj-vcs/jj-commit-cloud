@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! End-to-end `jj cc` smoke test suite executed against local, Kubernetes, or GCP environments.
+//! End-to-end `jj server` smoke test suite executed against local, Kubernetes, or GCP environments.
 //!
 //! # Cross-Process and RPC Boundaries
 //! Invokes isolated `jj` subprocesses (`JJ_CONFIG=""`, `XDG_CONFIG_HOME` in a temporary directory,
-//! and `JJ_CC_USE_DAEMON=0`) to exercise init, streamed >4 MiB blob uploads, cross-workspace clones,
+//! and `JJ_SERVER_USE_DAEMON=0`) to exercise init, streamed >4 MiB blob uploads, cross-workspace clones,
 //! historical checkouts, short op prefixes, Git export/re-import parity, and peer-region reads.
 
 use std::ffi::OsStr;
@@ -76,7 +76,7 @@ fn resolve_smoke_target(root: &Path, opts: &SmokeOptions) -> Result<SmokeTarget,
     }
     let state = load_state(root, &opts.env_name)?.ok_or_else(|| {
         format!(
-            "no active environment state found in .jj-cc for '{}' (start a server first with `cargo xtask up <mode>`)",
+            "no active environment state found in .jj-server for '{}' (start a server first with `cargo xtask up <mode>`)",
             opts.env_name
         )
     })?;
@@ -118,7 +118,9 @@ pub fn run_smoke(opts: &SmokeOptions) -> Result<(), BoxError> {
         None => ensure_host_jj_binary(&root)?,
     };
 
-    let temp_holder = tempfile::Builder::new().prefix("jj-cc-smoke-").tempdir()?;
+    let temp_holder = tempfile::Builder::new()
+        .prefix("jj-server-smoke-")
+        .tempdir()?;
     let base_dir = if opts.keep_workspaces {
         temp_holder.keep()
     } else {
@@ -145,7 +147,7 @@ pub fn run_smoke(opts: &SmokeOptions) -> Result<(), BoxError> {
         &jj_bin,
         auth_token.as_deref(),
         &[
-            OsStr::new("cc"),
+            OsStr::new("server"),
             OsStr::new("init"),
             OsStr::new("--server"),
             OsStr::new(&primary_url),
@@ -242,7 +244,7 @@ pub fn run_smoke(opts: &SmokeOptions) -> Result<(), BoxError> {
         &jj_bin,
         auth_token.as_deref(),
         &[
-            OsStr::new("cc"),
+            OsStr::new("server"),
             OsStr::new("clone"),
             OsStr::new("--server"),
             OsStr::new(checkout_url),
@@ -332,7 +334,7 @@ pub fn run_smoke(opts: &SmokeOptions) -> Result<(), BoxError> {
         &jj_bin,
         auth_token.as_deref(),
         &[
-            OsStr::new("cc"),
+            OsStr::new("server"),
             OsStr::new("export-git"),
             OsStr::new("--bare"),
             OsStr::new("--server"),
@@ -357,7 +359,7 @@ pub fn run_smoke(opts: &SmokeOptions) -> Result<(), BoxError> {
         &jj_bin,
         auth_token.as_deref(),
         &[
-            OsStr::new("cc"),
+            OsStr::new("server"),
             OsStr::new("import-git"),
             OsStr::new("--server"),
             OsStr::new(&primary_url),
@@ -373,7 +375,7 @@ pub fn run_smoke(opts: &SmokeOptions) -> Result<(), BoxError> {
         &jj_bin,
         auth_token.as_deref(),
         &[
-            OsStr::new("cc"),
+            OsStr::new("server"),
             OsStr::new("clone"),
             OsStr::new("--server"),
             OsStr::new(&primary_url),
@@ -476,7 +478,7 @@ pub fn run_smoke(opts: &SmokeOptions) -> Result<(), BoxError> {
 
     println!("==> Smoke verification PASSED");
     println!(
-        "    Clone this repository interactively:\n      cargo run -p cli -- cc clone --server {checkout_url} {repo_id} ./my-checkout"
+        "    Clone this repository interactively:\n      cargo run -p cli -- server clone --server {checkout_url} {repo_id} ./my-checkout"
     );
     if opts.keep_workspaces {
         println!("    Preserved workspaces at: {}", base_dir.display());
@@ -543,14 +545,14 @@ fn build_jj_isolated_command(
         .arg("--config=user.name=\"Smoke Test\"")
         .arg("--config=user.email=\"smoke@example.com\"")
         .env("JJ_CONFIG", "")
-        .env_remove("JJ_CC_SYNC_PROJECT_COMMITS")
+        .env_remove("JJ_SERVER_SYNC_PROJECT_COMMITS")
         .env("XDG_CONFIG_HOME", xdg_cfg)
-        .env("JJ_CC_USE_DAEMON", "0")
+        .env("JJ_SERVER_USE_DAEMON", "0")
         .args(args);
     if let Some(tok) = auth_token {
-        cmd.env("JJ_CC_AUTH_TOKEN", tok);
+        cmd.env("JJ_SERVER_CLIENT_AUTH_TOKEN", tok);
     } else {
-        cmd.env_remove("JJ_CC_AUTH_TOKEN");
+        cmd.env_remove("JJ_SERVER_CLIENT_AUTH_TOKEN");
     }
     cmd
 }
@@ -623,16 +625,19 @@ mod tests {
             Some(&Some(OsStr::new("/tmp/xdg")))
         );
         assert_eq!(
-            envs.get(OsStr::new("JJ_CC_SYNC_PROJECT_COMMITS")),
+            envs.get(OsStr::new("JJ_SERVER_SYNC_PROJECT_COMMITS")),
             Some(&None)
         );
-        assert_eq!(envs.get(OsStr::new("JJ_CC_AUTH_TOKEN")), Some(&None));
+        assert_eq!(
+            envs.get(OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN")),
+            Some(&None)
+        );
 
         let authed =
             build_jj_isolated_command(Path::new("jj"), Path::new("/tmp/xdg"), Some("tok"), &[]);
         let auth_val = authed
             .get_envs()
-            .find(|(k, _)| *k == OsStr::new("JJ_CC_AUTH_TOKEN"))
+            .find(|(k, _)| *k == OsStr::new("JJ_SERVER_CLIENT_AUTH_TOKEN"))
             .and_then(|(_, v)| v);
         assert_eq!(auth_val, Some(OsStr::new("tok")));
     }
@@ -668,14 +673,14 @@ mod tests {
             tmp.path(),
             &SmokeOptions {
                 env_name: "default".to_string(),
-                server_override: Some(" http://jj-cc-server:8080 ".to_string()),
+                server_override: Some(" http://jj-server:8080 ".to_string()),
                 peer_server_override: Some("".to_string()),
                 jj_bin_override: None,
                 keep_workspaces: false,
             },
         )
         .unwrap();
-        assert_eq!(explicit.primary_url, "http://jj-cc-server:8080");
+        assert_eq!(explicit.primary_url, "http://jj-server:8080");
         assert_eq!(explicit.peer_url, None);
 
         // Blank server and peer env vars fall back to recorded state.

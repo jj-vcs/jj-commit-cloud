@@ -14,11 +14,11 @@
 
 # Local SQLite + disk blob manifest for Podman (`podman kube play deploy/k8s/sqlite.yaml`,
 # which binds 127.0.0.1:8080 via hostIP/hostPort) or Kubernetes
-# (`kubectl apply -f deploy/k8s/sqlite.yaml`, then `kubectl port-forward svc/jj-cc-server 8080:8080`).
+# (`kubectl apply -f deploy/k8s/sqlite.yaml`, then `kubectl port-forward svc/jj-server 8080:8080`).
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: jj-cc-sqlite-pvc
+  name: jj-server-sqlite-pvc
 spec:
   accessModes:
     - ReadWriteOnce
@@ -29,16 +29,16 @@ spec:
 apiVersion: v1
 kind: Pod
 metadata:
-  name: jj-cc-sqlite
+  name: jj-server-sqlite
   labels:
-    app: jj-cc-server
+    app: jj-server
     mode: sqlite
 spec:
   securityContext:
     fsGroup: 65532
   containers:
-    - name: jj-cc-server
-      image: localhost/jj-cc-server:local
+    - name: jj-server
+      image: localhost/jj-server:local
       imagePullPolicy: IfNotPresent
       securityContext:
         runAsNonRoot: true
@@ -53,14 +53,14 @@ spec:
           value: "0.0.0.0"
         - name: PORT
           value: "8080"
-        - name: JJ_CC_ALLOW_UNAUTHENTICATED
+        - name: JJ_SERVER_ALLOW_UNAUTHENTICATED
           value: "true"
         - name: STORE_TYPE
           value: "sqlite"
         - name: BLOB_STORE
           value: "local"
         - name: SQLITE_PATH
-          value: "/data/commit_cloud.db"
+          value: "/data/jj_server.db"
         - name: BLOB_PATH
           value: "/data/blobs"
         - name: SPILL_DIR
@@ -90,7 +90,7 @@ spec:
   volumes:
     - name: data
       persistentVolumeClaim:
-        claimName: jj-cc-sqlite-pvc
+        claimName: jj-server-sqlite-pvc
     - name: tmp
       emptyDir:
         sizeLimit: 1Gi
@@ -98,11 +98,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: jj-cc-server
+  name: jj-server
 spec:
   type: ClusterIP
   selector:
-    app: jj-cc-server
+    app: jj-server
   ports:
     - name: grpc
       port: 8080

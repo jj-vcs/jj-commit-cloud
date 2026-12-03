@@ -64,7 +64,7 @@ fn check_reported_object_size(
 async fn send_stream_chunk(tx: &mpsc::Sender<StoreResult<Bytes>>, chunk: Bytes) -> bool {
     let mut pos = 0usize;
     while pos < chunk.len() {
-        let end = (pos + cc_common::FILE_STREAM_CHUNK_SIZE).min(chunk.len());
+        let end = (pos + jj_server_common::FILE_STREAM_CHUNK_SIZE).min(chunk.len());
         if tx.send(Ok(chunk.slice(pos..end))).await.is_err() {
             return false;
         }

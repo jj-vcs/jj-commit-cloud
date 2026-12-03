@@ -29,7 +29,7 @@ use crate::store::StoreResult;
 pub(super) const POSTGRES_SCHEMA: &str = include_str!("../../../sql/postgres_schema.sql");
 
 // Fixed 64-bit advisory lock keys for DDL migration and namespace serialization.
-const SCHEMA_MIGRATION_LOCK_KEY: i64 = 0x6a6a_6363_5f73_6368; // "jjcc_sch"
+const SCHEMA_MIGRATION_LOCK_KEY: i64 = 0x6a6a_7372_765f_7363; // "jjsrv_sc"
 
 pub(super) const EXPECTED_SCHEMA_RELATIONS: &[&str] = &[
     "projects",

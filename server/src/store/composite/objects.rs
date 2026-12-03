@@ -28,7 +28,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cc_common::backend::*;
+use jj_server_common::backend::*;
 use tokio::sync::mpsc;
 
 use super::{CompositeStore, MAX_TREE_PAGE_SIZE};
@@ -168,7 +168,7 @@ impl CompositeStore {
             .get_blob_record(&project_id, file_id)
             .await?
             .ok_or_else(|| StoreError::ObjectNotFound {
-                message: "file should have been present in cloud database".to_string(),
+                message: "file should have been present in commit storage".to_string(),
             })?;
 
         if offset > record.content_size {
@@ -237,7 +237,7 @@ impl CompositeStore {
             .get_blob_record(&project_id, file_id)
             .await?
             .ok_or_else(|| StoreError::ObjectNotFound {
-                message: "file should have been present in cloud database".to_string(),
+                message: "file should have been present in commit storage".to_string(),
             })?;
 
         if offset > record.content_size {
@@ -295,7 +295,7 @@ impl CompositeStore {
             .get_symlink(&project_id, symlink_id)
             .await?
             .ok_or_else(|| StoreError::ObjectNotFound {
-                message: "symlink should have been present in cloud database".to_string(),
+                message: "symlink should have been present in commit storage".to_string(),
             })?;
         if target.as_bytes().contains(&0) {
             return Err(StoreError::Corruption(
@@ -336,7 +336,7 @@ impl CompositeStore {
                         }
                     }
                     tree_value::Value::TreeId(id) => {
-                        if id.as_slice() != cc_common::EMPTY_TREE_ID_BYTES
+                        if id.as_slice() != jj_server_common::EMPTY_TREE_ID_BYTES
                             && seen_subtrees.insert(id.as_slice())
                         {
                             unique_subtree_ids.push(id.clone());
@@ -439,7 +439,7 @@ impl CompositeStore {
         let mut non_empty = Vec::with_capacity(tree_ids.len());
         let mut has_empty = false;
         for tid in tree_ids {
-            if tid.as_slice() == cc_common::EMPTY_TREE_ID_BYTES {
+            if tid.as_slice() == jj_server_common::EMPTY_TREE_ID_BYTES {
                 has_empty = true;
             } else {
                 non_empty.push(tid.clone());
@@ -453,7 +453,7 @@ impl CompositeStore {
                 .await?
         };
         if has_empty {
-            found.insert(cc_common::EMPTY_TREE_ID_BYTES.to_vec());
+            found.insert(jj_server_common::EMPTY_TREE_ID_BYTES.to_vec());
         }
         Ok(found)
     }
@@ -466,14 +466,14 @@ impl CompositeStore {
         let project_id = self
             .resolve_project_namespace(namespace_id, "requesting trees")
             .await?;
-        if tree_id == cc_common::EMPTY_TREE_ID_BYTES {
+        if tree_id == jj_server_common::EMPTY_TREE_ID_BYTES {
             return Ok(Vec::new());
         }
         self.metadata
             .get_tree(&project_id, tree_id)
             .await?
             .ok_or_else(|| StoreError::ObjectNotFound {
-                message: "tree should have been present in cloud database".to_string(),
+                message: "tree should have been present in commit storage".to_string(),
             })
     }
 
@@ -505,7 +505,7 @@ impl CompositeStore {
         let project_id = self
             .resolve_project_namespace(namespace_id, "requesting trees")
             .await?;
-        if tree_id == cc_common::EMPTY_TREE_ID_BYTES {
+        if tree_id == jj_server_common::EMPTY_TREE_ID_BYTES {
             return Ok((Vec::new(), String::new()));
         }
 
@@ -526,7 +526,7 @@ impl CompositeStore {
             )
             .await?
             .ok_or_else(|| StoreError::ObjectNotFound {
-                message: "tree should have been present in cloud database".to_string(),
+                message: "tree should have been present in commit storage".to_string(),
             })?;
 
         if items.len() > effective_limit {
@@ -553,7 +553,7 @@ impl CompositeStore {
             .parent_commit_ids
             .iter()
             .filter(|id| {
-                id.as_slice() != cc_common::ROOT_COMMIT_ID_BYTES
+                id.as_slice() != jj_server_common::ROOT_COMMIT_ID_BYTES
                     && seen_parents.insert(id.as_slice())
             })
             .cloned()
@@ -586,7 +586,7 @@ impl CompositeStore {
             let non_empty_trees: Vec<Vec<u8>> = commit
                 .root_tree_id
                 .iter()
-                .filter(|t| t.as_slice() != cc_common::EMPTY_TREE_ID_BYTES)
+                .filter(|t| t.as_slice() != jj_server_common::EMPTY_TREE_ID_BYTES)
                 .cloned()
                 .collect();
             if !non_empty_trees.is_empty() {
@@ -620,7 +620,7 @@ impl CompositeStore {
             .get_commit(&project_id, commit_id)
             .await?
             .ok_or_else(|| StoreError::ObjectNotFound {
-                message: "commit should have been present in cloud database".to_string(),
+                message: "commit should have been present in commit storage".to_string(),
             })
     }
 
@@ -715,7 +715,7 @@ impl CompositeStore {
             let len = u32::from_be_bytes(*len) as usize;
             if len == 0
                 || len > MAX_WATERMARK_BYTES
-                || rest.len() != len.saturating_add(cc_common::COMMIT_ID_LENGTH)
+                || rest.len() != len.saturating_add(jj_server_common::COMMIT_ID_LENGTH)
             {
                 return Err(malformed());
             }
@@ -752,7 +752,7 @@ impl CompositeStore {
 
         let normalized = hex_prefix.to_ascii_lowercase();
         let Some((min_id, max_id)) =
-            hex_prefix_byte_bounds(&normalized, cc_common::COMMIT_ID_LENGTH)?
+            hex_prefix_byte_bounds(&normalized, jj_server_common::COMMIT_ID_LENGTH)?
         else {
             return Ok(IdPrefixResolution::NoMatch);
         };
@@ -762,7 +762,7 @@ impl CompositeStore {
             .resolve_commit_id_prefix(&project_id, &min_id, &max_id)
             .await?;
 
-        let root_id = cc_common::ROOT_COMMIT_ID_BYTES.to_vec();
+        let root_id = jj_server_common::ROOT_COMMIT_ID_BYTES.to_vec();
         if root_id.as_slice() >= min_id.as_slice()
             && root_id.as_slice() <= max_id.as_slice()
             && !matches.contains(&root_id)

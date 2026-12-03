@@ -47,13 +47,13 @@ fn main() {
         .arg(&workspace_manifest)
         .args([
             "-p",
-            "jj-commit-cloud-server",
+            "jj-server",
             "--bin",
-            "jj-cc-server",
+            "jj-server",
             "-p",
-            "jj-commit-cloud-daemon",
+            "jj-server-daemon",
             "--bin",
-            "jj-cc-daemon",
+            "jj-server-daemon",
         ]);
     if profile == "release" {
         cmd.arg("--release");
@@ -74,29 +74,29 @@ fn main() {
     }
 
     let exe_suffix = std::env::consts::EXE_SUFFIX;
-    let server_name = format!("jj-cc-server{exe_suffix}");
-    let daemon_name = format!("jj-cc-daemon{exe_suffix}");
+    let server_name = format!("jj-server{exe_suffix}");
+    let daemon_name = format!("jj-server-daemon{exe_suffix}");
 
     let compiled_binary_path = server_target_dir.join(&profile).join(&server_name);
     assert!(
         compiled_binary_path.exists(),
-        "Compiled jj-cc-server binary should exist at {}",
+        "Compiled jj-server binary should exist at {}",
         compiled_binary_path.display()
     );
 
     let compiled_daemon_path = server_target_dir.join(&profile).join(&daemon_name);
     assert!(
         compiled_daemon_path.exists(),
-        "Compiled jj-cc-daemon binary should exist at {}",
+        "Compiled jj-server-daemon binary should exist at {}",
         compiled_daemon_path.display()
     );
 
     println!(
-        "cargo:rustc-env=JJ_CC_SERVER_BIN={}",
+        "cargo:rustc-env=JJ_SERVER_BIN={}",
         compiled_binary_path.display()
     );
     println!(
-        "cargo:rustc-env=JJ_CC_DAEMON_BIN={}",
+        "cargo:rustc-env=JJ_SERVER_DAEMON_BIN={}",
         compiled_daemon_path.display()
     );
 

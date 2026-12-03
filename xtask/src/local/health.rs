@@ -64,7 +64,7 @@ where
 }
 
 /// Returns the bearer token to send: the token `up` configured on the server, else non-empty
-/// `JJ_CC_AUTH_TOKEN`, else (Cloud Run) a fresh `gcloud` identity token.
+/// `JJ_SERVER_CLIENT_AUTH_TOKEN`, else (Cloud Run) a fresh `gcloud` identity token.
 pub fn resolve_bearer_token(
     auth: AuthMode,
     server_token: Option<&str>,
@@ -72,7 +72,7 @@ pub fn resolve_bearer_token(
     resolve_bearer_token_with(
         auth,
         server_token,
-        std::env::var("JJ_CC_AUTH_TOKEN").ok(),
+        std::env::var("JJ_SERVER_CLIENT_AUTH_TOKEN").ok(),
         mint_gcloud_identity_token,
     )
 }

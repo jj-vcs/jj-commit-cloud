@@ -521,7 +521,7 @@ async fn resilience_layer_catches_sync_async_and_poll_ready_panics_and_increment
         let (inner, _, _, _) = make_test_service(mode);
         let mut svc = ResilienceLayer::new(metrics.clone()).layer(inner);
         let req = http::Request::builder()
-            .uri("/commit_cloud.backend.BackendService/ReadCommit")
+            .uri("/jj_server.backend.BackendService/ReadCommit")
             .body(())
             .unwrap();
         let resp = call_service(&mut svc, req).await.unwrap();
@@ -547,7 +547,7 @@ async fn resilience_layer_catches_sync_async_and_poll_ready_panics_and_increment
     assert!(
         metrics
             .render_prometheus()
-            .contains("cloudjj_panics_total 4\n")
+            .contains("jj_server_panics_total 4\n")
     );
 }
 
@@ -560,7 +560,7 @@ async fn resilience_body_catches_streaming_panics_scopes_deadline_and_sanitizes_
     let (inner_panic, _, _, in_body_panic) = make_test_service(TestMode::StreamingPanicBody);
     let mut svc_panic = ResilienceLayer::new(metrics.clone()).layer(inner_panic);
     let req = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadFile")
+        .uri("/jj_server.backend.BackendService/ReadFile")
         .header(GRPC_TIMEOUT_HEADER, "5S")
         .body(())
         .unwrap();
@@ -586,7 +586,7 @@ async fn resilience_body_catches_streaming_panics_scopes_deadline_and_sanitizes_
     let (inner_trailer, _, _, _) = make_test_service(TestMode::StreamingOversizedTrailer);
     let mut svc_trailer = ResilienceLayer::new(metrics).layer(inner_trailer);
     let req_trailer = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadFile")
+        .uri("/jj_server.backend.BackendService/ReadFile")
         .body(())
         .unwrap();
     let mut trailer_body = call_service(&mut svc_trailer, req_trailer)
@@ -612,7 +612,7 @@ async fn resilience_layer_propagates_deadline_and_fails_fast_when_expired() {
     let (inner, in_call, in_fut, _) = make_test_service(TestMode::Ok);
     let mut svc = ResilienceLayer::new(metrics.clone()).layer(inner);
     let req = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadCommit")
+        .uri("/jj_server.backend.BackendService/ReadCommit")
         .header(GRPC_TIMEOUT_HEADER, "5S")
         .body(())
         .unwrap();
@@ -630,7 +630,7 @@ async fn resilience_layer_propagates_deadline_and_fails_fast_when_expired() {
     let (inner_exp, in_call_exp, in_fut_exp, _) = make_test_service(TestMode::SyncPanic);
     let mut svc_exp = ResilienceLayer::new(metrics.clone()).layer(inner_exp);
     let expired_req = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadCommit")
+        .uri("/jj_server.backend.BackendService/ReadCommit")
         .header(GRPC_TIMEOUT_HEADER, "0m")
         .body(())
         .unwrap();
@@ -645,7 +645,7 @@ async fn resilience_layer_propagates_deadline_and_fails_fast_when_expired() {
     let (inner_err, _, _, _) = make_test_service(TestMode::OversizedError);
     let mut svc_err = ResilienceLayer::new(metrics).layer(inner_err);
     let err_req = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadCommit")
+        .uri("/jj_server.backend.BackendService/ReadCommit")
         .body(())
         .unwrap();
     let err_resp = call_service(&mut svc_err, err_req).await.unwrap();
@@ -693,7 +693,7 @@ async fn resilience_body_enforces_mid_stream_deadline_and_terminates_after_inner
     let (inner_stall, _, _, _) = make_test_service(TestMode::StreamingStallBody);
     let mut svc_stall = ResilienceLayer::new(metrics.clone()).layer(inner_stall);
     let req = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadFile")
+        .uri("/jj_server.backend.BackendService/ReadFile")
         .header(GRPC_TIMEOUT_HEADER, "40m")
         .body(())
         .unwrap();
@@ -719,7 +719,7 @@ async fn resilience_body_enforces_mid_stream_deadline_and_terminates_after_inner
     let (inner_tr, _, _, _) = make_test_service(TestMode::StreamingTrailerThenPanic);
     let mut svc_tr = ResilienceLayer::new(metrics.clone()).layer(inner_tr);
     let req_tr = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadFile")
+        .uri("/jj_server.backend.BackendService/ReadFile")
         .body(())
         .unwrap();
     let mut tr_body = call_service(&mut svc_tr, req_tr).await.unwrap().into_body();
@@ -739,7 +739,7 @@ async fn resilience_layer_enforces_strictest_duplicate_grpc_timeout_on_inner_fut
     let (inner, _, _, _) = make_test_service(TestMode::SlowPendingFuture);
     let mut svc = ResilienceLayer::new(metrics.clone()).layer(inner);
     let req = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadCommit")
+        .uri("/jj_server.backend.BackendService/ReadCommit")
         .header(GRPC_TIMEOUT_HEADER, "5S")
         .header(GRPC_TIMEOUT_HEADER, "30m")
         .body(())
@@ -764,7 +764,7 @@ async fn resilience_body_guards_trait_methods_and_wire_bounds_errors_and_duplica
     let (inner_trait, _, _, _) = make_test_service(TestMode::StreamingTraitMethodPanic);
     let mut svc_trait = ResilienceLayer::new(metrics.clone()).layer(inner_trait);
     let req_trait = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadFile")
+        .uri("/jj_server.backend.BackendService/ReadFile")
         .body(())
         .unwrap();
     let mut trait_body = call_service(&mut svc_trait, req_trait)
@@ -822,7 +822,7 @@ async fn resilience_body_guards_trait_methods_and_wire_bounds_errors_and_duplica
     let (inner_err, _, _, _) = make_test_service(TestMode::StreamingErrStatusOversized);
     let mut svc_err = ResilienceLayer::new(metrics).layer(inner_err);
     let req_err = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadFile")
+        .uri("/jj_server.backend.BackendService/ReadFile")
         .body(())
         .unwrap();
     let mut err_body = call_service(&mut svc_err, req_err)
@@ -895,7 +895,7 @@ async fn resilience_body_catches_panicking_inner_drop_on_terminate_and_early_dro
     let (inner_eof, _, _, _) = make_test_service(TestMode::StreamingDropPanic);
     let mut svc_eof = ResilienceLayer::new(metrics_eof.clone()).layer(inner_eof);
     let req_eof = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadFile")
+        .uri("/jj_server.backend.BackendService/ReadFile")
         .body(())
         .unwrap();
     let mut body_eof = call_service(&mut svc_eof, req_eof)
@@ -911,7 +911,7 @@ async fn resilience_body_catches_panicking_inner_drop_on_terminate_and_early_dro
     let (inner_drop, _, _, _) = make_test_service(TestMode::StreamingDropPanic);
     let mut svc_drop = ResilienceLayer::new(metrics_drop.clone()).layer(inner_drop);
     let req_drop = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadFile")
+        .uri("/jj_server.backend.BackendService/ReadFile")
         .body(())
         .unwrap();
     let body_drop = call_service(&mut svc_drop, req_drop)
@@ -1004,7 +1004,7 @@ async fn resilience_layer_enforces_server_default_unary_and_streaming_timeouts()
     let (slow_unary, _, _, _) = make_test_service(TestMode::SlowPendingFuture);
     let mut unary_svc = layer.layer(slow_unary);
     let unary_req = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadCommit")
+        .uri("/jj_server.backend.BackendService/ReadCommit")
         .body(())
         .unwrap();
     let start = Instant::now();
@@ -1017,8 +1017,8 @@ async fn resilience_layer_enforces_server_default_unary_and_streaming_timeouts()
     assert_eq!(unary_status.code(), tonic::Code::DeadlineExceeded);
 
     for stream_path in [
-        "/commit_cloud.backend.BackendService/ReadFile",
-        "/commit_cloud.backend.BackendService/WriteFileStream",
+        "/jj_server.backend.BackendService/ReadFile",
+        "/jj_server.backend.BackendService/WriteFileStream",
     ] {
         let (delayed, _, _, _) = make_test_service(TestMode::DelayedOk(Duration::from_millis(80)));
         let mut stream_svc = layer.layer(delayed);
@@ -1043,7 +1043,7 @@ async fn resilience_layer_enforces_server_default_unary_and_streaming_timeouts()
     let (stall_read, _, _, _) = make_test_service(TestMode::StreamingStallBody);
     let mut read_svc = short_stream_layer.layer(stall_read);
     let read_req = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadFile")
+        .uri("/jj_server.backend.BackendService/ReadFile")
         .body(())
         .unwrap();
     let mut read_body = call_service(&mut read_svc, read_req)
@@ -1069,7 +1069,7 @@ async fn resilience_layer_enforces_server_default_unary_and_streaming_timeouts()
     let (slow_write_stream, _, _, _) = make_test_service(TestMode::SlowPendingFuture);
     let mut write_svc = short_stream_layer.layer(slow_write_stream);
     let write_req = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/WriteFileStream")
+        .uri("/jj_server.backend.BackendService/WriteFileStream")
         .body(())
         .unwrap();
     let write_start = Instant::now();
@@ -1086,7 +1086,7 @@ async fn resilience_layer_enforces_server_default_unary_and_streaming_timeouts()
     let (capped_inner, _, _, _) = make_test_service(TestMode::SlowPendingFuture);
     let mut capped_svc = layer.layer(capped_inner);
     let capped_req = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadCommit")
+        .uri("/jj_server.backend.BackendService/ReadCommit")
         .header(GRPC_TIMEOUT_HEADER, "60S")
         .body(())
         .unwrap();
@@ -1107,7 +1107,7 @@ async fn resilience_layer_enforces_server_default_unary_and_streaming_timeouts()
     let (ok_inner, in_call, in_fut, _) = make_test_service(TestMode::Ok);
     let mut disabled_svc = disabled_layer.layer(ok_inner);
     let no_dl_req = http::Request::builder()
-        .uri("/commit_cloud.backend.BackendService/ReadCommit")
+        .uri("/jj_server.backend.BackendService/ReadCommit")
         .body(())
         .unwrap();
     let no_dl_resp = call_service(&mut disabled_svc, no_dl_req).await.unwrap();
@@ -1125,11 +1125,11 @@ async fn resilience_layer_enforces_server_default_unary_and_streaming_timeouts()
 #[tokio::test]
 async fn loopback_tonic_server_returns_deadline_exceeded_not_cancelled_for_client_and_default_timeouts()
  {
-    use cc_common::workspace::workspace_service_client::WorkspaceServiceClient;
-    use cc_common::workspace::workspace_service_server::{
+    use jj_server_common::workspace::workspace_service_client::WorkspaceServiceClient;
+    use jj_server_common::workspace::workspace_service_server::{
         WorkspaceService, WorkspaceServiceServer,
     };
-    use cc_common::workspace::{
+    use jj_server_common::workspace::{
         CheckWorkingCopyChangesRequest, CheckWorkingCopyChangesResponse, DeleteWorkspaceRequest,
         DeleteWorkspaceResponse, GetWorkspaceRequest, GetWorkspaceResponse, ListWorkspacesRequest,
         ListWorkspacesResponse, UpdateWorkspaceRequest, UpdateWorkspaceResponse,
@@ -1320,7 +1320,7 @@ async fn resilience_layer_propagates_sanitizes_and_traces_x_request_id_across_al
         let (inner, _, _, _) = make_test_service(mode);
         let mut svc = ResilienceLayer::new(metrics.clone()).layer(inner);
         let mut builder = http::Request::builder()
-            .uri("/commit_cloud.backend.BackendService/ReadCommit")
+            .uri("/jj_server.backend.BackendService/ReadCommit")
             .header(REQUEST_ID_HEADER, id);
         if let Some(t) = timeout_hdr {
             builder = builder.header(GRPC_TIMEOUT_HEADER, t);
@@ -1351,7 +1351,7 @@ async fn resilience_layer_propagates_sanitizes_and_traces_x_request_id_across_al
         let (inner, _, _, _) = make_test_service(TestMode::Ok);
         let mut svc = ResilienceLayer::new(metrics.clone()).layer(inner);
         let req = http::Request::builder()
-            .uri("/commit_cloud.backend.BackendService/ReadCommit")
+            .uri("/jj_server.backend.BackendService/ReadCommit")
             .header(REQUEST_ID_HEADER, bad.clone())
             .body(())
             .unwrap();
@@ -1372,7 +1372,7 @@ async fn resilience_layer_propagates_sanitizes_and_traces_x_request_id_across_al
     let resp_dup = call_service(
         &mut svc_dup,
         http::Request::builder()
-            .uri("/commit_cloud.backend.BackendService/ReadCommit")
+            .uri("/jj_server.backend.BackendService/ReadCommit")
             .header(REQUEST_ID_HEADER, "dup-id-1")
             .header(REQUEST_ID_HEADER, "dup-id-2")
             .body(())
@@ -1398,7 +1398,7 @@ async fn resilience_layer_propagates_sanitizes_and_traces_x_request_id_across_al
     let resp_missing = call_service(
         &mut svc_missing,
         http::Request::builder()
-            .uri("/commit_cloud.backend.BackendService/ReadCommit")
+            .uri("/jj_server.backend.BackendService/ReadCommit")
             .body(())
             .unwrap(),
     )
@@ -1420,7 +1420,7 @@ async fn resilience_layer_propagates_sanitizes_and_traces_x_request_id_across_al
     let resp_sp = call_service(
         &mut svc_sp,
         http::Request::builder()
-            .uri("/commit_cloud.backend.BackendService/ReadFile")
+            .uri("/jj_server.backend.BackendService/ReadFile")
             .header(REQUEST_ID_HEADER, "stream-panic-req")
             .body(())
             .unwrap(),
@@ -1461,7 +1461,7 @@ async fn resilience_layer_propagates_sanitizes_and_traces_x_request_id_across_al
     let mut svc_trace = ResilienceLayer::new(metrics).layer(inner_trace);
     async move {
         let req = http::Request::builder()
-            .uri("/commit_cloud.backend.BackendService/ReadFile")
+            .uri("/jj_server.backend.BackendService/ReadFile")
             .header(REQUEST_ID_HEADER, "trace-corr-42")
             .body(())
             .unwrap();
@@ -1488,7 +1488,7 @@ async fn resilience_layer_propagates_sanitizes_and_traces_x_request_id_across_al
     assert!(
         fut_line.contains("grpc_rpc")
             && fut_line.contains("request_id=trace-corr-42")
-            && fut_line.contains("grpc_path=/commit_cloud.backend.BackendService/ReadFile"),
+            && fut_line.contains("grpc_path=/jj_server.backend.BackendService/ReadFile"),
         "handler log missing grpc_rpc span fields: {fut_line}"
     );
     let body_line = logs
@@ -1498,7 +1498,7 @@ async fn resilience_layer_propagates_sanitizes_and_traces_x_request_id_across_al
     assert!(
         body_line.contains("grpc_rpc")
             && body_line.contains("request_id=trace-corr-42")
-            && body_line.contains("grpc_path=/commit_cloud.backend.BackendService/ReadFile"),
+            && body_line.contains("grpc_path=/jj_server.backend.BackendService/ReadFile"),
         "body poll log missing grpc_rpc span fields: {body_line}"
     );
 }

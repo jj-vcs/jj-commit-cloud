@@ -15,7 +15,7 @@
 //! Paginated `ReadTree` and `WriteTree` proxy handlers, entry validation, and tree page slicing.
 //!
 //! # Authority and Crash-Safety Ordering
-//! `WriteTree` writes through to local cache only after jj-cc-server accepts the tree and
+//! `WriteTree` writes through to local cache only after jj-server accepts the tree and
 //! only when entries pass validation and size bounds. Entries persist sorted in UTF-8 byte
 //! order (`"foo" < "foo.rs"`).
 //!
@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
-use cc_common::backend::{
+use jj_server_common::backend::{
     ReadTreeRequest, ReadTreeResponse, TreeEntry, WriteTreeRequest, WriteTreeResponse, tree_value,
 };
 use prost::Message;

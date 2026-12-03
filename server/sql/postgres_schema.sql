@@ -12,7 +12,7 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
--- Native PostgreSQL 17 DDL for jj-commit-cloud.
+-- Native PostgreSQL 17 DDL for jj-server.
 -- Shared immutable DAG objects (commits, trees, tree_entries, symlinks, project_blobs)
 -- scope under projects(project_id), while per-repository mutable coordination
 -- (op_heads, views, operations, workspaces) cascades on repository deletion.
