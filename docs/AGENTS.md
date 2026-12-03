@@ -19,15 +19,13 @@ Apply these conventions alongside [AGENTS.md](../AGENTS.md) when drafting or edi
 
 ## Diagram Conventions (Mermaid)
 
-Use Mermaid `flowchart` and `sequenceDiagram` blocks under 850px wide with `<br/>` breaks, matching [README.md](../README.md): rounded boxes (`rx:10,ry:10`), curvy `basis` edges, `#4C7BD9` 1.5px arrows, and no green or yellow fills. Omit `"theme"` on flowcharts (and `color:` on translucent nodes) so GitHub auto-switches Light/Dark text and edge labels, using translucent 8-digit hex fills for nodes and subgraphs (`fill:#4C7BD912,stroke:#4C7BD966,rx:12,ry:12`). Set `subGraphTitleMargin` when arrows enter subgraphs from above. Use cylinders only for storage systems, not tables.
+Keep Mermaid `flowchart` and `sequenceDiagram` blocks under 850px wide with `<br/>` wraps, matching [README.md](../README.md): rounded boxes (`rx:10,ry:10`), `basis` curves, `#4C7BD9` 1.5px arrows, no green/yellow/red fills, and an HTML palette/edit comment above each block. Omit `"theme"` on flowcharts (and `color:` on translucent nodes) so GitHub adapts Light/Dark text; style subgraphs `fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12` (with `subGraphTitleMargin` when arrows enter from above). Use `-->` for primary/`INTERLEAVE` edges, `-.->` for optional/planned/reference edges, `stroke-dasharray:5 4` for companion/external/planned items, and cylinders only for storage.
 
-* **Palette:** Indigo (#4051B5/#6C7EE1, white text) for focal server, project, gate, runner, or final step; subtle blue (#4C7BD90F/#4C7BD9) for clients, hierarchy workspaces, or steps; medium blue (#4C7BD924/#4C7BD9) for project graph, hierarchy repos, coordinators, or metadata stores; sky blue (#2F9FDF24/#2F9FDF) for object stores or blob metadata; amber (#E07A3824/#D9732B) for repo OpLog, views, or repo tables; violet (#8E6CC424/#8E6CC4) for caches, verification, or tooling.
-* **Edges and sequences:** Use `-->` for primary or `INTERLEAVE` edges, `-.->` for optional, fallback, planned, or reference edges, and `stroke-dasharray:5 4` on any role for companion, external, fallback, or planned items. Style sequences with `theme: "base"`, indigo actors (#4051B5/#6C7EE1, white text), #223052 notes and `par`/`alt` boxes (#EDF2FA text), and #4C7BD9 lifelines and text; omit semicolons in `Note` lines. Add an HTML comment above each diagram for its palette and edits:
+* **Roles:** Indigo (#4051B5/#6C7EE1, white text) focal server/project/gate/runner; subtle blue (#4C7BD90F/#4C7BD9) clients/workspaces/steps; medium blue (#4C7BD924/#4C7BD9) project graph/repos/metadata stores; sky (#2F9FDF24/#2F9FDF) object stores/blob metadata; amber (#E07A3824/#D9732B) OpLog/views/tables; violet (#8E6CC424/#8E6CC4) caches/tooling.
+* **Sequences:** `"theme": "base"`, indigo actors, `#223052` notes/`par`/`alt` (`#EDF2FA` text), `#4C7BD9` lifelines; no semicolons in `Note` lines.
 
 <!--
-Diagram styling and update instructions:
-- Mermaid flowchart TD with Light/Dark-adaptive translucent jj palette and curvy basis arrows.
-- Edit nodes or edges below and preview in Markdown.
+Diagram styling: Mermaid flowchart TD with Light/Dark-adaptive jj palette and basis arrows. Edit below and preview in Markdown.
 -->
 ```mermaid
 %%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"curve": "basis", "nodeSpacing": 22, "rankSpacing": 36, "padding": 10}}}%%

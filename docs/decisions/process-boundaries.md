@@ -17,7 +17,7 @@ The boundary design must avoid cold-start latency, unbounded daemon memory and l
 
 <!--
 Diagram styling and update instructions:
-- Compact Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for CLI/sandbox clients, dashed subtle blue for companion jj-vfs and Cloud IDE clients, soft violet (#8E6CC424 / #8E6CC4) for jj-server-daemon cache, solid indigo (#4051B5 / #6C7EE1) for Low-Level Storage API, dashed medium blue (#4C7BD924 / #4C7BD9) for planned M2+ Action API, medium-blue cylinder for Metadata, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for Object Storage, tinted blue subgraph panels (#4C7BD912), and #4C7BD9 arrows.
+- Compact Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for CLI/sandbox clients, dashed subtle blue for companion jj-vfs and Cloud IDE clients, soft violet (#8E6CC424 / #8E6CC4) for jj-server-daemon cache, solid indigo (#4051B5 / #6C7EE1) for Low-Level Storage API, dashed medium blue (#4C7BD924 / #4C7BD9) for planned M2+ Action API, medium-blue cylinder for Metadata, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for Object Storage, airy tinted blue subgraph panels (#4C7BD908 / #4C7BD955), and #4C7BD9 arrows.
 - Solid arrows show Milestone 1 paths; dotted arrows show direct fallback and planned hardening / Milestone 2+ paths.
 - To update: edit node or edge declarations if process boundaries or milestone phasing change.
 -->
@@ -63,9 +63,9 @@ flowchart TD
     ActionApi --> Meta
     ActionApi --> Blob
 
-    style Ws fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
-    style Server fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
-    style Data fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+    style Ws fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Server fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Data fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
 
     linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```

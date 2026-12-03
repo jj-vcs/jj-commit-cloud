@@ -69,7 +69,7 @@ Containers cannot mount FUSE without extra privileges, while workstations on mul
 
 <!--
 Diagram styling and update instructions:
-- Compact narrow Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for CLI clients, dashed subtle blue for planned jj-vfs, soft violet (#8E6CC424 / #8E6CC4) for optional jj-server-daemon cache, solid indigo (#4051B5 / #6C7EE1) for the server edge, medium blue (#4C7BD924 / #4C7BD9) for CompositeStore and MetadataStore cylinder, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for BlobStore, tinted blue subgraph panels (#4C7BD912), and #4C7BD9 arrows.
+- Compact narrow Mermaid flowchart TD with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for CLI clients, dashed subtle blue for planned jj-vfs, soft violet (#8E6CC424 / #8E6CC4) for optional jj-server-daemon cache, solid indigo (#4051B5 / #6C7EE1) for the server edge, medium blue (#4C7BD924 / #4C7BD9) for CompositeStore and MetadataStore cylinder, sky-blue cylinder (#2F9FDF24 / #2F9FDF) for BlobStore, airy tinted blue subgraph panels (#4C7BD908 / #4C7BD955), and #4C7BD9 arrows.
 - To update: edit node or edge declarations below, keep labels wrapped with <br/> so width stays narrow, and preview in Markdown.
 -->
 ```mermaid
@@ -111,10 +111,10 @@ flowchart TD
     Comp --> Meta
     Comp --> Blob
 
-    style Containers fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
-    style Workstations fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
-    style Server fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
-    style Backends fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+    style Containers fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Workstations fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Server fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Backends fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
 
     linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```

@@ -39,7 +39,7 @@ JJ Server makes two architectural shifts relative to a local jj repository:
 
 <!--
 Diagram styling and update instructions:
-- Mermaid flowchart LR with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for CLI, dashed companion jj-vfs, soft violet (#8E6CC424 / #8E6CC4) for jj-server-daemon cache, solid indigo (#4051B5 / #6C7EE1) for server, medium-blue metadata cylinder (#4C7BD924 / #4C7BD9), sky-blue object storage cylinder (#2F9FDF24 / #2F9FDF), tinted blue subgraph panels (#4C7BD912), and #4C7BD9 arrows.
+- Mermaid flowchart LR with rounded nodes, curvy basis arrows, storage cylinders, rounded subgraphs, and Light/Dark-adaptive translucent fills (no theme override): subtle blue (#4C7BD90F / #4C7BD9) for CLI, dashed companion jj-vfs, soft violet (#8E6CC424 / #8E6CC4) for jj-server-daemon cache, solid indigo (#4051B5 / #6C7EE1) for server, medium-blue metadata cylinder (#4C7BD924 / #4C7BD9), sky-blue object storage cylinder (#2F9FDF24 / #2F9FDF), airy tinted blue subgraph panels (#4C7BD908 / #4C7BD955), and #4C7BD9 arrows.
 - To update: edit the node or edge declarations below and preview the rendered Mermaid block in Markdown.
 -->
 ```mermaid
@@ -72,8 +72,8 @@ flowchart LR
     Server --> Db
     Server --> Obj
 
-    style Client fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
-    style Service fill:#4C7BD912,stroke:#4C7BD966,stroke-width:1.5px,rx:12,ry:12
+    style Client fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
+    style Service fill:#4C7BD908,stroke:#4C7BD955,stroke-width:1.5px,rx:12,ry:12
 
     linkStyle default stroke:#4C7BD9,stroke-width:1.5px
 ```
