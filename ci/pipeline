@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Builds and tests one version list on the build/test VM.
+#
+# Usage:
+#   ci/pipeline [--no-upload] VERSION_LIST_FILE
+#   ci/pipeline [--no-upload] jj-vfs=REV jj-commit-cloud=REV
+#
+# A version list names one revision for each repository: a full commit id, or
+# a branch or tag name. A file holds one `repo=rev` per line; blank lines and
+# lines starting with `#` are ignored.
+#
+# Stages: 1 fetch, 2 build, 3 test. Stages 4 to 7 are reserved, and stages 8
+# to 11 (publish and deploy) are not written yet; summary.json lists all
+# eleven and marks every stage that did not run as not_run. A failing stage
+# stops the run.
+#
+# One run at a time: a second run waits for the lock. Each run writes one log
+# per stage and summary.json to $JJ_CI_HOME/runs/<run-id>/, uploads that
+# directory to $JJ_CI_RUNS_BUCKET/<run-id>/, and only then overwrites
+# $JJ_CI_RUNS_BUCKET/latest.json, so latest.json never names a run whose files
+# are missing. --no-upload keeps the run local.
+#
+# Exit status: 0 when every stage passed, 1 when a stage or the upload failed,
+# 2 for bad arguments or a missing tool.
+#
+# Environment, with defaults:
+#   JJ_CI_HOME          lock, caches and local runs     /var/lib/jj-ci
+#   JJ_CI_RUNS_BUCKET   upload destination              gs://<gcloud project>-ci-runs
+#   JJ_CI_REPO_URL_<R>  fetch URL of repository R, with `-` written as `_`
+#                                                       https://github.com/jj-vcs/<R>.git
+#   JJ_CI_DOCKER        docker command                  docker
+#   JJ_CI_GCLOUD        gcloud command                  gcloud
+
+set -euo pipefail
+
+readonly REPOS=(jj-vfs jj-commit-cloud)
+# Index = stage number - 1.
+readonly STAGE_NAMES=(
+  fetch build test
+  reserved reserved reserved reserved
+  publish-image publish-binaries deploy health-check
+)
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+readonly SCRIPT_DIR
+
+say() {
+  printf '%s pipeline: %s\n' "$(date -u +%H:%M:%SZ)" "$*"
+}
+
+usage() {
+  sed -n '/^# Usage:/,/^# Stages:/{/^# Stages:/d;s/^# \{0,1\}//;p}' "$0"
+}
+
+usage_error() {
+  printf 'ci/pipeline: %s\n\n' "$*" >&2
+  usage >&2
+  exit 2
+}
+
+env_error() {
+  printf 'ci/pipeline: %s\n' "$*" >&2
+  exit 2
+}
+
+iso_time() {
+  date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ
+}
+
+# ---------------------------------------------------------------- arguments
+
+upload=1
+positional=()
+while (($#)); do
+  case $1 in
+    --no-upload) upload=0 ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      positional+=("$@")
+      break
+      ;;
+    -*) usage_error "unknown option: $1" ;;
+    *) positional+=("$1") ;;
+  esac
+  shift
+done
+
+declare -A requested=()
+
+add_pair() {
+  local pair=$1 where=$2 name rev known=0 repo
+  [[ $pair == *=* ]] || usage_error "$where: expected repo=rev, got '$pair'"
+  name=${pair%%=*}
+  rev=${pair#*=}
+  for repo in "${REPOS[@]}"; do
+    [[ $name == "$repo" ]] && known=1
+  done
+  ((known)) || usage_error "$where: unknown repository '$name'; expected one of: ${REPOS[*]}"
+  # Revisions reach git as arguments, so refuse anything that could read as
+  # an option or a refspec.
+  [[ $rev =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] ||
+    usage_error "$where: '$rev' is not a commit id or a branch or tag name"
+  [[ -z ${requested[$name]:-} ]] || usage_error "$where: $name is listed twice"
+  requested[$name]=$rev
+}
+
+if ((${#positional[@]} == 0)); then
+  usage_error "missing version list"
+elif ((${#positional[@]} == 1)) && [[ ${positional[0]} != *=* ]]; then
+  list_file=${positional[0]}
+  [[ -f $list_file ]] || usage_error "version list file not found: $list_file"
+  lineno=0
+  while IFS= read -r line || [[ -n $line ]]; do
+    lineno=$((lineno + 1))
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    [[ -z $line || $line == \#* ]] && continue
+    add_pair "$line" "$list_file:$lineno"
+  done <"$list_file"
+else
+  for pair in "${positional[@]}"; do
+    add_pair "$pair" "argument"
+  done
+fi
+for repo in "${REPOS[@]}"; do
+  [[ -n ${requested[$repo]:-} ]] || usage_error "the version list has no revision for $repo"
+done
+
+# -------------------------------------------------------------- environment
+
+JJ_CI_HOME=${JJ_CI_HOME:-/var/lib/jj-ci}
+read -ra DOCKER <<<"${JJ_CI_DOCKER:-docker}"
+read -ra GCLOUD <<<"${JJ_CI_GCLOUD:-gcloud}"
+
+for tool in git cargo flock python3 "${DOCKER[0]}"; do
+  command -v "$tool" >/dev/null || env_error "$tool not found on PATH"
+done
+
+if ((upload)); then
+  command -v "${GCLOUD[0]}" >/dev/null || env_error "${GCLOUD[0]} not found on PATH; pass --no-upload to keep the run local"
+  if [[ -z ${JJ_CI_RUNS_BUCKET:-} ]]; then
+    project=$("${GCLOUD[@]}" config get-value project 2>/dev/null || true)
+    [[ -n $project && $project != "(unset)" ]] ||
+      env_error "no gcloud project is set; run 'gcloud config set project <project>' or set JJ_CI_RUNS_BUCKET"
+    JJ_CI_RUNS_BUCKET=gs://$project-ci-runs
+  fi
+  RUNS_BUCKET=${JJ_CI_RUNS_BUCKET%/}
+fi
+
+if ! mkdir -p "$JJ_CI_HOME"/{runs,tmp,cache/repos,target} 2>/dev/null || [[ ! -w $JJ_CI_HOME ]]; then
+  env_error "$JJ_CI_HOME is not writable; create it with 'sudo install -d -o \"\$USER\" $JJ_CI_HOME' or set JJ_CI_HOME"
+fi
+# Every path below is absolute; leaving the caller's directory keeps git and
+# cargo working when that directory is deleted or is itself a repository.
+cd "$JJ_CI_HOME"
+
+# Build every repository with the toolchain the machine pins (rustup's
+# default), as the Dockerfile does. A repository's rust-toolchain.toml
+# (jj-commit-cloud names "stable") would otherwise make rustup download
+# whatever stable is current into RUSTUP_HOME, which root owns on the
+# build/test VM. An explicit RUSTUP_TOOLCHAIN still wins.
+if [[ -z ${RUSTUP_TOOLCHAIN:-} ]] && command -v rustup >/dev/null; then
+  RUSTUP_TOOLCHAIN=$(rustup default 2>/dev/null | awk '{ print $1 }')
+  [[ -n $RUSTUP_TOOLCHAIN ]] ||
+    env_error "rustup has no default toolchain; set one with 'rustup default <version>' or set RUSTUP_TOOLCHAIN"
+  export RUSTUP_TOOLCHAIN
+fi
+
+repo_url() {
+  local var="JJ_CI_REPO_URL_${1//-/_}"
+  printf '%s\n' "${!var:-https://github.com/jj-vcs/$1.git}"
+}
+
+# --------------------------------------------------------------------- lock
+
+lock_file=$JJ_CI_HOME/lock
+# Open without truncating: the holder's description must survive until we own
+# the lock.
+exec 9>>"$lock_file"
+if ! flock --nonblock 9; then
+  say "another run holds the lock ($(cat "$lock_file" 2>/dev/null || echo "no details")); waiting"
+  flock 9
+fi
+printf 'pid %s on %s since %s\n' "$$" "$(hostname)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$lock_file"
+
+# ---------------------------------------------------------------- run state
+
+run_started=$(date -u +%s)
+run_stamp=$(date -u -d "@$run_started" +%Y%m%dT%H%M%SZ)
+tmp_dir=$JJ_CI_HOME/tmp/$run_stamp-$$
+src_dir=$tmp_dir/src
+resolved_tsv=$tmp_dir/resolved.tsv
+mkdir -p "$src_dir"
+: >"$resolved_tsv"
+# The run id names the commits, which stage 1 resolves, so stage 1 logs into a
+# pending directory that is renamed once the run id is known.
+RUN_ID=
+RUN_DIR=$JJ_CI_HOME/runs/.pending-$run_stamp-$$
+mkdir -p "$RUN_DIR"
+
+declare -a stage_status stage_started stage_ended stage_log
+for ((n = 1; n <= ${#STAGE_NAMES[@]}; n++)); do
+  stage_status[n]=not_run
+done
+current_stage=
+stage_pid=
+# Job control gives each stage its own process group; see run_stage.
+set -m
+
+commit_of() {
+  awk -F'\t' -v r="$1" '$1 == r { print $2 }' "$resolved_tsv"
+}
+
+target_dir() {
+  printf '%s/target/%s\n' "$JJ_CI_HOME" "$1"
+}
+
+assign_run_id() {
+  [[ -z $RUN_ID ]] || return 0
+  local parts=() repo commit candidate suffix=1
+  for repo in "${REPOS[@]}"; do
+    commit=$(commit_of "$repo")
+    commit=${commit:0:12}
+    parts+=("${commit:-unresolved}")
+  done
+  candidate="$run_stamp-$(IFS=-; printf '%s' "${parts[*]}")"
+  RUN_ID=$candidate
+  # A run that fails at once can start within the second the previous one did.
+  while [[ -e $JJ_CI_HOME/runs/$RUN_ID ]]; do
+    suffix=$((suffix + 1))
+    RUN_ID=$candidate-$suffix
+  done
+  mv "$RUN_DIR" "$JJ_CI_HOME/runs/$RUN_ID"
+  RUN_DIR=$JJ_CI_HOME/runs/$RUN_ID
+  say "run id $RUN_ID"
+}
+
+# Runs stage function $2 as stage $1 with its output in the stage's log, and
+# ends the run when it fails. Never call it from a condition: errexit is off
+# inside anything called from one, including the stage's subshell.
+run_stage() {
+  local n=$1 fn=$2 name=${STAGE_NAMES[$1 - 1]} log rc
+  log=$(printf '%02d-%s.log' "$n" "$name")
+  stage_log[n]=$log
+  stage_started[n]=$(date -u +%s)
+  current_stage=$n
+  say "stage $n $name: started"
+  # The stage runs as a background job in its own process group (set -m), so
+  # `wait` returns as soon as a signal arrives and finish() can stop the whole
+  # stage, cargo and docker included, instead of waiting for it to end.
+  set +e
+  (
+    set -euo pipefail
+    "$fn"
+  ) </dev/null >>"$RUN_DIR/$log" 2>&1 &
+  stage_pid=$!
+  wait "$stage_pid"
+  rc=$?
+  stage_pid=
+  set -e
+  stage_ended[n]=$(date -u +%s)
+  current_stage=
+  local took=$((stage_ended[n] - stage_started[n]))
+  if ((rc == 0)); then
+    stage_status[n]=passed
+    say "stage $n $name: passed in ${took}s"
+    return 0
+  fi
+  stage_status[n]=failed
+  say "stage $n $name: FAILED in ${took}s (exit $rc); last lines of $log:"
+  tail -n 20 "$RUN_DIR/$log" | sed 's/^/    /'
+  exit 1
+}
+
+# ------------------------------------------------------------------- stages
+
+stage_fetch() {
+  local repo rev url cache commit refs unknown=0
+  # Resolve every repository before failing, so one run reports all unknown
+  # names and the run id names every commit that did resolve.
+  for repo in "${REPOS[@]}"; do
+    rev=${requested[$repo]}
+    url=$(repo_url "$repo")
+    if [[ $rev =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+      commit=$rev
+    else
+      echo "== resolving $repo $rev at $url"
+      # ls-remote lists the peeled `^{}` line of an annotated tag only when
+      # asked for it by name.
+      refs=$(git ls-remote "$url" "refs/heads/$rev" "refs/tags/$rev" "refs/tags/$rev^{}")
+      # Prefer a branch, then the commit an annotated tag points to; a
+      # lightweight tag has no peeled line and points to the commit itself.
+      commit=$(awk -v r="$rev" '
+        $2 == "refs/heads/" r { head = $1 }
+        $2 == "refs/tags/" r "^{}" { peeled = $1 }
+        $2 == "refs/tags/" r { tag = $1 }
+        END { print (head != "" ? head : (peeled != "" ? peeled : tag)) }' <<<"$refs")
+      if [[ -z $commit ]]; then
+        echo "error: $url has no branch or tag named '$rev'."
+        echo "Pass a full commit id (git rev-parse <rev>) or an existing branch name."
+        unknown=1
+        continue
+      fi
+    fi
+    printf '%s\t%s\n' "$repo" "$commit" >>"$resolved_tsv"
+  done
+  ((unknown == 0)) || return 1
+
+  for repo in "${REPOS[@]}"; do
+    url=$(repo_url "$repo")
+    commit=$(commit_of "$repo")
+    cache=$JJ_CI_HOME/cache/repos/$repo.git
+    [[ -d $cache ]] || git init --quiet --bare "$cache"
+    # Drops worktrees of runs that died before their cleanup.
+    git -C "$cache" worktree prune
+    echo "== fetching $repo $commit from $url"
+    if ! git -C "$cache" fetch --quiet --no-tags "$url" "$commit"; then
+      echo "error: $url has no commit $commit."
+      echo "Check the id; GitHub serves a commit by id only when it is reachable from a branch or tag."
+      return 1
+    fi
+    git -C "$cache" worktree add --quiet --detach "$src_dir/$repo" "$commit"
+  done
+}
+
+stage_build() {
+  local repo cc
+  for repo in "${REPOS[@]}"; do
+    echo "== $repo: cargo build --release --locked --workspace"
+    (cd "$src_dir/$repo" && CARGO_TARGET_DIR=$(target_dir "$repo") cargo build --release --locked --workspace)
+  done
+  cc=$(commit_of jj-commit-cloud)
+  echo "== jj-commit-cloud: building image jj-cc-server:$cc"
+  # The Dockerfile needs BuildKit (`# syntax=` and `COPY --chmod`).
+  DOCKER_BUILDKIT=1 "${DOCKER[@]}" build --build-arg "BUILD_COMMIT=$cc" --tag "jj-cc-server:$cc" "$src_dir/jj-commit-cloud"
+}
+
+stage_test() {
+  local repo
+  for repo in "${REPOS[@]}"; do
+    echo "== $repo: cargo test --locked --workspace --no-fail-fast"
+    # --no-fail-fast runs every test binary, so one log lists every failure
+    # instead of stopping at the first binary that fails.
+    (cd "$src_dir/$repo" && CARGO_TARGET_DIR=$(target_dir "$repo") cargo test --locked --workspace --no-fail-fast)
+  done
+}
+
+# ------------------------------------------------------------------- finish
+
+finish() {
+  local rc=$? n status=passed now repo commit
+  trap - EXIT INT TERM HUP
+  set +e
+  if [[ -n $stage_pid ]]; then
+    kill -TERM -- "-$stage_pid" 2>/dev/null
+    wait "$stage_pid" 2>/dev/null
+  fi
+  now=$(date -u +%s)
+  if [[ -n $current_stage ]]; then
+    stage_status[current_stage]=failed
+    stage_ended[current_stage]=$now
+    say "stage $current_stage ${STAGE_NAMES[current_stage - 1]}: interrupted"
+  fi
+  assign_run_id
+  ((rc == 0)) || status=failed
+
+  for repo in "${REPOS[@]}"; do
+    commit=$(commit_of "$repo")
+    printf '%s\t%s\t%s\n' "$repo" "${requested[$repo]}" "$commit"
+  done >"$tmp_dir/repos.tsv"
+  for ((n = 1; n <= ${#STAGE_NAMES[@]}; n++)); do
+    if [[ ${stage_status[n]} == not_run ]]; then
+      printf '%s\t%s\tnot_run\t\t\t\t\n' "$n" "${STAGE_NAMES[n - 1]}"
+    else
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "${STAGE_NAMES[n - 1]}" "${stage_status[n]}" \
+        "$(iso_time "${stage_started[n]}")" "$(iso_time "${stage_ended[n]}")" \
+        "$((stage_ended[n] - stage_started[n]))" "${stage_log[n]}"
+    fi
+  done >"$tmp_dir/stages.tsv"
+  if ! python3 -I "$SCRIPT_DIR/summary.py" --run-id "$RUN_ID" --status "$status" \
+    --started-at "$(iso_time "$run_started")" --ended-at "$(iso_time "$now")" \
+    --duration-s "$((now - run_started))" --repos "$tmp_dir/repos.tsv" \
+    --stages "$tmp_dir/stages.tsv" --out "$RUN_DIR/summary.json"; then
+    say "could not write summary.json"
+    rc=1
+  fi
+
+  for repo in "${REPOS[@]}"; do
+    if [[ -d $src_dir/$repo ]]; then
+      git -C "$JJ_CI_HOME/cache/repos/$repo.git" worktree remove --force "$src_dir/$repo"
+    fi
+  done
+  rm -rf "$tmp_dir"
+
+  if ((upload)); then
+    say "uploading to $RUNS_BUCKET/$RUN_ID/"
+    if "${GCLOUD[@]}" storage cp --recursive "$RUN_DIR" "$RUNS_BUCKET/" &&
+      "${GCLOUD[@]}" storage cp "$RUN_DIR/summary.json" "$RUNS_BUCKET/latest.json"; then
+      say "uploaded; latest.json now names $RUN_ID"
+    else
+      say "upload FAILED; the run is still in $RUN_DIR"
+      status="$status, but its upload failed"
+      rc=1
+    fi
+  fi
+
+  say "run $RUN_ID $status in $((now - run_started))s; local copy in $RUN_DIR"
+  exit "$rc"
+}
+
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# A dropped `gcloud compute ssh` session sends SIGHUP.
+trap 'exit 129' HUP
+
+say "version list: $(for r in "${REPOS[@]}"; do printf '%s=%s ' "$r" "${requested[$r]}"; done)"
+say "rust toolchain: $(rustc --version 2>&1)"
+run_stage 1 stage_fetch
+assign_run_id
+run_stage 2 stage_build
+run_stage 3 stage_test
