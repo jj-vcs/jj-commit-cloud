@@ -1,0 +1,124 @@
+name: ci
+
+# fmt, clippy and the full test suite on every pull request and on pushes to
+# `main`. For a pull request the checkout is GitHub's merge ref, so the jobs
+# test the result of merging the pull request into its base.
+#
+# The tests that need a backing service skip themselves when it is missing.
+# Here every service is provided and the JJ_SERVER_REQUIRE_* variables turn a
+# missing one into a failure, so a broken setup cannot pass silently.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+concurrency:
+  # One run per pull request: a new push cancels the superseded run. Pushes to
+  # `main` are grouped per commit and never cancelled.
+  group: >-
+    ${{ github.workflow }}-${{
+      github.event.pull_request.number
+      || github.sha
+    }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Kept in step with compose.yaml.
+  GCS_EMULATOR_IMAGE: docker.io/fsouza/fake-gcs-server:1.56.1
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      # rustup installs the toolchain from rust-toolchain.toml.
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: docker.io/library/postgres:17-alpine
+        env:
+          POSTGRES_USER: jj
+          POSTGRES_PASSWORD: jj
+          POSTGRES_DB: jj_server
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U jj -d jj_server"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+      # Images kept in step with compose.yaml.
+      spanner-emulator:
+        image: gcr.io/cloud-spanner-emulator/emulator:1.5.59
+        ports:
+          - 9010:9010
+          - 9020:9020
+    env:
+      JJ_SERVER_REQUIRE_SPANNER: "1"
+      JJ_SERVER_REQUIRE_POSTGRES: "1"
+      JJ_SERVER_REQUIRE_GCS: "1"
+      POSTGRES_URL: postgres://jj:jj@127.0.0.1:5432/jj_server
+      STORAGE_EMULATOR_HOST: http://127.0.0.1:4443
+      # The tests attach to the emulator container. testutils can also spawn
+      # its own emulator per test from local binaries, but it passes
+      # -disable_switch_user_and_group, which the 1.5.59 gateway does not
+      # know. The fault-injection tests then run against this emulator without
+      # fault injection, as testutils does whenever it attaches.
+      SPANNER_EMULATOR_HOST: 127.0.0.1:9010
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Start the GCS emulator
+        # Not a service container: it needs command-line flags.
+        run: |
+          docker run -d --name gcs-emulator -p 127.0.0.1:4443:4443 "$GCS_EMULATOR_IMAGE" \
+            -scheme http -port 4443 -external-url http://127.0.0.1:4443 -backend memory
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Wait for the emulators
+        run: |
+          for _ in $(seq 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:9020/v1/projects/test/instances \
+              && curl -fsS -o /dev/null http://127.0.0.1:4443/storage/v1/b \
+              && exit 0
+            sleep 1
+          done
+          echo "::error::the Spanner or GCS emulator did not come up"
+          exit 1
+      - run: cargo test --workspace --locked --no-fail-fast
