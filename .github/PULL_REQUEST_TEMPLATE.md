@@ -1,5 +1,3 @@
-> External community pull requests are not yet accepted during initial development. Please open an issue to discuss problems or ideas.
-
 ## Summary
 
 <!-- Briefly describe what this change does and why. -->

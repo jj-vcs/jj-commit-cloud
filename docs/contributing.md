@@ -1,8 +1,7 @@
 # How to Contribute
 
-During the early stages of this project, pull requests will not be accepted. The
-boilerplate below will apply later when we open the project for community
-contribution, but right now (June-September 2026) it is only source-available.
+Pull requests and issue reports are welcome. For larger changes, open an issue
+first to discuss the approach.
 
 ## Before you begin
 
