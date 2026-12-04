@@ -1,0 +1,4 @@
+# OpenTofu working files. The lock file is not kept: OpenTofu and Terraform record providers
+# under different registries, and versions.tf pins the provider range for both.
+.terraform/
+.terraform.lock.hcl
