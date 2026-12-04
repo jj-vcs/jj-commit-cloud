@@ -15,8 +15,8 @@ uuid = { version = "1", features = ["v4"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 hex = "0.4"
-jj-lib = "0.47.1"
-jj-cli = "0.47.1"
+jj-lib = "0.48.0"
+jj-cli = "0.48.0"
 jj-server-common = { path = "../common" }
 jj-server-lib = { path = "../lib" }
 

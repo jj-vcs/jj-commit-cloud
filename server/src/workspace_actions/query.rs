@@ -49,7 +49,7 @@ use super::revset_eval::{
     build_path_matcher, evaluate_commits_bounded, evaluate_single_commit,
     evaluate_union_commits_bounded,
 };
-use super::snapshot::{BoundedVecWriter, read_file_bounded};
+use super::snapshot::{BoundedVecWriter, is_files_only_merge, read_file_bounded};
 use crate::jj_lib_adapters::ServerBackend;
 
 pub(crate) const DEFAULT_QUERY_MAX_BYTES: usize = 65_536;
@@ -172,7 +172,7 @@ pub(crate) fn format_timestamp(ts: &Timestamp) -> String {
         .and_then(|t| {
             let offset = jiff::tz::Offset::from_seconds(ts.tz_offset.saturating_mul(60)).ok()?;
             Some(
-                t.to_zoned(jiff::tz::TimeZone::fixed(offset))
+                t.to_zoned_datetime(jiff::tz::TimeZone::fixed(offset))
                     .strftime("%Y-%m-%d %H:%M:%S %:z")
                     .to_string(),
             )
@@ -286,9 +286,11 @@ impl DiffSidePlan {
             Ok(Some(TreeValue::GitSubmodule(id))) => Some(Self::GitSubmodule { id }),
             Ok(Some(TreeValue::Tree(_))) => None,
             Err(conflict) => {
-                if let (Some(unsimplified_ids), Some(executable_bits)) =
-                    (conflict.to_file_merge(), conflict.to_executable_merge())
-                {
+                if let (true, Some(unsimplified_ids), Some(executable_bits)) = (
+                    is_files_only_merge(&conflict),
+                    conflict.to_file_id_merge(),
+                    conflict.to_executable_merge(),
+                ) {
                     let (labels, ids) = tree_labels.simplify_with(&unsimplified_ids);
                     let executable = resolve_file_executable(&executable_bits);
                     Some(Self::FileConflict {
@@ -1832,4 +1834,53 @@ async fn query_resolve(
         let _ = writeln!(out, "No conflicts found at this revision.");
     }
     Ok((out, 0, vec![commit.id().hex()]))
+}
+
+#[cfg(test)]
+mod tests {
+    use jj_lib::backend::{CopyId, FileId, SymlinkId, TreeValue};
+    use jj_lib::conflict_labels::ConflictLabels;
+    use jj_lib::merge::Merge;
+
+    use super::DiffSidePlan;
+
+    fn file(hex: &'static str) -> Option<TreeValue> {
+        Some(TreeValue::File {
+            id: FileId::from_hex(hex),
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        })
+    }
+
+    #[test]
+    fn diff_side_plan_classifies_files_only_conflict_as_file_conflict() {
+        let value = Merge::from_vec(vec![file("01"), file("02"), file("03")]);
+        assert!(matches!(
+            DiffSidePlan::from_value(value, &ConflictLabels::unlabeled()),
+            Some(DiffSidePlan::FileConflict { .. })
+        ));
+    }
+
+    /// Any symlink term, even one that cancels out against another, keeps the conflict an
+    /// `OtherConflict`.
+    #[test]
+    fn diff_side_plan_classifies_conflict_with_symlink_terms_as_other_conflict() {
+        let symlink = Some(TreeValue::Symlink(SymlinkId::from_hex("ff")));
+        let canceled = Merge::from_vec(vec![
+            file("01"),
+            symlink.clone(),
+            symlink.clone(),
+            file("02"),
+            file("03"),
+        ]);
+        assert!(matches!(
+            DiffSidePlan::from_value(canceled, &ConflictLabels::unlabeled()),
+            Some(DiffSidePlan::OtherConflict { .. })
+        ));
+        let uncanceled = Merge::from_vec(vec![file("01"), file("02"), symlink]);
+        assert!(matches!(
+            DiffSidePlan::from_value(uncanceled, &ConflictLabels::unlabeled()),
+            Some(DiffSidePlan::OtherConflict { .. })
+        ));
+    }
 }

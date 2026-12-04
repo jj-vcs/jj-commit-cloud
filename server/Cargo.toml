@@ -22,8 +22,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 jj-server-common = { path = "../common" }
 jj-server-lib = { path = "../lib" }
-jj-lib = "0.47.1"
-jiff = "0.2"
+jj-lib = "0.48.0"
+jiff = "1"
 futures = "0.3"
 pollster = "0.4"
 rand = "0.8"

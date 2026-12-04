@@ -38,9 +38,10 @@ use jj_lib::default_backend_factories::{
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RootOperationData;
 use jj_lib::ref_name::WorkspaceNameBuf;
-use jj_lib::repo::{ReadonlyRepo, Repo as _};
+use jj_lib::repo::Repo as _;
 use jj_lib::settings::UserSettings;
 use jj_lib::signing_factory::signer_from_settings;
+use jj_lib::store_factories::StoreInitializers;
 use jj_lib::workspace::Workspace;
 use jj_server_lib::backend::JjServerBackend;
 use jj_server_lib::index_store::JjServerIndexStore;
@@ -234,17 +235,15 @@ pub async fn cmd_server_init(
         // Initialize `.jj/repo` and load the remote head read-only BEFORE publishing any remote
         // workspace op or `WorkspaceService` record so failures before publish never roll back a
         // racing winner's workspace.
-        let init_repo = ReadonlyRepo::init(
-            &init_settings,
-            &repo_dir,
-            &backend_initializer,
-            signer,
-            default_workspace_store_initializer(),
-            &op_store_initializer,
-            &op_heads_store_initializer,
-            &index_store_initializer,
-            default_submodule_store_initializer(),
-        )
+        let init_repo = StoreInitializers {
+            backend: &backend_initializer,
+            workspace_store: default_workspace_store_initializer(),
+            op_store: &op_store_initializer,
+            op_heads_store: &op_heads_store_initializer,
+            index_store: &index_store_initializer,
+            submodule_store: default_submodule_store_initializer(),
+        }
+        .init_repo(&init_settings, &repo_dir, signer)
         .await
         .map_err(|e| user_error(format!("Failed to initialize workspace: {e:?}")))?;
 
@@ -279,7 +278,7 @@ pub async fn cmd_server_init(
         let mut tx = head_repo.start_transaction();
         let wc_commit = tx
             .repo_mut()
-            .check_out(workspace_name.clone(), &head_repo.store().root_commit())
+            .check_out(workspace_name.clone(), &head_repo.store().root_commit().await)
             .await
             .map_err(|e| user_error(format!("Failed to initialize workspace: {e:?}")))?;
         let own_wc_commit_id = wc_commit.id().clone();

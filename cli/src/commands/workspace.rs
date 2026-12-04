@@ -27,8 +27,8 @@ use jj_cli::command_error::{CommandError, user_error};
 use jj_cli::ui::Ui;
 use jj_lib::default_backend_factories::default_backend_factories;
 use jj_lib::local_working_copy::{LocalWorkingCopy, LocalWorkingCopyFactory};
-use jj_lib::repo::StoreLoadError;
 use jj_lib::settings::UserSettings;
+use jj_lib::store_factories::StoreLoadError;
 use jj_lib::workspace::{
     DefaultWorkspaceLoaderFactory, WorkingCopyFactories, WorkspaceLoadError,
     WorkspaceLoaderFactory as _,

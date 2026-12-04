@@ -58,6 +58,15 @@ pub(crate) const MAX_CONFLICT_SCAN_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 /// before fetching blob sizes or reading conflict-side blobs.
 pub(crate) const MAX_CONFLICT_SCAN_TERMS: usize = 33;
 
+/// Returns whether every term of `value` is absent or a regular file. jj-lib 0.48's
+/// `to_file_id_merge` and `to_executable_merge` also accept merges whose non-file terms cancel
+/// out; requiring this first keeps the stricter jj-lib 0.47 file-conflict classification.
+pub(crate) fn is_files_only_merge(value: &MergedTreeValue) -> bool {
+    value
+        .iter()
+        .all(|term| matches!(term, None | Some(TreeValue::File { .. })))
+}
+
 /// Classification of a validated, persisted inline working-copy change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InlineChangeKind {
@@ -259,13 +268,15 @@ pub(crate) async fn apply_inline_changes_to_tree(
                     plain()
                 } else {
                     let old_val = base_tree.path_value(repo_path).await.map_err(backend_err)?;
-                    match old_val.to_file_merge() {
+                    match old_val.to_file_id_merge() {
                         // Writing a small file with conflict markers over a conflicted file keeps
                         // the conflict algebraic: unchanged sides stay, edited hunks resolve. Guard
                         // arity, per-side blob size, and cumulative scan/output bytes via metadata
                         // before reading any conflict-side blobs so large or high-arity conflicts
                         // cannot amplify RAM or storage writes.
-                        Some(file_ids) if !old_val.is_resolved() => {
+                        Some(file_ids)
+                            if !old_val.is_resolved() && is_files_only_merge(&old_val) =>
+                        {
                             let simplified_file_ids = file_ids.simplify();
                             let term_count = simplified_file_ids.iter().len();
                             let replicated_input_bytes = change
@@ -484,9 +495,11 @@ pub(crate) async fn diff_trees_to_changes(
                         ));
                     }
                     Err(conflict) => {
-                        if let (Some(unsimplified_ids), Some(executable_bits)) =
-                            (conflict.to_file_merge(), conflict.to_executable_merge())
-                        {
+                        if let (true, Some(unsimplified_ids), Some(executable_bits)) = (
+                            is_files_only_merge(&conflict),
+                            conflict.to_file_id_merge(),
+                            conflict.to_executable_merge(),
+                        ) {
                             let (labels, ids) = to_tree.labels().simplify_with(&unsimplified_ids);
                             let max_conflict_input = (remaining as u64)
                                 .saturating_mul(3)

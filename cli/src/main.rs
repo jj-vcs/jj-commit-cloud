@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use jj_cli::cli_util::{CliRunner, CommandHelper};
 use jj_cli::command_error::CommandError;
 use jj_lib::config::{ConfigLayer, ConfigSource};
-use jj_lib::repo::StoreFactories;
+use jj_lib::store_factories::StoreFactories;
 use jj_lib::workspace::WorkingCopyFactories;
 use jj_server_lib::StoreFactoriesExt;
 use jj_server_lib::working_copy::{JjServerWorkingCopy, JjServerWorkingCopyFactory};
