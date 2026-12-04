@@ -23,6 +23,7 @@ Read [docs/decisions/README.md](docs/decisions/README.md) before changing storag
 * **Thin Workspace Action Client ([thin/](thin/), `jj-server-thin`, binary jj-server-thin):** Standalone headless/agent client speaking `jj_server.v1.Workspaces` (stateless `inline_changes`) and `BackendService` (large-file pre-upload) without linking `jj_lib`, using a local `.jj-server-thin/state.json` stat cache.
 * **Integration Test Utilities ([testutils/](testutils/)):** Compiles jj-server and jj-server-daemon, exposes the jj-server-daemon binary path, and spawns ephemeral jj-server, Cloud Spanner emulator, and jjfsd instances for automated tests.
 * **Automation Harness ([xtask/](xtask/), `cargo xtask`):** Orchestrates local, Kubernetes, and Google Cloud environments and end-to-end smoke tests.
+* **Operator Scripts ([scripts/](scripts/)):** Standalone checks run against a deployed server, such as `check-git-import.sh`, which verifies a `jj cc import-git` import against its Git source through `jj cc export-git`.
 
 ## Conventions, Build, and Version Control
 
