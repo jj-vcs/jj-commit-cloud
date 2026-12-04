@@ -2,6 +2,10 @@
 
 Follow these rules in [jj-server](https://github.com/jj-vcs/jj-server). Also follow scoped instructions when editing those subtrees: [docs/AGENTS.md](docs/AGENTS.md) (for [docs/](docs/) and [README.md](README.md)), [server/AGENTS.md](server/AGENTS.md), and [daemon/AGENTS.md](daemon/AGENTS.md).
 
+## Target Branch Until 9 December 2026
+
+* **Open Pull Requests Against `develop`, Not `main`:** Until 9 December 2026, base every pull request on `develop`, and never push or merge to `main`. `develop` is merged into `main` after that date. Start new work from `develop@origin`, pass `--base develop` to `gh pr create`, and check the base branch before submitting. Retarget an open pull request that still points at `main` with `gh pr edit <number> --base develop`.
+
 ## Architectural Invariants (Do Not Drift)
 
 Read [docs/decisions/README.md](docs/decisions/README.md) before changing storage, schemas, protos, reconciliation, daemon topology, or auth. Changing any invariant requires an approved design decision:
