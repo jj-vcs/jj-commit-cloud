@@ -1836,11 +1836,11 @@ async fn query_resolve(
 
 #[cfg(test)]
 mod tests {
-    use jj_lib::backend::{CopyId, FileId, SymlinkId, TreeValue};
+    use jj_lib::backend::{CopyId, FileId, MillisSinceEpoch, SymlinkId, Timestamp, TreeValue};
     use jj_lib::conflict_labels::ConflictLabels;
     use jj_lib::merge::Merge;
 
-    use super::DiffSidePlan;
+    use super::{DiffSidePlan, format_timestamp};
 
     fn file(hex: &'static str) -> Option<TreeValue> {
         Some(TreeValue::File {
@@ -1848,6 +1848,21 @@ mod tests {
             executable: false,
             copy_id: CopyId::placeholder(),
         })
+    }
+
+    #[test]
+    fn format_timestamp_uses_the_commit_offset() {
+        let ts = |millis, tz_offset| Timestamp {
+            timestamp: MillisSinceEpoch(millis),
+            tz_offset,
+        };
+        assert_eq!(format_timestamp(&ts(0, 90)), "1970-01-01 01:30:00 +01:30");
+        assert_eq!(
+            format_timestamp(&ts(1_700_000_000_123, -300)),
+            "2023-11-14 17:13:20 -05:00"
+        );
+        // An offset jiff cannot represent falls back to raw milliseconds.
+        assert_eq!(format_timestamp(&ts(42, i32::MAX)), "42ms");
     }
 
     /// A file conflict whose non-file terms cancel out (here a symlink that is both added and
