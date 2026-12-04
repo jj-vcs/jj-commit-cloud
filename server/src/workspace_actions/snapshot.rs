@@ -58,13 +58,21 @@ pub(crate) const MAX_CONFLICT_SCAN_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 /// before fetching blob sizes or reading conflict-side blobs.
 pub(crate) const MAX_CONFLICT_SCAN_TERMS: usize = 33;
 
-/// Returns whether every term of `value` is absent or a regular file. jj-lib 0.48's
-/// `to_file_id_merge` and `to_executable_merge` also accept merges whose non-file terms cancel
-/// out; requiring this first keeps the stricter jj-lib 0.47 file-conflict classification.
-pub(crate) fn is_files_only_merge(value: &MergedTreeValue) -> bool {
-    value
-        .iter()
-        .all(|term| matches!(term, None | Some(TreeValue::File { .. })))
+/// Returns whether `MergedTreeValueExt::with_new_file_ids` can apply `new_file_ids` to
+/// `old_val` without panicking. Since jj-lib 0.48, `to_file_id_merge` accepts conflicts whose
+/// non-file terms cancel out and maps those terms to `None`; `update_from_content` may then write
+/// a side's new content into such a term, which `with_new_file_ids` rejects ("incompatible
+/// update"). Callers fall back to a plain file write in that case.
+fn file_ids_fit_terms(old_val: &MergedTreeValue, new_file_ids: &Merge<Option<FileId>>) -> bool {
+    old_val.num_sides() == new_file_ids.num_sides()
+        && old_val
+            .iter()
+            .zip(new_file_ids.iter())
+            .all(|(old, new)| match (old, new) {
+                (None, _) | (Some(TreeValue::File { .. }), Some(_)) => true,
+                (Some(TreeValue::File { .. }), None) | (Some(_), Some(_)) => false,
+                (Some(_), None) => true,
+            })
 }
 
 /// Classification of a validated, persisted inline working-copy change.
@@ -274,9 +282,7 @@ pub(crate) async fn apply_inline_changes_to_tree(
                         // arity, per-side blob size, and cumulative scan/output bytes via metadata
                         // before reading any conflict-side blobs so large or high-arity conflicts
                         // cannot amplify RAM or storage writes.
-                        Some(file_ids)
-                            if !old_val.is_resolved() && is_files_only_merge(&old_val) =>
-                        {
+                        Some(file_ids) if !old_val.is_resolved() => {
                             let simplified_file_ids = file_ids.simplify();
                             let term_count = simplified_file_ids.iter().len();
                             let replicated_input_bytes = change
@@ -359,7 +365,8 @@ pub(crate) async fn apply_inline_changes_to_tree(
                                         Err(new_file_ids)
                                             if new_file_ids.num_sides() == old_val.num_sides()
                                                 && new_file_ids.num_sides()
-                                                    == base_tree.tree_ids().num_sides() =>
+                                                    == base_tree.tree_ids().num_sides()
+                                                && file_ids_fit_terms(&old_val, &new_file_ids) =>
                                         {
                                             if new_file_ids == file_ids {
                                                 old_val
@@ -495,11 +502,9 @@ pub(crate) async fn diff_trees_to_changes(
                         ));
                     }
                     Err(conflict) => {
-                        if let (true, Some(unsimplified_ids), Some(executable_bits)) = (
-                            is_files_only_merge(&conflict),
-                            conflict.to_file_id_merge(),
-                            conflict.to_executable_merge(),
-                        ) {
+                        if let (Some(unsimplified_ids), Some(executable_bits)) =
+                            (conflict.to_file_id_merge(), conflict.to_executable_merge())
+                        {
                             let (labels, ids) = to_tree.labels().simplify_with(&unsimplified_ids);
                             let max_conflict_input = (remaining as u64)
                                 .saturating_mul(3)
