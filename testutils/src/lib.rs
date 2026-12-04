@@ -160,12 +160,19 @@ impl DaemonSandbox {
         self.dir.path()
     }
 
-    /// The `jj` binary, with auto-started daemons and daemon config kept in this sandbox.
+    /// The `jj` binary, with auto-started daemons and daemon config kept in this
+    /// sandbox and a fixed author identity.
+    ///
+    /// jj refuses to create a working-copy commit without `user.email`. Setting
+    /// the identity here keeps tests from passing only where the developer's
+    /// own jj config provides it, and failing for a CI user that has none.
     pub fn jj_cmd(&self) -> assert_cmd::Command {
         let mut cmd = find_jj_cmd();
         for var in SANITIZED_DAEMON_ENV_VARS {
             cmd.env_remove(var);
         }
+        cmd.env("JJ_USER", "Test User");
+        cmd.env("JJ_EMAIL", "test.user@example.com");
         cmd.env(DAEMON_SOCKET_DIR_ENV, self.dir.path());
         cmd.env("JJ_SERVER_DAEMON_DIR", self.dir.path().join("daemon"));
         cmd.env("JJ_SERVER_CACHE_DIR", self.dir.path().join("cache"));
@@ -1019,8 +1026,6 @@ impl TestWorkspace {
     pub fn jj_cmd(&self) -> assert_cmd::Command {
         let mut cmd = self.server.jj_cmd();
         cmd.current_dir(self.repo_path());
-        cmd.env("JJ_USER", "Test User");
-        cmd.env("JJ_EMAIL", "test.user@example.com");
         cmd
     }
 
