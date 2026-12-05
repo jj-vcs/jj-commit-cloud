@@ -70,7 +70,7 @@ struct PreparedPublish {
 fn prepare_files(
     files: Vec<WriteFileItem>,
     max_files: usize,
-    max_blob_size_bytes: Option<u64>,
+    max_file_bytes: u64,
     total_inline_bytes: &mut usize,
 ) -> Result<(Vec<Vec<u8>>, Vec<PreparedFile>), Status> {
     if files.len() > max_files {
@@ -86,11 +86,9 @@ fn prepare_files(
 
     for item in files {
         validate_optional_path(&item.path)?;
-        if let Some(max_blob_bytes) = max_blob_size_bytes
-            && (item.content.len() as u64) > max_blob_bytes
-        {
+        if (item.content.len() as u64) > max_file_bytes {
             return Err(Status::resource_exhausted(format!(
-                "batch file payload of {} bytes exceeds maximum allowed blob size of {max_blob_bytes} bytes",
+                "batch file payload of {} bytes exceeds maximum allowed blob size of {max_file_bytes} bytes",
                 item.content.len()
             )));
         }
@@ -293,7 +291,7 @@ impl JjServerBackendService {
         let (file_ids, unique_files) = prepare_files(
             req.files,
             jj_server_common::MAX_WRITE_FILES_COUNT,
-            store.max_blob_size_bytes(),
+            self.max_file_bytes(&store),
             &mut total_inline_bytes,
         )?;
         let project_id = store
@@ -389,7 +387,7 @@ impl JjServerBackendService {
         let (file_ids, unique_files) = prepare_files(
             req.files,
             jj_server_common::MAX_BATCH_OBJECTS,
-            store.max_blob_size_bytes(),
+            self.max_file_bytes(&store),
             &mut total_inline_bytes,
         )?;
         let (symlink_ids, unique_symlinks) =

@@ -528,9 +528,13 @@ pub trait MetadataStore: Send + Sync {
 pub const BLOB_READ_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Default server-wide memory budget (256 MiB) governing `WriteFileStream` in-memory staging
-/// buffers (plus spilled inline-blob materialization in [`CompositeStore::put_file_from_temp_file`]
-/// and the default [`BlobStore::put_blob_from_file`] temp-file fallback). Unary `WriteFile`
-/// requests and `ReadFile` blob reads do not acquire permits from this budget.
+/// buffers and spilled inline-blob materialization in
+/// [`CompositeStore::put_file_from_temp_file`]; `--stream-memory-budget-mb` sets it. Unary
+/// `WriteFile` requests and `ReadFile` blob reads do not acquire permits from this budget.
+///
+/// The default [`BlobStore::put_blob_from_file`] temp-file fallback has its own fixed budget of
+/// this size, which `--stream-memory-budget-mb` does not change. Only blob stores that buffer
+/// uploads in memory (the in-memory store) use that fallback.
 pub const DEFAULT_STREAM_MEMORY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 const MAX_WATERMARK_BYTES: usize = 256;
