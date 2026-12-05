@@ -539,7 +539,7 @@ async fn daemon_write_files_and_batch_write_cache_safely_and_skip_commits() {
                 publish: Some(BatchPublishOperation {
                     repo_id: "repo-1".to_string(),
                     view: Some(View {
-                        head_ids: vec![vec![0x60; 20]],
+                        head_ids: vec![vec![0x62; 20], vec![0x60; 20], vec![0x62; 20]],
                         wc_commit_ids: HashMap::new(),
                         local_bookmarks: HashMap::new(),
                         remote_bookmarks: HashMap::new(),
@@ -602,7 +602,9 @@ async fn daemon_write_files_and_batch_write_cache_safely_and_skip_commits() {
     assert_eq!(upstream.read_tree_calls.load(Ordering::SeqCst), 0);
 
     let pub_resp = bw_resp.publish.unwrap();
-    let _ = OpStoreService::read_view(
+    // The daemon caches the view with `head_ids` sorted and deduplicated, as the server
+    // stores it.
+    let cached_view = OpStoreService::read_view(
         &proxy,
         req_with_upstream(
             ReadViewRequest {
@@ -614,8 +616,12 @@ async fn daemon_write_files_and_batch_write_cache_safely_and_skip_commits() {
         ),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .into_inner()
+    .view
+    .expect("BatchWrite caches the published view");
     assert_eq!(upstream.read_view_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(cached_view.head_ids, vec![vec![0x60; 20], vec![0x62; 20]]);
 
     let _ = OpStoreService::read_operation(
         &proxy,

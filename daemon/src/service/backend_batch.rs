@@ -31,6 +31,7 @@ use jj_server_common::backend::{
     BatchWriteRequest, BatchWriteResponse, ReadTreeResponse, TreeEntry, WriteFilesRequest,
     WriteFilesResponse, tree_value,
 };
+use jj_server_common::with_canonical_head_ids;
 use prost::Message as _;
 use tonic::{Request, Response, Status};
 
@@ -406,7 +407,7 @@ impl DaemonProxy {
                         repo_scope.clone(),
                         ObjectKind::View,
                         pub_res.view_id.clone(),
-                        Bytes::from(v.encode_to_vec()),
+                        Bytes::from(with_canonical_head_ids(&v).encode_to_vec()),
                         Some(cache_epoch),
                     )
                     .await;

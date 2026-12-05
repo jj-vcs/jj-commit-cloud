@@ -34,9 +34,11 @@
 //! [`FILE_STREAM_CHUNK_SIZE`] (64 KiB) defines the shared streaming chunk target,
 //! [`MAX_GRPC_MESSAGE_BYTES`] (64 MiB) bounds `tonic` message sizes,
 //! [`validate_optional_repo_path`] enforces canonical repository paths across RPCs,
-//! [`DAEMON_WIRE_VERSION`] governs CLI-to-daemon wire negotiation, and
-//! [`resolve_unix_socket_path`] enforces platform POSIX `sun_path` byte limits.
+//! [`DAEMON_WIRE_VERSION`] governs CLI-to-daemon wire negotiation,
+//! [`resolve_unix_socket_path`] enforces platform POSIX `sun_path` byte limits, and
+//! [`with_canonical_head_ids`] defines the stored and cached form of a view's heads.
 
+use std::borrow::Cow;
 use std::io;
 use std::path::Path;
 #[cfg(unix)]
@@ -121,6 +123,23 @@ pub const EMPTY_TREE_ID_BYTES: [u8; TREE_ID_LENGTH] = [
     0x4b, 0x82, 0x5d, 0xc6, 0x42, 0xcb, 0x6e, 0xb9, 0xa0, 0x60, 0xe5, 0x4b, 0xf8, 0xd6, 0x92, 0x88,
     0xfb, 0xee, 0x49, 0x04,
 ];
+
+/// Returns `view` with `head_ids` sorted and deduplicated, borrowing it when they already are.
+///
+/// The server hashes the sorted, deduplicated heads, so views that differ only in head order
+/// or duplicates get the same view id. The server stores and the daemon caches this one form,
+/// so a view first stored in this form reads the same from the server and the daemon cache.
+/// Views stored before the server used it keep the order they were written in, and a daemon
+/// cache filled by a later write of such a view can list the same heads in another order.
+pub fn with_canonical_head_ids(view: &op_store::View) -> Cow<'_, op_store::View> {
+    if view.head_ids.is_sorted_by(|a, b| a < b) {
+        return Cow::Borrowed(view);
+    }
+    let mut view = view.clone();
+    view.head_ids.sort();
+    view.head_ids.dedup();
+    Cow::Owned(view)
+}
 
 /// Validates an optional canonical repository-relative path carried on tree,
 /// file, and symlink RPCs.
@@ -330,6 +349,25 @@ pub fn resolve_unix_socket_path_or_ancestors(path: &Path) -> io::Result<PathBuf>
 mod tests {
     use super::*;
     use prost::Message as _;
+
+    #[test]
+    fn with_canonical_head_ids_sorts_and_dedups_and_borrows_canonical_views() {
+        let (a, b) = (vec![1u8; COMMIT_ID_LENGTH], vec![2u8; COMMIT_ID_LENGTH]);
+        let view = |head_ids: Vec<Vec<u8>>| op_store::View {
+            head_ids,
+            ..Default::default()
+        };
+        let messy = view(vec![b.clone(), a.clone(), b.clone()]);
+        let canonical = with_canonical_head_ids(&messy);
+        assert!(matches!(canonical, Cow::Owned(_)));
+        assert_eq!(canonical.head_ids, [a.clone(), b.clone()]);
+        for already in [view(vec![]), view(vec![a.clone()]), view(vec![a, b])] {
+            assert!(matches!(
+                with_canonical_head_ids(&already),
+                Cow::Borrowed(v) if *v == already
+            ));
+        }
+    }
 
     #[test]
     fn validate_optional_repo_path_accepts_empty_and_canonical_paths() {
