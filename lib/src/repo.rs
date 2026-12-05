@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Extension trait registering JJ Server storage factories on `jj_lib::repo::StoreFactories`.
+//! Extension trait registering JJ Server storage factories on `jj_lib::store_factories::StoreFactories`.
 //!
 //! # Authority and Crash-Safety Ordering
 //! Registers [`JjServerBackend`], [`JjServerOpStore`], [`JjServerOpHeadsStore`],
@@ -37,7 +37,7 @@ use jj_lib::backend::{Backend, BackendLoadError};
 use jj_lib::index_store::IndexStore;
 use jj_lib::op_heads_store::OpHeadsStore;
 use jj_lib::op_store::OpStore;
-use jj_lib::repo::StoreFactories;
+use jj_lib::store_factories::StoreFactories;
 
 pub trait StoreFactoriesExt {
     fn add_jj_server(&mut self);

@@ -160,9 +160,12 @@ impl DaemonSandbox {
         self.dir.path()
     }
 
-    /// The `jj` binary, with auto-started daemons and daemon config kept in this sandbox.
+    /// The `jj` binary, with auto-started daemons and daemon config kept in this sandbox. The
+    /// user's jj config is ignored (`JJ_CONFIG=""`), so settings such as a `revsets.log` that
+    /// mentions `@` cannot change test results.
     pub fn jj_cmd(&self) -> assert_cmd::Command {
         let mut cmd = find_jj_cmd();
+        cmd.env("JJ_CONFIG", "");
         for var in SANITIZED_DAEMON_ENV_VARS {
             cmd.env_remove(var);
         }
@@ -1092,6 +1095,7 @@ pub async fn spawn_vfs_mount(workspace_path: &Path) -> VfsMountGuard {
     let mut cmd = Command::new(vfs_bin);
     cmd.arg(mount_dir.path());
     cmd.arg(workspace_path);
+    cmd.env("JJ_CONFIG", "");
     cmd.env("JJ_USER", "Test User");
     cmd.env("JJ_EMAIL", "test.user@example.com");
     let mut child = cmd.spawn().expect("Failed to spawn jjfsd");

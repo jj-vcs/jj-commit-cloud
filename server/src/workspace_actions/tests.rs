@@ -11068,3 +11068,277 @@ async fn inline_changes_conflict_scan_caps_arity_and_replicated_input_bytes() {
         "high-arity conflict (> 33 terms) must read zero conflict-side blobs"
     );
 }
+
+/// Builds a tree whose only entry `path` has one term per element of `terms`. Building each term
+/// as its own tree keeps terms that cancel out (for example a symlink both added and removed) in
+/// the path value instead of simplifying them away.
+async fn single_path_conflict_tree(
+    jj_store: &Arc<jj_lib::store::Store>,
+    path: &jj_lib::repo_path::RepoPath,
+    terms: Vec<Option<jj_lib::backend::TreeValue>>,
+) -> jj_lib::merged_tree::MergedTree {
+    use jj_lib::merged_tree::MergedTree;
+    use jj_lib::merged_tree_builder::MergedTreeBuilder;
+
+    let mut tree_ids = Vec::with_capacity(terms.len());
+    for term in terms {
+        let mut builder = MergedTreeBuilder::new(MergedTree::resolved(
+            jj_store.clone(),
+            jj_store.empty_tree_id().clone(),
+        ));
+        builder.set_or_remove(path.to_owned(), term);
+        let tree = builder.write_tree().await.unwrap();
+        tree_ids.push(tree.tree_ids().as_resolved().unwrap().clone());
+    }
+    MergedTree::new(
+        jj_store.clone(),
+        jj_lib::merge::Merge::from_vec(tree_ids),
+        jj_lib::conflict_labels::ConflictLabels::unlabeled(),
+    )
+}
+
+/// Runs `f` against a fresh in-memory repository, passing its store and project ID.
+async fn with_snapshot_test_repo<F, Fut>(name: &str, f: F)
+where
+    F: FnOnce(Arc<CompositeStore>, String, Arc<jj_lib::store::Store>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    use jj_lib::repo::Repo as _;
+
+    use super::engine::{RepoContext, run_jj_blocking};
+
+    let store = Arc::new(CompositeStore::in_memory());
+    let h = harness(store.clone());
+    let project = unique(&format!("proj-{name}"));
+    let repo = unique(&format!("repo-{name}"));
+    h.open(&project, &repo, "").await;
+
+    let ctx = RepoContext {
+        store: store.clone(),
+        project_id: project.clone(),
+        repo_id: repo,
+        identity: None,
+        index_root: h._index_dir.path().to_path_buf(),
+        kill_switch: crate::reconcile_op_heads::ReconcileKillSwitch::new(),
+        metrics: ServerMetrics::new(),
+        repo_cache: Arc::new(super::engine::RepoCache::new(0)),
+    };
+    run_jj_blocking(move || async move {
+        let loaded = ctx.load_at_single_head().await?;
+        let jj_store = loaded.store().clone();
+        f(store, project, jj_store).await;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+async fn write_test_file(
+    jj_store: &Arc<jj_lib::store::Store>,
+    path: &jj_lib::repo_path::RepoPath,
+    content: &[u8],
+) -> jj_lib::backend::FileId {
+    jj_store.write_file(path, &mut &content[..]).await.unwrap()
+}
+
+fn test_file_value(id: jj_lib::backend::FileId) -> Option<jj_lib::backend::TreeValue> {
+    Some(jj_lib::backend::TreeValue::File {
+        id,
+        executable: false,
+        copy_id: jj_lib::backend::CopyId::placeholder(),
+    })
+}
+
+async fn test_symlink_value(
+    jj_store: &Arc<jj_lib::store::Store>,
+    path: &jj_lib::repo_path::RepoPath,
+) -> Option<jj_lib::backend::TreeValue> {
+    let id = jj_store.write_symlink(path, "target").await.unwrap();
+    Some(jj_lib::backend::TreeValue::Symlink(id))
+}
+
+const CANCELED_SYMLINK_BASE: &[u8] = b"h1 base\nc1\nc2\nc3\nc4\nc5\nh2 base\n";
+const CANCELED_SYMLINK_SIDE1: &[u8] = b"h1 side1\nc1\nc2\nc3\nc4\nc5\nh2 side1\n";
+const CANCELED_SYMLINK_SIDE2: &[u8] = b"h1 side2\nc1\nc2\nc3\nc4\nc5\nh2 side2\n";
+
+/// `[side1, symlink, symlink, base, side2]`: a file conflict plus a symlink term that is both
+/// added and removed.
+async fn canceled_symlink_conflict_tree(
+    jj_store: &Arc<jj_lib::store::Store>,
+    path: &jj_lib::repo_path::RepoPath,
+) -> jj_lib::merged_tree::MergedTree {
+    let side1 = write_test_file(jj_store, path, CANCELED_SYMLINK_SIDE1).await;
+    let base = write_test_file(jj_store, path, CANCELED_SYMLINK_BASE).await;
+    let side2 = write_test_file(jj_store, path, CANCELED_SYMLINK_SIDE2).await;
+    let symlink = test_symlink_value(jj_store, path).await;
+    single_path_conflict_tree(
+        jj_store,
+        path,
+        vec![
+            test_file_value(side1),
+            symlink.clone(),
+            symlink,
+            test_file_value(base),
+            test_file_value(side2),
+        ],
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diff_trees_to_changes_materializes_file_conflict_with_canceled_symlink_terms() {
+    use jj_lib::merged_tree::MergedTree;
+    use jj_lib::repo_path::RepoPath;
+
+    use super::snapshot::diff_trees_to_changes;
+
+    with_snapshot_test_repo("diff-canceled", |_store, _project, jj_store| async move {
+        let path = RepoPath::from_internal_string("f.txt").unwrap();
+        let empty = MergedTree::resolved(jj_store.clone(), jj_store.empty_tree_id().clone());
+        let tree = canceled_symlink_conflict_tree(&jj_store, path).await;
+
+        let changes = diff_trees_to_changes(&jj_store, &empty, &tree, 1 << 20, 100)
+            .await
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ChangeKind::File as i32);
+        let text = String::from_utf8(changes[0].content.clone()).unwrap();
+        assert!(text.contains("<<<<<<<"), "{text}");
+        assert!(
+            text.contains("h1 side1") && text.contains("h1 side2"),
+            "{text}"
+        );
+        assert!(!text.contains("Conflict:"), "{text}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_change_partially_resolves_conflict_with_canceled_symlink_terms() {
+    use jj_lib::backend::TreeValue;
+    use jj_lib::merged_tree::MergedTree;
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::repo_path::RepoPath;
+
+    use super::snapshot::{
+        InlineChangeKind, PreparedInlineChange, apply_inline_changes_to_tree, diff_trees_to_changes,
+    };
+
+    with_snapshot_test_repo("inline-canceled", |store, project, jj_store| async move {
+        let path = RepoPath::from_internal_string("f.txt").unwrap();
+        let empty = MergedTree::resolved(jj_store.clone(), jj_store.empty_tree_id().clone());
+        let base_tree = canceled_symlink_conflict_tree(&jj_store, path).await;
+
+        let materialized = diff_trees_to_changes(&jj_store, &empty, &base_tree, 1 << 20, 100)
+            .await
+            .unwrap()
+            .remove(0)
+            .content;
+        let materialized = String::from_utf8(materialized).unwrap();
+        // Resolve the first conflict block only, leaving the second one conflicted.
+        let start = materialized.find("<<<<<<<").unwrap();
+        let end_marker = materialized[start..].find(">>>>>>>").unwrap() + start;
+        let end = materialized[end_marker..].find('\n').unwrap() + end_marker + 1;
+        let edited = format!(
+            "{}h1 resolved\n{}",
+            &materialized[..start],
+            &materialized[end..]
+        );
+        assert!(edited.contains("<<<<<<<"), "{edited}");
+
+        let edited_id = write_test_file(&jj_store, path, edited.as_bytes()).await;
+        let change = PreparedInlineChange {
+            path: path.to_owned(),
+            kind: InlineChangeKind::File,
+            object_id: Some(edited_id.to_bytes()),
+            size_bytes: edited.len() as u64,
+        };
+        let new_tree =
+            apply_inline_changes_to_tree(&store, &project, &jj_store, &base_tree, &[change])
+                .await
+                .unwrap();
+
+        let value = new_tree.path_value(path).await.unwrap();
+        assert!(
+            !value.is_resolved(),
+            "partial resolution must stay conflicted"
+        );
+        assert!(
+            value
+                .iter()
+                .all(|term| !matches!(term, Some(TreeValue::Symlink(_)))),
+            "canceled symlink terms are dropped: {value:?}"
+        );
+        let rematerialized = diff_trees_to_changes(&jj_store, &empty, &new_tree, 1 << 20, 100)
+            .await
+            .unwrap()
+            .remove(0)
+            .content;
+        let rematerialized = String::from_utf8(rematerialized).unwrap();
+        assert!(
+            rematerialized.starts_with("h1 resolved\n"),
+            "{rematerialized}"
+        );
+        assert!(rematerialized.contains("h2 side1"), "{rematerialized}");
+    })
+    .await;
+}
+
+/// `[absent, symlink, symlink, base, side]` simplifies to `[absent, base, side]`, but the absent
+/// side maps back to a symlink term. Writing content into that side must not reach
+/// `with_new_file_ids` (which panics on a symlink receiving a file ID); the change is stored as a
+/// plain file instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_change_into_side_backed_by_canceled_symlink_falls_back_to_plain_file() {
+    use jj_lib::backend::TreeValue;
+    use jj_lib::object_id::ObjectId as _;
+    use jj_lib::repo_path::RepoPath;
+
+    use super::snapshot::{InlineChangeKind, PreparedInlineChange, apply_inline_changes_to_tree};
+
+    with_snapshot_test_repo("inline-panic", |store, project, jj_store| async move {
+        let path = RepoPath::from_internal_string("f.txt").unwrap();
+        let base = write_test_file(&jj_store, path, b"base\n").await;
+        let side = write_test_file(&jj_store, path, b"side\n").await;
+        let symlink = test_symlink_value(&jj_store, path).await;
+        let base_tree = single_path_conflict_tree(
+            &jj_store,
+            path,
+            vec![
+                None,
+                symlink.clone(),
+                symlink,
+                test_file_value(base),
+                test_file_value(side),
+            ],
+        )
+        .await;
+
+        let edited = "<<<<<<< conflict 1 of 1\n\
+                      +++++++ side #1\n\
+                      new\n\
+                      ------- base\n\
+                      base\n\
+                      +++++++ side #2\n\
+                      side\n\
+                      >>>>>>> conflict 1 of 1 ends\n";
+        let edited_id = write_test_file(&jj_store, path, edited.as_bytes()).await;
+        let change = PreparedInlineChange {
+            path: path.to_owned(),
+            kind: InlineChangeKind::File,
+            object_id: Some(edited_id.to_bytes()),
+            size_bytes: edited.len() as u64,
+        };
+        let new_tree =
+            apply_inline_changes_to_tree(&store, &project, &jj_store, &base_tree, &[change])
+                .await
+                .unwrap();
+
+        let value = new_tree.path_value(path).await.unwrap();
+        match value.as_resolved() {
+            Some(Some(TreeValue::File { id, .. })) => assert_eq!(id, &edited_id),
+            other => panic!("expected a plain file with the written content, got {other:?}"),
+        }
+    })
+    .await;
+}

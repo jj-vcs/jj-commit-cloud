@@ -172,7 +172,7 @@ pub(crate) fn format_timestamp(ts: &Timestamp) -> String {
         .and_then(|t| {
             let offset = jiff::tz::Offset::from_seconds(ts.tz_offset.saturating_mul(60)).ok()?;
             Some(
-                t.to_zoned(jiff::tz::TimeZone::fixed(offset))
+                t.to_zoned_datetime(jiff::tz::TimeZone::fixed(offset))
                     .strftime("%Y-%m-%d %H:%M:%S %:z")
                     .to_string(),
             )
@@ -287,7 +287,7 @@ impl DiffSidePlan {
             Ok(Some(TreeValue::Tree(_))) => None,
             Err(conflict) => {
                 if let (Some(unsimplified_ids), Some(executable_bits)) =
-                    (conflict.to_file_merge(), conflict.to_executable_merge())
+                    (conflict.to_file_id_merge(), conflict.to_executable_merge())
                 {
                     let (labels, ids) = tree_labels.simplify_with(&unsimplified_ids);
                     let executable = resolve_file_executable(&executable_bits);
@@ -1832,4 +1832,81 @@ async fn query_resolve(
         let _ = writeln!(out, "No conflicts found at this revision.");
     }
     Ok((out, 0, vec![commit.id().hex()]))
+}
+
+#[cfg(test)]
+mod tests {
+    use jj_lib::backend::{CopyId, FileId, MillisSinceEpoch, SymlinkId, Timestamp, TreeValue};
+    use jj_lib::conflict_labels::ConflictLabels;
+    use jj_lib::merge::Merge;
+
+    use super::{DiffSidePlan, format_timestamp};
+
+    fn file(hex: &'static str) -> Option<TreeValue> {
+        Some(TreeValue::File {
+            id: FileId::from_hex(hex),
+            executable: false,
+            copy_id: CopyId::placeholder(),
+        })
+    }
+
+    #[test]
+    fn format_timestamp_uses_the_commit_offset() {
+        let ts = |millis, tz_offset| Timestamp {
+            timestamp: MillisSinceEpoch(millis),
+            tz_offset,
+        };
+        assert_eq!(format_timestamp(&ts(0, 90)), "1970-01-01 01:30:00 +01:30");
+        assert_eq!(
+            format_timestamp(&ts(1_700_000_000_123, -300)),
+            "2023-11-14 17:13:20 -05:00"
+        );
+        // An offset jiff cannot represent falls back to raw milliseconds.
+        assert_eq!(format_timestamp(&ts(42, i32::MAX)), "42ms");
+    }
+
+    /// A file conflict whose non-file terms cancel out (here a symlink that is both added and
+    /// removed) is diffed as a file conflict over the remaining file sides, matching jj's
+    /// `to_file_id_merge` semantics, rather than as an opaque `OtherConflict`.
+    #[test]
+    fn diff_side_plan_ignores_canceled_non_file_terms() {
+        let symlink = Some(TreeValue::Symlink(SymlinkId::from_hex("ff")));
+        let value = Merge::from_vec(vec![
+            file("01"),
+            symlink.clone(),
+            symlink,
+            file("02"),
+            file("03"),
+        ]);
+        match DiffSidePlan::from_value(value, &ConflictLabels::unlabeled()) {
+            Some(DiffSidePlan::FileConflict {
+                ids, executable, ..
+            }) => {
+                assert_eq!(
+                    ids,
+                    Merge::from_vec(vec![
+                        Some(FileId::from_hex("01")),
+                        Some(FileId::from_hex("02")),
+                        Some(FileId::from_hex("03")),
+                    ])
+                );
+                assert_eq!(executable, Some(false));
+            }
+            Some(DiffSidePlan::OtherConflict { .. }) => {
+                panic!("canceled symlink terms must not make this an OtherConflict")
+            }
+            _ => panic!("expected a file conflict"),
+        }
+    }
+
+    /// A symlink that does not cancel out still makes the conflict an `OtherConflict`.
+    #[test]
+    fn diff_side_plan_keeps_uncanceled_non_file_terms_as_other_conflict() {
+        let symlink = Some(TreeValue::Symlink(SymlinkId::from_hex("ff")));
+        let value = Merge::from_vec(vec![file("01"), file("02"), symlink]);
+        assert!(matches!(
+            DiffSidePlan::from_value(value, &ConflictLabels::unlabeled()),
+            Some(DiffSidePlan::OtherConflict { .. })
+        ));
+    }
 }

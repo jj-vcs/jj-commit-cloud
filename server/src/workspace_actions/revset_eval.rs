@@ -240,7 +240,7 @@ fn parse_revset_expr(
         aliases_map: &aliases_map,
         local_variables: HashMap::new(),
         user_email,
-        current_time: jiff::Zoned::now(),
+        current_time: jiff::ZonedDateTime::now(),
         default_ignored_remote: None,
         fileset_aliases_map: &fileset_aliases_map,
         extensions: &extensions,
@@ -316,6 +316,7 @@ async fn evaluate_expression_bounded(
     let symbol_resolver = SymbolResolver::new(repo, extensions.symbol_resolvers());
     let resolved = expr
         .resolve_user_expression(repo, &symbol_resolver)
+        .await
         .map_err(|e| revset_resolution_status(label, e))?;
     let revset = resolved
         .evaluate()

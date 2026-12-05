@@ -58,6 +58,23 @@ pub(crate) const MAX_CONFLICT_SCAN_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 /// before fetching blob sizes or reading conflict-side blobs.
 pub(crate) const MAX_CONFLICT_SCAN_TERMS: usize = 33;
 
+/// Returns whether `MergedTreeValueExt::with_new_file_ids` can apply `new_file_ids` to
+/// `old_val` without panicking. Since jj-lib 0.48, `to_file_id_merge` accepts conflicts whose
+/// non-file terms cancel out and maps those terms to `None`; `update_from_content` may then write
+/// a side's new content into such a term, which `with_new_file_ids` rejects ("incompatible
+/// update"). Callers fall back to a plain file write in that case.
+fn file_ids_fit_terms(old_val: &MergedTreeValue, new_file_ids: &Merge<Option<FileId>>) -> bool {
+    old_val.num_sides() == new_file_ids.num_sides()
+        && old_val
+            .iter()
+            .zip(new_file_ids.iter())
+            .all(|(old, new)| match (old, new) {
+                (None, _) | (Some(TreeValue::File { .. }), Some(_)) => true,
+                (Some(TreeValue::File { .. }), None) | (Some(_), Some(_)) => false,
+                (Some(_), None) => true,
+            })
+}
+
 /// Classification of a validated, persisted inline working-copy change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InlineChangeKind {
@@ -259,7 +276,7 @@ pub(crate) async fn apply_inline_changes_to_tree(
                     plain()
                 } else {
                     let old_val = base_tree.path_value(repo_path).await.map_err(backend_err)?;
-                    match old_val.to_file_merge() {
+                    match old_val.to_file_id_merge() {
                         // Writing a small file with conflict markers over a conflicted file keeps
                         // the conflict algebraic: unchanged sides stay, edited hunks resolve. Guard
                         // arity, per-side blob size, and cumulative scan/output bytes via metadata
@@ -348,7 +365,8 @@ pub(crate) async fn apply_inline_changes_to_tree(
                                         Err(new_file_ids)
                                             if new_file_ids.num_sides() == old_val.num_sides()
                                                 && new_file_ids.num_sides()
-                                                    == base_tree.tree_ids().num_sides() =>
+                                                    == base_tree.tree_ids().num_sides()
+                                                && file_ids_fit_terms(&old_val, &new_file_ids) =>
                                         {
                                             if new_file_ids == file_ids {
                                                 old_val
@@ -485,7 +503,7 @@ pub(crate) async fn diff_trees_to_changes(
                     }
                     Err(conflict) => {
                         if let (Some(unsimplified_ids), Some(executable_bits)) =
-                            (conflict.to_file_merge(), conflict.to_executable_merge())
+                            (conflict.to_file_id_merge(), conflict.to_executable_merge())
                         {
                             let (labels, ids) = to_tree.labels().simplify_with(&unsimplified_ids);
                             let max_conflict_input = (remaining as u64)

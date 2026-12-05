@@ -44,6 +44,7 @@ use jj_lib::ref_name::{WorkspaceName, WorkspaceNameBuf};
 use jj_lib::repo::{ReadonlyRepo, Repo as _};
 use jj_lib::settings::UserSettings;
 use jj_lib::signing_factory::signer_from_settings;
+use jj_lib::store_factories::StoreInitializers;
 use jj_lib::working_copy::WorkingCopyFactory as _;
 use jj_lib::workspace::Workspace;
 use jj_server_lib::backend::JjServerBackend;
@@ -493,17 +494,15 @@ pub async fn cmd_server_clone(
         // Initialize `.jj/repo` and load the remote head read-only BEFORE publishing any remote
         // workspace op or `WorkspaceService` entry so invalid `-r` revsets or name collisions
         // fail cleanly without mutating or rolling back shared remote state.
-        let init_repo = ReadonlyRepo::init(
-            &clone_settings,
-            &repo_dir,
-            &backend_initializer,
-            signer,
-            default_workspace_store_initializer(),
-            &op_store_initializer,
-            &op_heads_store_initializer,
-            &index_store_initializer,
-            default_submodule_store_initializer(),
-        )
+        let init_repo = StoreInitializers {
+            backend: &backend_initializer,
+            workspace_store: default_workspace_store_initializer(),
+            op_store: &op_store_initializer,
+            op_heads_store: &op_heads_store_initializer,
+            index_store: &index_store_initializer,
+            submodule_store: default_submodule_store_initializer(),
+        }
+        .init_repo(&clone_settings, &repo_dir, signer)
         .await
         .map_err(|e| user_error(format!("Failed to initialize cloned workspace: {e:?}")))?;
 
@@ -574,10 +573,10 @@ pub async fn cmd_server_clone(
 
         // Publish the new workspace on top of `head_repo` in one transaction only after `-r` (or
         // the default head) has resolved.
-        let checkout_parent = target_commit
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| head_repo.store().root_commit());
+        let checkout_parent = match &target_commit {
+            Some(commit) => commit.clone(),
+            None => head_repo.store().root_commit().await,
+        };
         let mut tx = head_repo.start_transaction();
         let wc_commit = tx
             .repo_mut()
@@ -864,7 +863,7 @@ mod tests {
         tx.repo_mut()
             .check_out(
                 WorkspaceNameBuf::from("default"),
-                &repo.store().root_commit(),
+                &repo.store().root_commit().await,
             )
             .await
             .unwrap();
@@ -875,7 +874,7 @@ mod tests {
             .repo_mut()
             .check_out(
                 WorkspaceNameBuf::from("failed-ws"),
-                &repo.store().root_commit(),
+                &repo.store().root_commit().await,
             )
             .await
             .unwrap();
@@ -1168,7 +1167,7 @@ mod tests {
         // Freshly initialized repo with only a peer workspace's empty WC commit on `root()`:
         // must return `None` so the clone stays on `root()` instead of stacking on `@`.
         let repo = loader.load_at_head(None).await.unwrap();
-        let root_commit = repo.store().root_commit();
+        let root_commit = repo.store().root_commit().await;
         let mut tx = repo.start_transaction();
         let _peer_wc = tx
             .repo_mut()
@@ -1291,7 +1290,10 @@ mod tests {
         let mut tx = repo.start_transaction();
         let ci_wc_a = tx
             .repo_mut()
-            .check_out(WorkspaceNameBuf::from("ci"), &repo.store().root_commit())
+            .check_out(
+                WorkspaceNameBuf::from("ci"),
+                &repo.store().root_commit().await,
+            )
             .await
             .unwrap();
         let repo_a = tx.commit("add workspace 'ci'").await.unwrap();
