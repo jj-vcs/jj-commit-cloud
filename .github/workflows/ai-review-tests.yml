@@ -1,0 +1,26 @@
+name: ai review tests
+
+on:
+  pull_request:
+    paths:
+      - .github/ai-review/**
+      - .github/workflows/ai-review*.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  unit-tests:
+    name: unit tests (ai review)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Run the unit tests
+        run: python3 -m unittest discover -s .github/ai-review/tests -v
